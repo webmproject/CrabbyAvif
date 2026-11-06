@@ -254,3 +254,89 @@ fn embedded_alpha_failure_in_sequence() -> AvifResult<()> {
 
     Ok(())
 }
+
+// 10-bit quality=100 must enable AV2 lossless mode (min_qp = -48), and lossy
+// quality=84 (10-bit quantizer == 0) must not be treated as lossless.
+#[test]
+fn high_bit_depth_lossless_and_quality_84() -> AvifResult<()> {
+    let image = generate_gradient_image(16, 16, 10, PixelFormat::Yuv444, YuvRange::Full, false)?;
+    let settings = encoder::Settings {
+        codec_choice: CodecChoice::Avm,
+        speed: Some(9),
+        mutable: encoder::MutableSettings {
+            quality: 100.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut encoder = encoder::Encoder::create_with_settings(&settings)?;
+    encoder.add_image(&image)?;
+    let encoded_lossless = encoder.finish()?;
+
+    let mut decoder = decoder::Decoder::default();
+    decoder.settings.codec_choice = CodecChoice::Avm;
+    decoder.set_io_vec(encoded_lossless);
+    assert!(decoder.parse().is_ok());
+    assert!(decoder.next_image().is_ok());
+    let decoded_lossless = decoder.image().unwrap();
+    assert!(are_images_equal(&image, decoded_lossless)?);
+
+    // 10-bit quality=84 maps to quantizer=0 (lossy in AV2 10-bit, since lossless
+    // is -48). Verify it does not trigger lossless mode.
+    let grad10 = generate_gradient_image(32, 32, 10, PixelFormat::Yuv444, YuvRange::Full, false)?;
+    let settings84 = encoder::Settings {
+        codec_choice: CodecChoice::Avm,
+        speed: Some(9),
+        mutable: encoder::MutableSettings {
+            quality: 84.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut enc84 = encoder::Encoder::create_with_settings(&settings84)?;
+    enc84.add_image(&grad10)?;
+    let encoded84 = enc84.finish()?;
+
+    let settings100 = encoder::Settings {
+        codec_choice: CodecChoice::Avm,
+        speed: Some(9),
+        mutable: encoder::MutableSettings {
+            quality: 100.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut enc100 = encoder::Encoder::create_with_settings(&settings100)?;
+    enc100.add_image(&grad10)?;
+    let encoded100 = enc100.finish()?;
+    assert!(encoded84.len() < encoded100.len());
+    Ok(())
+}
+
+// ChromaSamplePosition Vertical and Colocated must translate to AVM_CSP_LEFT
+// and AVM_CSP_TOPLEFT and round-trip cleanly.
+#[test_case::test_case(ChromaSamplePosition::Vertical)]
+#[test_case::test_case(ChromaSamplePosition::Colocated)]
+fn chroma_sample_position_round_trip(csp: ChromaSamplePosition) -> AvifResult<()> {
+    let mut image =
+        generate_gradient_image(16, 16, 8, PixelFormat::Yuv420, YuvRange::Full, false)?;
+    image.chroma_sample_position = csp;
+
+    let settings = encoder::Settings {
+        codec_choice: CodecChoice::Avm,
+        speed: Some(9),
+        ..Default::default()
+    };
+    let mut encoder = encoder::Encoder::create_with_settings(&settings)?;
+    encoder.add_image(&image)?;
+    let encoded = encoder.finish()?;
+
+    let mut decoder = decoder::Decoder::default();
+    decoder.settings.codec_choice = CodecChoice::Avm;
+    decoder.set_io_vec(encoded);
+    assert!(decoder.parse().is_ok());
+    assert!(decoder.next_image().is_ok());
+    let decoded = decoder.image().unwrap();
+    assert_eq!(decoded.chroma_sample_position, csp);
+    Ok(())
+}

@@ -188,15 +188,42 @@ fn avm_scaling_mode(scaling_mode: &ScalingMode) -> AvifResult<avm_scaling_mode_t
     })
 }
 
-fn avm_quality_to_quantizer(quality: i32) -> i32 {
-    ((100 - quality) * 63 + 50) / 100
+fn avm_min_quantizer(depth: u8) -> i32 {
+    match depth {
+        10 => -48,
+        12 => -96,
+        _ => 0,
+    }
 }
 
-fn avm_min_max_quantizers(quantizer: i32) -> (i32, i32) {
-    if quantizer == 0 {
-        (0, 0)
+fn avif_chroma_sample_position_to_avm(csp: ChromaSamplePosition) -> avm_chroma_sample_position_t {
+    match csp {
+        // CSP_LEFT: Horizontal offset 0, vertical offset 0.5
+        ChromaSamplePosition::Vertical => avm_chroma_sample_position_AVM_CSP_LEFT,
+        // CSP_TOPLEFT: Horizontal offset 0, vertical offset 0
+        ChromaSamplePosition::Colocated => avm_chroma_sample_position_AVM_CSP_TOPLEFT,
+        // CSP_CENTER: Horizontal offset 0.5, vertical offset 0.5
+        ChromaSamplePosition::Reserved => avm_chroma_sample_position_AVM_CSP_CENTER,
+        ChromaSamplePosition::Unknown => avm_chroma_sample_position_AVM_CSP_UNSPECIFIED,
+    }
+}
+
+// Converts quality to avm's quantizer in the range of [M:255], where M=0/-48/-96 for 8/10/12 bit.
+// See --min-qp help in
+// https://gitlab.com/AOMediaCodec/avm/-/blob/main/apps/avmenc.c
+fn avm_quality_to_quantizer(quality: i32, depth: u8) -> i32 {
+    match depth {
+        10 => 255 - (quality * (255 + 48) + 50) / 100,
+        12 => 255 - (quality * (255 + 96) + 50) / 100,
+        _ => 255 - (quality * 255 + 50) / 100,
+    }
+}
+
+fn avm_min_max_quantizers(quantizer: i32, min_avm_quantizer: i32) -> (i32, i32) {
+    if quantizer == min_avm_quantizer {
+        (min_avm_quantizer, min_avm_quantizer)
     } else {
-        ((quantizer - 4).max(0), (quantizer + 4).min(63))
+        ((quantizer - 4).max(min_avm_quantizer), (quantizer + 4).min(255))
     }
 }
 
@@ -279,7 +306,9 @@ impl Encoder for Avm {
         output_samples: &mut Vec<Sample>,
     ) -> AvifResult<()> {
         let quality = config.quality.clamp(0.0, 100.0) as i32;
-        let quantizer = avm_quality_to_quantizer(quality);
+        let min_avm_quantizer = avm_min_quantizer(image.depth);
+        let quantizer = avm_quality_to_quantizer(quality, image.depth);
+        let lossless = quantizer == min_avm_quantizer;
 
         if self.context.is_none() {
             // SAFETY: `avm_codec_av2_cx` has no preconditions and returns a static descriptor.
@@ -346,7 +375,7 @@ impl Encoder for Avm {
                 || avm_config.rc_end_usage == avm_rc_mode_AVM_CBR
             {
                 // cq-level is unused in these modes, so set the min and max quantizer instead.
-                let (min, max) = avm_min_max_quantizers(quantizer);
+                let (min, max) = avm_min_max_quantizers(quantizer, min_avm_quantizer);
                 avm_config.rc_min_quantizer = min;
                 avm_config.rc_max_quantizer = max;
             }
@@ -375,7 +404,7 @@ impl Encoder for Avm {
             {
                 self.codec_control(avme_enc_control_id_AVME_SET_QP, quantizer)?;
             }
-            if quantizer == 0 {
+            if lossless {
                 self.codec_control(avme_enc_control_id_AV2E_SET_LOSSLESS, 1)?;
             }
             if config.tile_rows_log2 != 0 {
@@ -433,19 +462,11 @@ impl Encoder for Avm {
                     // Call avm_codec_control() only if the values are not the defaults.
                     // AV2 only defines AVM_CSP_TOPLEFT (2) for 4:2:0; for 4:2:2 it is N/A.
                     if image.yuv_format == PixelFormat::Yuv420 {
-                        let avm_csp = match image.chroma_sample_position {
-                            ChromaSamplePosition::Vertical => {
-                                Some(avm_chroma_sample_position_AVM_CSP_LEFT)
-                            }
-                            ChromaSamplePosition::Colocated => {
-                                Some(avm_chroma_sample_position_AVM_CSP_TOPLEFT)
-                            }
-                            ChromaSamplePosition::Unknown | ChromaSamplePosition::Reserved => None,
-                        };
-                        if let Some(csp) = avm_csp {
+                        let avm_csp = avif_chroma_sample_position_to_avm(image.chroma_sample_position);
+                        if avm_csp != avm_chroma_sample_position_AVM_CSP_UNSPECIFIED {
                             self.codec_control(
                                 avme_enc_control_id_AV2E_SET_CHROMA_SAMPLE_POSITION,
-                                csp as i32,
+                                avm_csp as i32,
                             )?;
                         }
                     }
@@ -531,7 +552,7 @@ impl Encoder for Avm {
                         .as_mut()
                         .ok_or(AvifError::InvalidArgument)?;
                     (avm_config.rc_min_quantizer, avm_config.rc_max_quantizer) =
-                        avm_min_max_quantizers(quantizer);
+                        avm_min_max_quantizers(quantizer, min_avm_quantizer);
                     let ctx_ptr: *mut avm_codec_ctx_t = ctx;
                     let cfg_ptr: *const avm_codec_enc_cfg = avm_config;
                     // SAFETY: `ctx_ptr` points to an initialized `avm_codec_ctx_t` and `cfg_ptr`
@@ -547,7 +568,7 @@ impl Encoder for Avm {
                 }
                 self.codec_control(
                     avme_enc_control_id_AV2E_SET_LOSSLESS,
-                    if quantizer == 0 { 1 } else { 0 },
+                    if lossless { 1 } else { 0 },
                 )?;
             }
             if tile_rows_changed {
@@ -575,7 +596,7 @@ impl Encoder for Avm {
             self.codec_control(avme_enc_control_id_AVME_SET_QP, quantizer)?;
             self.codec_control(
                 avme_enc_control_id_AV2E_SET_LOSSLESS,
-                if quantizer == 0 { 1 } else { 0 },
+                if lossless { 1 } else { 0 },
             )?;
         }
         let current_encoder_config = self
@@ -612,6 +633,7 @@ impl Encoder for Avm {
         match category {
             Category::Alpha => {
                 avm_image.range = avm_color_range_AVM_CR_FULL_RANGE;
+                avm_image.csp = avm_chroma_sample_position_AVM_CSP_UNSPECIFIED;
                 avm_image.monochrome = 1;
                 avm_image.x_chroma_shift = 1;
                 avm_image.y_chroma_shift = 1;
@@ -622,6 +644,7 @@ impl Encoder for Avm {
             _ => {
                 avm_image.range = image.yuv_range as u32;
                 if image.yuv_format == PixelFormat::Yuv400 {
+                    avm_image.csp = avm_chroma_sample_position_AVM_CSP_UNSPECIFIED;
                     avm_image.monochrome = 1;
                     avm_image.x_chroma_shift = 1;
                     avm_image.y_chroma_shift = 1;
@@ -629,6 +652,11 @@ impl Encoder for Avm {
                     avm_image.planes[0] = ptr.cast();
                     avm_image.stride[0] = stride;
                 } else {
+                    avm_image.csp = if image.yuv_format == PixelFormat::Yuv420 {
+                        avif_chroma_sample_position_to_avm(image.chroma_sample_position)
+                    } else {
+                        avm_chroma_sample_position_AVM_CSP_UNSPECIFIED
+                    };
                     avm_image.monochrome = 0;
                     for (i, plane) in [Plane::Y, Plane::U, Plane::V].into_iter().enumerate() {
                         let (ptr, stride) = plane_ptr_and_stride(image, plane)?;
@@ -678,11 +706,12 @@ impl Encoder for Avm {
 
             self.codec_control(avme_enc_control_id_AVME_SET_MLAYER_ID, 1)?;
             let quality_alpha = config.quality_alpha.clamp(0.0, 100.0) as i32;
-            let quantizer_alpha = avm_quality_to_quantizer(quality_alpha);
+            let quantizer_alpha = avm_quality_to_quantizer(quality_alpha, image.depth);
+            let lossless_alpha = quantizer_alpha == min_avm_quantizer;
             self.codec_control(avme_enc_control_id_AVME_SET_QP, quantizer_alpha)?;
             self.codec_control(
                 avme_enc_control_id_AV2E_SET_LOSSLESS,
-                if quantizer_alpha == 0 { 1 } else { 0 },
+                if lossless_alpha { 1 } else { 0 },
             )?;
 
             // SAFETY: Zero-initializing the C `avm_image_t` struct matches the C API usage
@@ -704,6 +733,7 @@ impl Encoder for Avm {
             avm_alpha_image.bps = avm_image.bps;
             avm_alpha_image.x_chroma_shift = avm_image.x_chroma_shift;
             avm_alpha_image.y_chroma_shift = avm_image.y_chroma_shift;
+            avm_alpha_image.csp = avm_image.csp;
             avm_alpha_image.range = avm_color_range_AVM_CR_FULL_RANGE;
             avm_alpha_image.monochrome = 1;
             let (alpha_ptr, alpha_stride) = plane_ptr_and_stride(image, Plane::A)?;
