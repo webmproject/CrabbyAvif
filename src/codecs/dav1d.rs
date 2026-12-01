@@ -36,11 +36,12 @@ use std::ffi::CStr;
 use std::mem::MaybeUninit;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct Dav1d {
     context: Option<*mut Dav1dContext>,
-    picture: Option<Dav1dPictureWrapper>,
+    picture: Option<Arc<Dav1dPictureWrapper>>,
     config: Option<DecoderConfig>,
     low_latency: bool,
 }
@@ -48,9 +49,19 @@ pub struct Dav1d {
 // See https://code.videolan.org/videolan/dav1d/-/blob/9849ede1304da1443cfb4a86f197765081034205/include/dav1d/common.h#L55-59
 const DAV1D_EAGAIN: i32 = if libc::EPERM > 0 { -libc::EAGAIN } else { libc::EAGAIN };
 
-struct Dav1dPictureWrapper {
+pub(crate) struct Dav1dPictureWrapper {
     picture: Dav1dPicture,
 }
+
+// SAFETY: `Dav1d` keeps `dav1d`'s default allocator with no custom `user_data` callbacks,
+// and after `dav1d_get_picture` returns all decoding workers have finished writing its
+// buffers. `Drop` calls `dav1d_picture_unref`, which decrements atomic `Dav1dRef` counts
+// and returns buffers to mutex-protected, ref-counted `Dav1dMemPool`s (safe after `dav1d_close`).
+unsafe impl Send for Dav1dPictureWrapper {}
+// SAFETY: `Dav1dPictureWrapper` has no interior mutability, pointed-to pixel buffers and
+// headers remain immutable after `dav1d_get_picture`, and `dav1d_picture_unref` only runs
+// on exclusive `&mut self` in `Drop`.
+unsafe impl Sync for Dav1dPictureWrapper {}
 
 impl Default for Dav1dPictureWrapper {
     fn default() -> Self {
@@ -171,16 +182,16 @@ impl Drop for Dav1dDataWrapper {
 struct SendCell {
     // Dropped before `_picture` so pointer slices remain valid for `image`'s lifetime.
     image: Image,
-    _picture: Dav1dPictureWrapper,
+    _picture: Arc<Dav1dPictureWrapper>,
 }
 
 // SAFETY: `Dav1d` uses `dav1d`'s default allocator (not a thread-affine custom allocator), and
 // `decode_grid_cell()` flushes the context before constructing `SendCell` so no worker task threads
 // or `c->refs` retain references to `_picture`'s pixel buffers. `Dav1dPictureWrapper` owns a
 // ref-counted `Dav1dPicture` whose `Dav1dRef` / mutex-protected `Dav1dMemPool` are thread-safe to
-// unref from another thread. `image` holds `Pixels::Pointer` / `Pixels::Pointer16` slices
-// referencing only `_picture`'s pixel buffers, and field drop order ensures `image` is dropped
-// before `_picture`.
+// unref from another thread when the last `Arc` drops. `image` holds `Pixels::Pointer` /
+// `Pixels::Pointer16` slices referencing only `_picture`'s pixel buffers, and field drop order
+// ensures `image` is dropped before `_picture`.
 unsafe impl Send for SendCell {}
 
 impl Dav1d {
@@ -352,7 +363,7 @@ impl Dav1d {
     // `category` planes of `image` are cleared.
     fn set_picture_and_image(
         &mut self,
-        next_picture: Dav1dPictureWrapper,
+        next_picture: Arc<Dav1dPictureWrapper>,
         image: &mut Image,
         category: Category,
     ) -> AvifResult<()> {
@@ -615,7 +626,7 @@ impl Decoder for Dav1d {
             }
         }
         self.flush()?;
-        self.set_picture_and_image(next_picture, image, category)
+        self.set_picture_and_image(Arc::new(next_picture), image, category)
     }
 
     fn get_next_image_grid(
@@ -681,7 +692,7 @@ impl Decoder for Dav1d {
             }
         }
         self.flush()?;
-        self.set_picture_and_image(next_picture, image, category)
+        self.set_picture_and_image(Arc::new(next_picture), image, category)
     }
 }
 
