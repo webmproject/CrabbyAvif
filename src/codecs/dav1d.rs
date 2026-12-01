@@ -195,17 +195,11 @@ struct SendCell {
 unsafe impl Send for SendCell {}
 
 impl Dav1d {
-    // Safe to call repeatedly; reuses the existing context when `low_latency` matches and
-    // recreates it otherwise.
-    fn initialize_impl(&mut self, low_latency: bool) -> AvifResult<()> {
-        if self.context.is_some() {
-            if self.low_latency == low_latency {
-                return Ok(());
-            }
-            // Do not reuse a Dav1dContext across incompatible low_latency modes.
-            self.drop_impl();
-        }
-        let config = self.config.as_ref().ok_or(AvifError::InvalidArgument)?;
+    fn open_context(
+        config: &DecoderConfig,
+        max_threads: u32,
+        low_latency: bool,
+    ) -> AvifResult<*mut Dav1dContext> {
         let mut settings_uninit: MaybeUninit<Dav1dSettings> = MaybeUninit::zeroed();
         let settings_mut_ptr = settings_uninit.as_mut_ptr();
         // SAFETY: `settings_mut_ptr` is a valid, aligned, non-null pointer to zero-initialized
@@ -217,7 +211,7 @@ impl Dav1d {
         if low_latency {
             settings.max_frame_delay = 1;
         }
-        settings.n_threads = i32::try_from(config.max_threads)
+        settings.n_threads = i32::try_from(max_threads)
             .unwrap_or(1)
             .clamp(1, DAV1D_MAX_THREADS as _);
         settings.operating_point = config.operating_point as i32;
@@ -245,6 +239,21 @@ impl Dav1d {
         if ret != 0 || dec.is_null() {
             return AvifError::unknown_error(format!("dav1d_open returned {ret}"));
         }
+        Ok(dec)
+    }
+
+    // Safe to call repeatedly; reuses the existing context when `low_latency` matches and
+    // recreates it otherwise.
+    fn initialize_impl(&mut self, low_latency: bool) -> AvifResult<()> {
+        if self.context.is_some() {
+            if self.low_latency == low_latency {
+                return Ok(());
+            }
+            // Do not reuse a Dav1dContext across incompatible low_latency modes.
+            self.drop_impl();
+        }
+        let config = self.config.as_ref().ok_or(AvifError::InvalidArgument)?;
+        let dec = Self::open_context(config, config.max_threads, low_latency)?;
         self.context = Some(dec);
         self.low_latency = low_latency;
         Ok(())
@@ -261,24 +270,50 @@ impl Dav1d {
         }
     }
 
-    fn send_data(&self, data: &mut Dav1dDataWrapper) -> AvifResult<i32> {
-        let context = self
-            .context
-            .ok_or_else(|| AvifError::UnknownError("dav1d context is not initialized".into()))?;
+    /// # Safety
+    ///
+    /// `context` must be a valid non-null `*mut Dav1dContext` opened by `dav1d_open`, not yet
+    /// closed, and exclusively accessed for the duration of this call.
+    unsafe fn send_data_on_context(context: *mut Dav1dContext, data: &mut Dav1dDataWrapper) -> i32 {
         let data_ptr = data.mut_ptr();
-        // SAFETY: `context` is a valid non-null `*mut Dav1dContext` opened by `dav1d_open` and
-        // owned by `self`, and `data_ptr` points to a valid `Dav1dData` managed by `data`.
-        Ok(unsafe { dav1d_send_data(context, data_ptr) })
+        // SAFETY: Caller guarantees `context` is valid and exclusively accessed here, and
+        // `data_ptr` points to a valid `Dav1dData` managed by `data`.
+        unsafe { dav1d_send_data(context, data_ptr) }
     }
 
-    fn get_picture(&self, picture: &mut Dav1dPictureWrapper) -> AvifResult<i32> {
+    /// # Safety
+    ///
+    /// `context` must be a valid non-null `*mut Dav1dContext` opened by `dav1d_open`, not yet
+    /// closed, and exclusively accessed for the duration of this call.
+    unsafe fn get_picture_on_context(
+        context: *mut Dav1dContext,
+        picture: &mut Dav1dPictureWrapper,
+    ) -> i32 {
+        // Ensure any existing picture reference is unreffed and zeroed before `dav1d_get_picture`.
+        *picture = Dav1dPictureWrapper::default();
+        let picture_ptr = picture.mut_ptr();
+        // SAFETY: Caller guarantees `context` is valid and exclusively accessed here, and
+        // reassigning `Default::default()` above guarantees `picture_ptr` points to a fresh
+        // zero-initialized `Dav1dPicture`.
+        unsafe { dav1d_get_picture(context, picture_ptr) }
+    }
+
+    fn send_data(&mut self, data: &mut Dav1dDataWrapper) -> AvifResult<i32> {
         let context = self
             .context
             .ok_or_else(|| AvifError::UnknownError("dav1d context is not initialized".into()))?;
-        let picture_ptr = picture.mut_ptr();
-        // SAFETY: `context` is a valid non-null `*mut Dav1dContext` opened by `dav1d_open` and
-        // owned by `self`, and `picture_ptr` points to a valid zero-initialized `Dav1dPicture`.
-        Ok(unsafe { dav1d_get_picture(context, picture_ptr) })
+        // SAFETY: `context` was opened by `dav1d_open`, is owned by `self`, and `&mut self`
+        // guarantees exclusive access while `self.context` is open.
+        Ok(unsafe { Self::send_data_on_context(context, data) })
+    }
+
+    fn get_picture(&mut self, picture: &mut Dav1dPictureWrapper) -> AvifResult<i32> {
+        let context = self
+            .context
+            .ok_or_else(|| AvifError::UnknownError("dav1d context is not initialized".into()))?;
+        // SAFETY: `context` was opened by `dav1d_open`, is owned by `self`, and `&mut self`
+        // guarantees exclusive access while `self.context` is open.
+        Ok(unsafe { Self::get_picture_on_context(context, picture) })
     }
 
     fn picture_to_image(
@@ -544,10 +579,15 @@ impl Dav1d {
         })
     }
 
-    fn flush(&mut self) -> AvifResult<()> {
+    /// # Safety
+    ///
+    /// `context` must be a valid non-null `*mut Dav1dContext` opened by `dav1d_open`, not yet
+    /// closed, and exclusively accessed for the duration of this call.
+    unsafe fn drain_context(context: *mut Dav1dContext) -> AvifResult<()> {
         loop {
             let mut picture = Dav1dPictureWrapper::default();
-            let res = self.get_picture(&mut picture)?;
+            // SAFETY: Caller guarantees `context` is valid and exclusively accessed here.
+            let res = unsafe { Self::get_picture_on_context(context, &mut picture) };
             if res < 0 && res != DAV1D_EAGAIN {
                 return AvifError::unknown_error(format!("error draining buffered frames {res}"));
             }
@@ -556,6 +596,81 @@ impl Dav1d {
             }
         }
         Ok(())
+    }
+
+    fn flush(&mut self) -> AvifResult<()> {
+        let context = self
+            .context
+            .ok_or_else(|| AvifError::UnknownError("dav1d context is not initialized".into()))?;
+        // SAFETY: `context` was opened by `dav1d_open`, is owned by `self`, and `&mut self`
+        // guarantees exclusive access.
+        unsafe { Self::drain_context(context) }
+    }
+
+    /// # Safety
+    ///
+    /// `context` must be a valid non-null `*mut Dav1dContext` opened by `dav1d_open`, not yet
+    /// closed, and exclusively accessed for the duration of this call.
+    unsafe fn decode_payloads_on_context(
+        context: *mut Dav1dContext,
+        payloads: &[Vec<u8>],
+        spatial_id: u8,
+    ) -> AvifResult<Dav1dPictureWrapper> {
+        let total_payloads = payloads.len();
+        if total_payloads == 0 {
+            return AvifError::unknown_error("no payloads to decode");
+        }
+        let res = (|| -> AvifResult<Dav1dPictureWrapper> {
+            let mut payloads_iter = payloads.iter();
+            let mut data = Dav1dDataWrapper::default();
+            let max_retries = 500;
+            let mut retries = 0;
+            let mut got_picture_count = 0;
+            let next_picture: Dav1dPictureWrapper;
+            loop {
+                if !data.has_data() {
+                    if let Some(payload) = payloads_iter.next() {
+                        data.wrap(payload)?;
+                    }
+                }
+                if data.has_data() {
+                    // SAFETY: Caller guarantees `context` is valid and exclusively accessed here.
+                    let res = unsafe { Self::send_data_on_context(context, &mut data) };
+                    if res != 0 && res != DAV1D_EAGAIN {
+                        return AvifError::unknown_error(format!("dav1d_send_data returned {res}"));
+                    }
+                }
+                let mut picture = Dav1dPictureWrapper::default();
+                // SAFETY: Caller guarantees `context` is valid and exclusively accessed here.
+                let res = unsafe { Self::get_picture_on_context(context, &mut picture) };
+                if res != 0 && res != DAV1D_EAGAIN {
+                    return AvifError::unknown_error(format!("dav1d_get_picture returned {res}"));
+                } else if res == 0 && picture.use_layer(spatial_id) {
+                    got_picture_count += 1;
+                    retries = 0;
+                    if got_picture_count == total_payloads {
+                        next_picture = picture;
+                        break;
+                    }
+                } else {
+                    retries += 1;
+                    if retries > max_retries {
+                        return AvifError::unknown_error(format!(
+                            "dav1d_get_picture never returned a frame after {max_retries} calls"
+                        ));
+                    }
+                }
+            }
+            // SAFETY: Caller guarantees `context` is valid and exclusively accessed here.
+            unsafe { Self::drain_context(context) }?;
+            Ok(next_picture)
+        })();
+        if res.is_err() {
+            // SAFETY: Caller guarantees `context` is valid and exclusively accessed here; flush so
+            // partial packet or buffered state does not leak into future decodes.
+            unsafe { dav1d_flush(context) };
+        }
+        res
     }
 
     pub(crate) fn version() -> String {
@@ -579,8 +694,10 @@ impl Decoder for Dav1d {
     }
 
     fn initialize(&mut self, config: &DecoderConfig) -> AvifResult<()> {
+        let codec_config = config.codec_config.try_clone()?;
+        self.drop_impl();
         self.config = Some(DecoderConfig {
-            codec_config: config.codec_config.try_clone()?,
+            codec_config,
             ..*config
         });
         Ok(())
@@ -652,46 +769,17 @@ impl Decoder for Dav1d {
         // Do not leave stale planes in `image` if decoding fails before reaching
         // set_picture_and_image(), because the other fields of `image` may have changed since.
         image.free_planes(category.planes());
-        self.initialize_impl(false)?;
-        let mut payloads_iter = payloads.iter();
-        let mut data = Dav1dDataWrapper::default();
-        let max_retries = 500;
-        let mut retries = 0;
-        let mut got_picture_count = 0;
-        let next_picture: Dav1dPictureWrapper;
-        loop {
-            if !data.has_data() {
-                if let Some(payload) = payloads_iter.next() {
-                    data.wrap(payload)?;
-                }
-            }
-            if data.has_data() {
-                let res = self.send_data(&mut data)?;
-                if res != 0 && res != DAV1D_EAGAIN {
-                    return AvifError::unknown_error(format!("dav1d_send_data returned {res}"));
-                }
-            }
-            let mut picture = Dav1dPictureWrapper::default();
-            let res = self.get_picture(&mut picture)?;
-            if res != 0 && res != DAV1D_EAGAIN {
-                return AvifError::unknown_error(format!("dav1d_get_picture returned {res}"));
-            } else if res == 0 && picture.use_layer(spatial_id) {
-                got_picture_count += 1;
-                retries = 0;
-                if got_picture_count == payloads.len() {
-                    next_picture = picture;
-                    break;
-                }
-            } else {
-                retries += 1;
-                if retries > max_retries {
-                    return AvifError::unknown_error(format!(
-                        "dav1d_get_picture never returned a frame after {max_retries} calls"
-                    ));
-                }
-            }
+        if payloads.is_empty() {
+            return AvifError::unknown_error("no payloads to decode");
         }
-        self.flush()?;
+        self.initialize_impl(false)?;
+        let context = self
+            .context
+            .ok_or_else(|| AvifError::UnknownError("dav1d context is not initialized".into()))?;
+        // SAFETY: `context` was opened by `dav1d_open`, is owned by `self`, and `&mut self`
+        // guarantees exclusive access.
+        let next_picture =
+            unsafe { Self::decode_payloads_on_context(context, payloads, spatial_id)? };
         self.set_picture_and_image(Arc::new(next_picture), image, category)
     }
 }
@@ -781,5 +869,43 @@ mod tests {
             .is_err());
         dav1d.flush_context();
         assert!(dav1d.picture.is_none());
+    }
+
+    #[test]
+    fn get_last_image_and_initialize_reset_context() {
+        let mut dav1d = Dav1d::default();
+        let config = DecoderConfig {
+            operating_point: 0,
+            all_layers: false,
+            width: 64,
+            height: 64,
+            depth: 8,
+            max_threads: 2,
+            image_size_limit: None,
+            max_input_size: 0,
+            codec_config: CodecConfiguration::Av1(Av1CodecConfiguration::default()),
+            category: Category::Color,
+            android_mediacodec_output_color_format: AndroidMediaCodecOutputColorFormat::default(),
+        };
+        dav1d.initialize(&config).unwrap();
+        let mut image = Image::default();
+        assert!(matches!(
+            dav1d.get_last_image(&[], 0, &mut image, Category::Color),
+            Err(AvifError::UnknownError(ref msg)) if msg == "no payloads to decode"
+        ));
+        assert!(dav1d.context.is_none());
+
+        assert!(dav1d
+            .get_last_image(&[vec![0xff, 0x00]], 0, &mut image, Category::Color)
+            .is_err());
+        let ctx = dav1d.context.unwrap();
+        // SAFETY: `ctx` is initialized and exclusively owned by `dav1d`.
+        assert!(matches!(
+            unsafe { Dav1d::decode_payloads_on_context(ctx, &[], 0) },
+            Err(AvifError::UnknownError(ref msg)) if msg == "no payloads to decode"
+        ));
+        // Re-initializing tears down the prior context.
+        dav1d.initialize(&config).unwrap();
+        assert!(dav1d.context.is_none());
     }
 }
