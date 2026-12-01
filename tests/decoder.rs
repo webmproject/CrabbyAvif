@@ -1399,7 +1399,7 @@ fn progressive_partial_data() -> AvifResult<()> {
 // The native AV1 decoder does not support inter frames (image sequences), so this test only runs
 // with dav1d.
 #[allow(clippy::zero_prefixed_literal)]
-#[test_matrix(1u32..=2)]
+#[test_matrix([1u32, 2u32, 4u32, 8u32])]
 fn nth_image(max_threads: u32) {
     let mut decoder = get_decoder_with_codec("colors-animated-8bpc.avif", DAV1D);
     decoder.settings.max_threads = max_threads;
@@ -1410,13 +1410,32 @@ fn nth_image(max_threads: u32) {
     if !HAS_DECODER {
         return;
     }
+    let mut ref_decoder = get_decoder_with_codec("colors-animated-8bpc.avif", DAV1D);
+    ref_decoder.settings.max_threads = 1;
+    assert!(ref_decoder.parse().is_ok());
+
     assert!(decoder.nth_image(3).is_ok());
+    assert!(ref_decoder.nth_image(3).is_ok());
+    assert!(
+        utils::are_images_equal(decoder.image().unwrap(), ref_decoder.image().unwrap()).unwrap()
+    );
+
     assert!(decoder.next_image().is_ok());
+    assert!(ref_decoder.next_image().is_ok());
+    assert!(
+        utils::are_images_equal(decoder.image().unwrap(), ref_decoder.image().unwrap()).unwrap()
+    );
+
     assert!(decoder.next_image().is_err());
-    assert!(decoder.nth_image(1).is_ok());
-    assert!(decoder.nth_image(4).is_ok());
-    assert!(decoder.nth_image(1).is_ok());
-    assert!(decoder.nth_image(2).is_ok());
+
+    for index in [1, 4, 1, 2] {
+        assert!(decoder.nth_image(index).is_ok());
+        assert!(ref_decoder.nth_image(index).is_ok());
+        assert!(
+            utils::are_images_equal(decoder.image().unwrap(), ref_decoder.image().unwrap())
+                .unwrap()
+        );
+    }
     assert!(decoder.nth_image(50).is_err());
 }
 

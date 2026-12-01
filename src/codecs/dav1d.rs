@@ -195,10 +195,34 @@ struct SendCell {
 unsafe impl Send for SendCell {}
 
 impl Dav1d {
+    fn sequence_frame_delay(config: &DecoderConfig, n_threads: i32) -> i32 {
+        // Keep dav1d's default frame delay on 32-bit targets so large sequences cannot exhaust
+        // 32-bit address space across multiple retained `Dav1dFrameContext` instances.
+        if cfg!(target_pointer_width = "32") {
+            return 0;
+        }
+        // Each `Dav1dFrameContext` retains resolution- and depth-scaled buffers (`cf`/`cbi`/`lf`)
+        // across `dav1d_flush()` until `dav1d_close()`. Budget up to ~8 1080p 8-bit contexts so
+        // <= 1440p multi-threaded seeks saturate workers; for 4K/8K (`budget <= 2`), keep dav1d's
+        // default `fc_lut` (`0`) so large frames neither regress below `fc_lut` nor blow memory.
+        const MAX_FRAME_DELAY_WEIGHTED_PIXELS: u64 = 16_800_000;
+        let pixels = u64::from(config.width).saturating_mul(u64::from(config.height));
+        let depth_scale = if config.depth > 8 { 2 } else { 1 };
+        let weighted_pixels = pixels.saturating_mul(depth_scale);
+        if weighted_pixels == 0 {
+            return 0;
+        }
+        let max_by_res = (MAX_FRAME_DELAY_WEIGHTED_PIXELS / weighted_pixels).min(8) as i32;
+        if max_by_res <= 2 {
+            return 0;
+        }
+        n_threads.clamp(1, max_by_res)
+    }
+
     fn open_context(
         config: &DecoderConfig,
         max_threads: u32,
-        low_latency: bool,
+        frame_delay_override: Option<i32>,
     ) -> AvifResult<*mut Dav1dContext> {
         let mut settings_uninit: MaybeUninit<Dav1dSettings> = MaybeUninit::zeroed();
         let settings_mut_ptr = settings_uninit.as_mut_ptr();
@@ -208,12 +232,11 @@ impl Dav1d {
         // SAFETY: `settings_uninit` was zero-initialized (including `reserved` and any padding)
         // and all active fields were populated by `dav1d_default_settings`.
         let mut settings = unsafe { settings_uninit.assume_init() };
-        if low_latency {
-            settings.max_frame_delay = 1;
-        }
         settings.n_threads = i32::try_from(max_threads)
             .unwrap_or(1)
             .clamp(1, DAV1D_MAX_THREADS as _);
+        settings.max_frame_delay = frame_delay_override
+            .unwrap_or_else(|| Self::sequence_frame_delay(config, settings.n_threads));
         settings.operating_point = config.operating_point as i32;
         settings.all_layers = if config.all_layers { 1 } else { 0 };
         let frame_size_limit = match config.image_size_limit {
@@ -242,9 +265,11 @@ impl Dav1d {
         Ok(dec)
     }
 
-    // Safe to call repeatedly; reuses the existing context when `low_latency` matches and
-    // recreates it otherwise.
-    fn initialize_impl(&mut self, low_latency: bool) -> AvifResult<()> {
+    fn initialize_impl_with_delay(
+        &mut self,
+        low_latency: bool,
+        frame_delay_override: Option<i32>,
+    ) -> AvifResult<()> {
         if self.context.is_some() {
             if self.low_latency == low_latency {
                 return Ok(());
@@ -253,10 +278,17 @@ impl Dav1d {
             self.drop_impl();
         }
         let config = self.config.as_ref().ok_or(AvifError::InvalidArgument)?;
-        let dec = Self::open_context(config, config.max_threads, low_latency)?;
+        let frame_delay = if low_latency { Some(1) } else { frame_delay_override };
+        let dec = Self::open_context(config, config.max_threads, frame_delay)?;
         self.context = Some(dec);
         self.low_latency = low_latency;
         Ok(())
+    }
+
+    // Safe to call repeatedly; reuses the existing context when `low_latency` matches and
+    // recreates it otherwise.
+    fn initialize_impl(&mut self, low_latency: bool) -> AvifResult<()> {
+        self.initialize_impl_with_delay(low_latency, None)
     }
 
     fn drop_impl(&mut self) {
@@ -772,7 +804,11 @@ impl Decoder for Dav1d {
         if payloads.is_empty() {
             return AvifError::unknown_error("no payloads to decode");
         }
-        self.initialize_impl(false)?;
+        // Single-payload calls (e.g. sequential `next_image()`) gain no batch frame-level
+        // parallelism beyond `dav1d`'s `fc_lut` default (`0`), avoiding extra retained
+        // `Dav1dFrameContext` allocations while keeping `next_image()` throughput intact.
+        let frame_delay_override = (payloads.len() <= 1).then_some(0);
+        self.initialize_impl_with_delay(false, frame_delay_override)?;
         let context = self
             .context
             .ok_or_else(|| AvifError::UnknownError("dav1d context is not initialized".into()))?;
@@ -907,5 +943,62 @@ mod tests {
         // Re-initializing tears down the prior context.
         dav1d.initialize(&config).unwrap();
         assert!(dav1d.context.is_none());
+    }
+
+    #[test]
+    fn sequence_frame_delay_bounds_memory() {
+        let make_config = |width, height, depth| DecoderConfig {
+            operating_point: 0,
+            all_layers: false,
+            width,
+            height,
+            depth,
+            max_threads: 8,
+            image_size_limit: None,
+            max_input_size: 0,
+            codec_config: CodecConfiguration::Av1(Av1CodecConfiguration::default()),
+            category: Category::Color,
+            android_mediacodec_output_color_format: AndroidMediaCodecOutputColorFormat::default(),
+        };
+        if cfg!(target_pointer_width = "32") {
+            assert_eq!(
+                Dav1d::sequence_frame_delay(&make_config(1920, 1080, 8), 8),
+                0
+            );
+            return;
+        }
+        assert_eq!(Dav1d::sequence_frame_delay(&make_config(0, 1080, 8), 8), 0);
+        assert_eq!(
+            Dav1d::sequence_frame_delay(&make_config(1000, 1080, 8), 8),
+            8
+        );
+        assert_eq!(
+            Dav1d::sequence_frame_delay(&make_config(1920, 1080, 8), 4),
+            4
+        );
+        assert_eq!(
+            Dav1d::sequence_frame_delay(&make_config(1920, 1080, 8), 8),
+            8
+        );
+        assert_eq!(
+            Dav1d::sequence_frame_delay(&make_config(1920, 1080, 10), 8),
+            4
+        );
+        assert_eq!(
+            Dav1d::sequence_frame_delay(&make_config(2560, 1440, 8), 8),
+            4
+        );
+        assert_eq!(
+            Dav1d::sequence_frame_delay(&make_config(3840, 2160, 8), 8),
+            0
+        );
+        assert_eq!(
+            Dav1d::sequence_frame_delay(&make_config(3840, 2160, 10), 8),
+            0
+        );
+        assert_eq!(
+            Dav1d::sequence_frame_delay(&make_config(8192, 8192, 8), 8),
+            0
+        );
     }
 }
