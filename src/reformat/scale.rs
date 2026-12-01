@@ -19,11 +19,20 @@ use crate::*;
 
 use libyuv_sys::bindings::*;
 
-fn fixed_div(num: u32, div: u32) -> u32 {
+const LIBYUV_LIMIT: u32 = 16384;
+
+fn use_rust_scaler(src_width: u32, src_height: u32, dst_width: u32, dst_height: u32) -> bool {
+    src_width > LIBYUV_LIMIT
+        || src_height > LIBYUV_LIMIT
+        || dst_width > LIBYUV_LIMIT
+        || dst_height > LIBYUV_LIMIT
+}
+
+fn fixed_div(num: u32, div: u32) -> u64 {
     if div == 0 {
         return 0;
     }
-    (((num as u64) << 16) / div as u64) as u32
+    ((num as u64) << 16) / div as u64
 }
 
 fn scale_slope(
@@ -31,7 +40,7 @@ fn scale_slope(
     src_height: u32,
     dst_width: u32,
     dst_height: u32,
-) -> (u32, u32, u32, u32) {
+) -> (u64, u64, u64, u64) {
     let dx = fixed_div(src_width, dst_width);
     let dy = fixed_div(src_height, dst_height);
     let x = dx >> 1;
@@ -39,73 +48,59 @@ fn scale_slope(
     (x, y, dx, dy)
 }
 
-fn scale_cols(dst: &mut [u8], src: &[u8], dst_width: u32, mut x: u32, dx: u32) {
-    if dst_width == 0 {
-        return;
-    }
-    let mut j = 0;
-    let mut dst_idx = 0;
-    while j + 1 < dst_width {
-        dst[dst_idx] = src[(x >> 16) as usize];
+fn scale_cols(dst: &mut [u8], src: &[u8], mut x: u64, dx: u64) -> AvifResult<()> {
+    for dst_pixel in dst {
+        *dst_pixel = *src.get((x >> 16) as usize).ok_or(AvifError::NoContent)?;
         x += dx;
-        dst[dst_idx + 1] = src[(x >> 16) as usize];
-        x += dx;
-        dst_idx += 2;
-        j += 2;
     }
-    if (dst_width & 1) != 0 {
-        dst[dst_idx] = src[(x >> 16) as usize];
-    }
+    Ok(())
 }
 
-fn scale_cols16(dst: &mut [u16], src: &[u16], dst_width: u32, mut x: u32, dx: u32) {
-    if dst_width == 0 {
-        return;
-    }
-    let mut j = 0;
-    let mut dst_idx = 0;
-    while j + 1 < dst_width {
-        dst[dst_idx] = src[(x >> 16) as usize];
+fn scale_cols16(
+    dst: &mut [u16],
+    src: &[u16],
+    mut x: u64,
+    dx: u64,
+    right_shift: u8,
+) -> AvifResult<()> {
+    for dst_pixel in dst {
+        *dst_pixel = *src.get((x >> 16) as usize).ok_or(AvifError::NoContent)? >> right_shift;
         x += dx;
-        dst[dst_idx + 1] = src[(x >> 16) as usize];
-        x += dx;
-        dst_idx += 2;
-        j += 2;
     }
-    if (dst_width & 1) != 0 {
-        dst[dst_idx] = src[(x >> 16) as usize];
-    }
+    Ok(())
 }
 
-fn scale_uv_cols(dst: &mut [u8], src: &[u8], dst_width: u32, mut x: u64, dx: u32) {
-    if dst_width == 0 {
-        return;
-    }
-    let mut j = 0;
-    let mut dst_idx = 0;
-    while j + 1 < dst_width {
+fn scale_uv_cols(dst: &mut [u8], src: &[u8], mut x: u64, dx: u64) -> AvifResult<()> {
+    for dst_pair in dst.chunks_exact_mut(2) {
         let src_idx = ((x >> 16) as usize) * 2;
-        dst[dst_idx] = src[src_idx];
-        dst[dst_idx + 1] = src[src_idx + 1];
-        x += dx as u64;
+        if let ([d0, d1], Some([s0, s1])) = (dst_pair, src.get(src_idx..src_idx + 2)) {
+            *d0 = *s0;
+            *d1 = *s1;
+        } else {
+            return AvifError::no_content();
+        }
+        x += dx;
+    }
+    Ok(())
+}
 
-        let src_idx = ((x >> 16) as usize) * 2;
-        dst[dst_idx + 2] = src[src_idx];
-        dst[dst_idx + 3] = src[src_idx + 1];
-        x += dx as u64;
-
-        dst_idx += 4;
-        j += 2;
+fn scale_p010_chroma_col(
+    dst: &mut [u16],
+    src: &[u16],
+    mut x: u64,
+    dx: u64,
+    offset: usize,
+) -> AvifResult<()> {
+    for dst_pixel in dst {
+        let src_idx = ((x >> 16) as usize) * 2 + offset;
+        *dst_pixel = *src.get(src_idx).ok_or(AvifError::NoContent)? >> 6;
+        x += dx;
     }
-    if (dst_width & 1) != 0 {
-        let src_idx = ((x >> 16) as usize) * 2;
-        dst[dst_idx] = src[src_idx];
-        dst[dst_idx + 1] = src[src_idx + 1];
-    }
+    Ok(())
 }
 
 impl Image {
-    fn scale_plane_impl(&mut self, src: &Image, plane: Plane) -> AvifResult<()> {
+    fn scale_plane_impl(&mut self, src: &Image, plane: Plane, right_shift: u8) -> AvifResult<()> {
         let dst_width = self.width(plane);
         let dst_height = self.height(plane);
         if dst_width == 0 || dst_height == 0 {
@@ -119,26 +114,62 @@ impl Image {
         );
         if src.depth > 8 {
             for i in 0..dst_height as u32 {
-                let src_row = src.row16(plane, y >> 16)?;
+                let src_row = src.row16(plane, (y >> 16) as u32)?;
                 let dst_row = self.row16_mut(plane, i)?;
-                scale_cols16(dst_row, src_row, dst_width as u32, x, dx);
+                scale_cols16(dst_row, src_row, x, dx, right_shift)?;
                 y += dy;
             }
         } else {
             for i in 0..dst_height as u32 {
-                let src_row = src.row(plane, y >> 16)?;
+                let src_row = src.row(plane, (y >> 16) as u32)?;
                 let dst_row = self.row_mut(plane, i)?;
-                scale_cols(dst_row, src_row, dst_width as u32, x, dx);
+                scale_cols(dst_row, src_row, x, dx)?;
                 y += dy;
             }
         }
         Ok(())
     }
 
-    fn scale_impl(&mut self, src: &Image, category: Category) -> AvifResult<()> {
+    fn scale_p010_chroma_impl(&mut self, src: &Image) -> AvifResult<()> {
+        let dst_width = self.width(Plane::U);
+        let dst_height = self.height(Plane::U);
+        if dst_width == 0 || dst_height == 0 {
+            return Ok(());
+        }
+        let (x, mut y, dx, dy) = scale_slope(
+            src.width(Plane::U) as u32 / 2,
+            src.height(Plane::U) as u32,
+            dst_width as u32,
+            dst_height as u32,
+        );
+        for i in 0..dst_height as u32 {
+            let src_row = src.row16(Plane::U, (y >> 16) as u32)?;
+            scale_p010_chroma_col(self.row16_mut(Plane::U, i)?, src_row, x, dx, 0)?;
+            scale_p010_chroma_col(self.row16_mut(Plane::V, i)?, src_row, x, dx, 1)?;
+            y += dy;
+        }
+        Ok(())
+    }
+
+    fn scale_impl(&mut self, src: &Image, category: Category, src_is_p010: bool) -> AvifResult<()> {
         if src.width < self.width || src.height < self.height {
             // This function only supports scaling down.
             return Err(AvifError::NotImplemented);
+        }
+        if src_is_p010 {
+            if category == Category::Alpha {
+                if src.has_plane(Plane::A) && self.has_plane(Plane::A) {
+                    self.scale_plane_impl(src, Plane::A, 6)?;
+                }
+            } else {
+                if src.has_plane(Plane::Y) && self.has_plane(Plane::Y) {
+                    self.scale_plane_impl(src, Plane::Y, 6)?;
+                }
+                if src.has_plane(Plane::U) && self.has_plane(Plane::U) && self.has_plane(Plane::V) {
+                    self.scale_p010_chroma_impl(src)?;
+                }
+            }
+            return Ok(());
         }
         if category != Category::Alpha
             && (self.yuv_format == PixelFormat::AndroidNv12
@@ -147,7 +178,7 @@ impl Image {
             if self.width < 2 || self.height < 2 {
                 return Err(AvifError::NotImplemented);
             }
-            self.scale_plane_impl(src, Plane::Y)?;
+            self.scale_plane_impl(src, Plane::Y, 0)?;
             let plane = Plane::U;
             // scale_slope and scale_uv_cols expect the width of one chroma plane whereas
             // self.width(plane) will return the width of the interleaved chrome planes in case of
@@ -161,9 +192,9 @@ impl Image {
                 dst_height as u32,
             );
             for i in 0..dst_height as u32 {
-                let src_row = src.row(plane, y >> 16)?;
+                let src_row = src.row(plane, (y >> 16) as u32)?;
                 let dst_row = self.row_mut(plane, i)?;
-                scale_uv_cols(dst_row, src_row, dst_width as u32, x as u64, dx);
+                scale_uv_cols(dst_row, src_row, x, dx)?;
                 y += dy;
             }
             return Ok(());
@@ -172,7 +203,7 @@ impl Image {
             if !src.has_plane(*plane) || !self.has_plane(*plane) {
                 continue;
             }
-            self.scale_plane_impl(src, *plane)?;
+            self.scale_plane_impl(src, *plane, 0)?;
         }
         Ok(())
     }
@@ -341,15 +372,23 @@ impl Image {
         }
         let orig_width = self.width;
         let orig_height = self.height;
+        let orig_is_p010 = self.yuv_format == PixelFormat::AndroidP010;
         let has_color =
             self.has_plane(Plane::Y) || self.has_plane(Plane::U) || self.has_plane(Plane::V);
         if has_color {
-            self.scale_category(width, height, Category::Color)?;
+            self.scale_category_impl(width, height, Category::Color, orig_is_p010, true)?;
         }
         if self.has_plane(Plane::A) {
             self.width = orig_width;
             self.height = orig_height;
-            if let Err(err) = self.scale_category(width, height, Category::Alpha) {
+            // If `Category::Color` already ran `convert_p010_to_i010()`, `Plane::A` was already
+            // downshifted and `self.yuv_format` became `Yuv420`. If `Category::Color` used the
+            // direct Rust scaler (> LIBYUV_LIMIT), `Plane::A` still holds P010 samples.
+            let alpha_is_p010 = self.yuv_format == PixelFormat::AndroidP010
+                || (orig_is_p010 && use_rust_scaler(orig_width, orig_height, width, height));
+            if let Err(err) =
+                self.scale_category_impl(width, height, Category::Alpha, alpha_is_p010, false)
+            {
                 if has_color {
                     self.width = width;
                     self.height = height;
@@ -377,23 +416,30 @@ impl Image {
         height: u32,
         category: Category,
     ) -> AvifResult<()> {
+        let is_p010 = self.yuv_format == PixelFormat::AndroidP010;
+        self.scale_category_impl(width, height, category, is_p010, false)
+    }
+
+    fn scale_category_impl(
+        &mut self,
+        width: u32,
+        height: u32,
+        category: Category,
+        mut src_is_p010: bool,
+        defer_p010_alpha: bool,
+    ) -> AvifResult<()> {
         if self.width == width && self.height == height {
             return Ok(());
         }
         if width == 0 || height == 0 {
             return AvifError::invalid_argument();
         }
-        const LIBYUV_LIMIT: u32 = 16384;
         const LIMIT: u32 = crate::reformat::SCALE_LIMIT;
         if self.width > LIMIT || self.height > LIMIT || width > LIMIT || height > LIMIT {
             return AvifError::not_implemented();
         }
-        if (self.width > LIBYUV_LIMIT
-            || self.height > LIBYUV_LIMIT
-            || width > LIBYUV_LIMIT
-            || height > LIBYUV_LIMIT)
-            && (width > self.width || height > self.height)
-        {
+        let rust_scaler = use_rust_scaler(self.width, self.height, width, height);
+        if rust_scaler && (width > self.width || height > self.height) {
             return AvifError::not_implemented();
         }
         // The destination planes are only reallocated when the Y plane is present. Reject images
@@ -404,8 +450,30 @@ impl Image {
         {
             return AvifError::invalid_argument();
         }
-        if self.yuv_format == PixelFormat::AndroidP010 {
-            self.convert_p010_to_i010()?;
+        if src_is_p010 {
+            if !rust_scaler
+                || (category == Category::Alpha
+                    && self.has_plane(Plane::Y)
+                    && self.yuv_format == PixelFormat::AndroidP010)
+            {
+                self.convert_p010_to_i010()?;
+                src_is_p010 = false;
+            } else {
+                if self.depth <= 8 || (!self.has_plane(Plane::Y) && !self.has_plane(Plane::A)) {
+                    return AvifError::no_content();
+                }
+                if category != Category::Alpha && self.has_plane(Plane::Y) {
+                    let _ = self.validate_scale_plane(Plane::Y)?;
+                    let _ = self.validate_scale_plane(Plane::U)?;
+                }
+                if !defer_p010_alpha && category != Category::Alpha && self.has_plane(Plane::A) {
+                    let _ = self.validate_scale_plane(Plane::A)?;
+                    self.downshift_p010_alpha()?;
+                }
+                if category == Category::Alpha && self.has_plane(Plane::A) {
+                    let _ = self.validate_scale_plane(Plane::A)?;
+                }
+            }
         }
         let planes = category.planes();
         // Move the planes for this category into `src`; they will be reallocated in `self` below.
@@ -421,8 +489,13 @@ impl Image {
         let scale_factor = self.width / width;
         self.width = width;
         self.height = height;
-        self.depth = src.depth;
-        self.yuv_format = src.yuv_format;
+        if src_is_p010 {
+            self.depth = 10;
+            self.yuv_format = PixelFormat::Yuv420;
+        } else {
+            self.depth = src.depth;
+            self.yuv_format = src.yuv_format;
+        }
         if src.has_plane(Plane::Y) || src.has_plane(Plane::A) {
             if src.width > LIMIT || src.height > LIMIT || self.width > LIMIT || self.height > LIMIT
             {
@@ -435,12 +508,8 @@ impl Image {
                 self.allocate_planes(Category::Alpha)?;
             }
         }
-        if src.width > LIBYUV_LIMIT
-            || src.height > LIBYUV_LIMIT
-            || self.width > LIBYUV_LIMIT
-            || self.height > LIBYUV_LIMIT
-        {
-            return self.scale_impl(&src, category);
+        if rust_scaler {
+            return self.scale_impl(&src, category, src_is_p010);
         }
         if category != Category::Alpha
             && (self.yuv_format == PixelFormat::AndroidNv12
@@ -823,6 +892,150 @@ mod tests {
         for y in 0..2 {
             assert!(image.row16(Plane::Y, y)?.iter().all(|&v| v == 700));
             assert!(image.row16(Plane::A, y)?.iter().all(|&v| v == 900));
+        }
+        assert!(image.row16(Plane::U, 0)?.iter().all(|&v| v == 512));
+        assert!(image.row16(Plane::V, 0)?.iter().all(|&v| v == 512));
+        Ok(())
+    }
+
+    #[test]
+    fn scale_limit_u64_slope_no_overflow() -> AvifResult<()> {
+        let mut image = image::Image {
+            width: 65536,
+            height: 4,
+            depth: 8,
+            yuv_format: PixelFormat::Yuv400,
+            ..Default::default()
+        };
+        image.allocate_planes(Category::Color)?;
+        for y in 0..4 {
+            let row = image.row_mut(Plane::Y, y)?;
+            row.fill(123);
+            row[32768] = 222;
+        }
+        image.scale(1, 2)?;
+        assert_eq!(image.width, 1);
+        assert_eq!(image.height, 2);
+        for y in 0..2 {
+            assert_eq!(image.row(Plane::Y, y)?[0], 222);
+        }
+
+        let mut image2 = image::Image {
+            width: 65536,
+            height: 4,
+            depth: 8,
+            yuv_format: PixelFormat::Yuv400,
+            ..Default::default()
+        };
+        image2.allocate_planes(Category::Color)?;
+        for y in 0..4 {
+            let row = image2.row_mut(Plane::Y, y)?;
+            row.fill(123);
+            row[16384] = 111;
+            row[49152] = 233;
+        }
+        image2.scale(2, 2)?;
+        assert_eq!(image2.width, 2);
+        assert_eq!(image2.height, 2);
+        for y in 0..2 {
+            assert_eq!(image2.row(Plane::Y, y)?[0], 111);
+            assert_eq!(image2.row(Plane::Y, y)?[1], 233);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scale_large_android_p010_alpha_then_color() -> AvifResult<()> {
+        let mut image = image::Image {
+            width: 32768,
+            height: 4,
+            depth: 16,
+            yuv_format: PixelFormat::AndroidP010,
+            ..Default::default()
+        };
+        image.allocate_planes(Category::Color)?;
+        image.allocate_planes(Category::Alpha)?;
+        for y in 0..4 {
+            image.row16_mut(Plane::Y, y)?.fill(600u16 << 6);
+            image.row16_mut(Plane::A, y)?.fill(800u16 << 6);
+        }
+        for y in 0..2 {
+            image.row16_mut(Plane::U, y)?.fill(512u16 << 6);
+        }
+        image.scale_category(6, 2, Category::Alpha)?;
+        image.width = 32768;
+        image.height = 4;
+        image.scale_category(6, 2, Category::Color)?;
+        assert_eq!(image.depth, 10);
+        assert_eq!(image.yuv_format, PixelFormat::Yuv420);
+        for y in 0..2 {
+            assert!(image.row16(Plane::Y, y)?.iter().all(|&v| v == 600));
+            assert!(image.row16(Plane::A, y)?.iter().all(|&v| v == 800));
+        }
+        assert!(image.row16(Plane::U, 0)?.iter().all(|&v| v == 512));
+        assert!(image.row16(Plane::V, 0)?.iter().all(|&v| v == 512));
+        Ok(())
+    }
+
+    #[test]
+    fn scale_large_android_p010_color_and_alpha() -> AvifResult<()> {
+        let mut image = image::Image {
+            width: 32768,
+            height: 4,
+            depth: 16,
+            yuv_format: PixelFormat::AndroidP010,
+            ..Default::default()
+        };
+        image.allocate_planes(Category::Color)?;
+        image.allocate_planes(Category::Alpha)?;
+        for y in 0..4 {
+            image.row16_mut(Plane::Y, y)?.fill(600u16 << 6);
+            image.row16_mut(Plane::A, y)?.fill(800u16 << 6);
+        }
+        for y in 0..2 {
+            image.row16_mut(Plane::U, y)?.fill(512u16 << 6);
+        }
+        image.scale_category(6, 2, Category::Color)?;
+        image.width = 32768;
+        image.height = 4;
+        image.scale_category(6, 2, Category::Alpha)?;
+        assert_eq!(image.depth, 10);
+        assert_eq!(image.yuv_format, PixelFormat::Yuv420);
+        for y in 0..2 {
+            assert!(image.row16(Plane::Y, y)?.iter().all(|&v| v == 600));
+            assert!(image.row16(Plane::A, y)?.iter().all(|&v| v == 800));
+        }
+        assert!(image.row16(Plane::U, 0)?.iter().all(|&v| v == 512));
+        assert!(image.row16(Plane::V, 0)?.iter().all(|&v| v == 512));
+        Ok(())
+    }
+
+    #[test]
+    fn scale_large_android_p010_owned_scale() -> AvifResult<()> {
+        let mut image = image::Image {
+            width: 32768,
+            height: 4,
+            depth: 16,
+            yuv_format: PixelFormat::AndroidP010,
+            ..Default::default()
+        };
+        image.allocate_planes(Category::Color)?;
+        image.allocate_planes(Category::Alpha)?;
+        for y in 0..4 {
+            image.row16_mut(Plane::Y, y)?.fill(600u16 << 6);
+            image.row16_mut(Plane::A, y)?.fill(800u16 << 6);
+        }
+        for y in 0..2 {
+            image.row16_mut(Plane::U, y)?.fill(512u16 << 6);
+        }
+        image.scale(6, 2)?;
+        assert_eq!(image.width, 6);
+        assert_eq!(image.height, 2);
+        assert_eq!(image.depth, 10);
+        assert_eq!(image.yuv_format, PixelFormat::Yuv420);
+        for y in 0..2 {
+            assert!(image.row16(Plane::Y, y)?.iter().all(|&v| v == 600));
+            assert!(image.row16(Plane::A, y)?.iter().all(|&v| v == 800));
         }
         assert!(image.row16(Plane::U, 0)?.iter().all(|&v| v == 512));
         assert!(image.row16(Plane::V, 0)?.iter().all(|&v| v == 512));
