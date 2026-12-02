@@ -27,8 +27,11 @@ use crabby_avif::{MatrixCoefficients, PixelFormat};
 const SDR_WHITE_NITS: f32 = 203.0;
 const PQ_MAX_NITS: f32 = 10000.0;
 const HLG_PEAK_LUMINANCE_NITS: f32 = 1000.0;
+const HLG_OOTF_GAMMA: f32 = 1.2;
+const HLG_A: f32 = 0.178_832_77;
+const HLG_B: f32 = 0.284_668_92; // 1 - 4 * a
+const HLG_C: f32 = 0.559_910_7; // 0.5 - a * ln(4 * a)
 const EPSILON_F64: f64 = 1e-12;
-#[cfg(any(test, feature = "encoder"))]
 const EPSILON_F32: f32 = 1e-10;
 
 fn try_alloc_vec<T: Clone>(elem: T, len: usize) -> AvifResult<Vec<T>> {
@@ -144,27 +147,77 @@ fn to_gamma_pq(linear: f32) -> f32 {
     }
 }
 
-fn to_linear_hlg(gamma: f32) -> f32 {
-    if gamma < 0.0 {
-        return 0.0;
-    }
-    let linear = if gamma <= 0.5 {
-        ((gamma * gamma) * (1.0 / 3.0)).powf(1.2)
+// HLG Inverse OETF (Table 5 in ITU-R BT.2100).
+// Maps a non-linear HLG signal E' in [0.0, 1.0] to scene-referred linear light E_S in [0.0, 1.0].
+fn hlg_inverse_oetf(gamma: f32) -> f32 {
+    if gamma <= 0.0 || gamma.is_nan() {
+        0.0
+    } else if gamma <= 0.5 {
+        (gamma * gamma) * (1.0 / 3.0)
+    } else if gamma < 1.0 {
+        (((gamma - HLG_C) / HLG_A).exp() + HLG_B) / 12.0
     } else {
-        ((((gamma - 0.559_910_7) / 0.178_832_77).exp() + 0.284_668_92) / 12.0).powf(1.2)
-    };
-    linear * HLG_PEAK_LUMINANCE_NITS / SDR_WHITE_NITS
+        1.0
+    }
 }
 
-fn to_gamma_hlg(linear: f32) -> f32 {
-    let scaled = (linear * SDR_WHITE_NITS / HLG_PEAK_LUMINANCE_NITS).clamp(0.0, 1.0);
-    let inv_ootf = scaled.powf(1.0 / 1.2);
-    if inv_ootf <= 0.0 {
+// HLG Reference OETF (Table 5 in ITU-R BT.2100).
+// Maps scene-referred linear light E_S in [0.0, 1.0] to a non-linear HLG signal E' in [0.0, 1.0].
+fn hlg_oetf(linear: f32) -> f32 {
+    if linear <= 0.0 || linear.is_nan() {
         0.0
-    } else if inv_ootf <= 1.0 / 12.0 {
-        (3.0 * inv_ootf).sqrt()
+    } else if linear <= 1.0 / 12.0 {
+        (3.0 * linear).sqrt()
+    } else if linear < 1.0 {
+        HLG_A * (12.0 * linear - HLG_B).ln() + HLG_C
     } else {
-        0.178_832_77 * (12.0 * inv_ootf - 0.284_668_92).ln() + 0.559_910_7
+        1.0
+    }
+}
+
+// HLG Reference EOTF (Inverse OETF followed by Reference OOTF, Table 5 in ITU-R BT.2100).
+// Assumes nominal peak display luminance Lw = 1000 nits (gamma = 1.2, Lb = 0) and scales
+// display linear light so that SDR white (203 nits) is 1.0 (extended SDR).
+// Note that this differs from ITU-T H.273 which specifies the OETF without the OOTF.
+fn to_linear_hlg(rgb: &mut [f32; 3], y_coeffs: &[f32; 3]) {
+    for ch in rgb.iter_mut() {
+        *ch = hlg_inverse_oetf(*ch);
+    }
+
+    // Reference OOTF: F_D = alpha * Y_S^(gamma - 1) * E_S,
+    // where Y_S = kr * R_S + kg * G_S + kb * B_S.
+    let ys = y_coeffs[0] * rgb[0] + y_coeffs[1] * rgb[1] + y_coeffs[2] * rgb[2];
+    let scale = if ys > 0.0 {
+        ys.powf(HLG_OOTF_GAMMA - 1.0) * (HLG_PEAK_LUMINANCE_NITS / SDR_WHITE_NITS)
+    } else {
+        0.0
+    };
+    for ch in rgb.iter_mut() {
+        *ch *= scale;
+    }
+}
+
+// HLG Inverse EOTF (Inverse OOTF followed by OETF, Table 5 and Note 5i in ITU-R BT.2100).
+fn to_gamma_hlg(rgb: &mut [f32; 3], y_coeffs: &[f32; 3]) {
+    // Scale from extended SDR range to [0.0, 1.0] (1.0 = HLG_PEAK_LUMINANCE_NITS) and clamp.
+    let inv_peak_scale = SDR_WHITE_NITS / HLG_PEAK_LUMINANCE_NITS;
+    for ch in rgb.iter_mut() {
+        *ch = (*ch * inv_peak_scale).clamp(0.0, 1.0);
+    }
+
+    // Inverse OOTF (Note 5i): E_S = Y_D^((1 - gamma) / gamma) * F_D,
+    // where Y_D = kr * R_D + kg * G_D + kb * B_D.
+    let yd = y_coeffs[0] * rgb[0] + y_coeffs[1] * rgb[1] + y_coeffs[2] * rgb[2];
+    if yd <= 0.0 || yd.is_nan() {
+        *rgb = [0.0; 3];
+        return;
+    }
+
+    let scale = yd.powf((1.0 - HLG_OOTF_GAMMA) / HLG_OOTF_GAMMA);
+    for ch in rgb.iter_mut() {
+        // Scene-linear values can exceed 1.0 for bright saturated colors near peak luminance
+        // (e.g. pure BT.2020 blue at 1000 nits yields B_S ~= 1.60); hlg_oetf() clamps to [0.0, 1.0].
+        *ch = hlg_oetf(*ch * scale);
     }
 }
 
@@ -272,43 +325,78 @@ fn to_gamma_bt1361(linear: f32) -> f32 {
     }
 }
 
-pub fn gamma_to_linear_fn(tc: TransferCharacteristics) -> fn(f32) -> f32 {
-    match tc {
-        TransferCharacteristics::Bt470m => |g| g.clamp(0.0, 1.0).powf(2.2),
-        TransferCharacteristics::Bt470bg => |g| g.clamp(0.0, 1.0).powf(2.8),
-        TransferCharacteristics::Smpte240 => to_linear_smpte240,
-        TransferCharacteristics::Linear => |g| g.clamp(0.0, 1.0),
-        TransferCharacteristics::Log100 => to_linear_log100,
-        TransferCharacteristics::Log100Sqrt10 => to_linear_log100_sqrt10,
-        TransferCharacteristics::Iec61966 => to_linear_iec61966,
-        TransferCharacteristics::Bt1361 => to_linear_bt1361,
-        TransferCharacteristics::Srgb => to_linear_srgb,
-        TransferCharacteristics::Pq => to_linear_pq,
-        TransferCharacteristics::Smpte428 => |g| g.clamp(0.0, 1.0).powf(2.6) / 0.916_555_3,
-        TransferCharacteristics::Hlg => to_linear_hlg,
-        // Bt709, Bt601, Bt2020_10bit, Bt2020_12bit, and unknown TCs default to Rec. 709.
-        _ => to_linear_709,
-    }
+#[derive(Clone, Copy)]
+enum TransferKind {
+    PerChannel(fn(f32) -> f32),
+    HlgToLinear([f32; 3]),
+    HlgToGamma([f32; 3]),
 }
 
-pub fn linear_to_gamma_fn(tc: TransferCharacteristics) -> fn(f32) -> f32 {
-    match tc {
-        TransferCharacteristics::Bt470m => |l| l.clamp(0.0, 1.0).powf(1.0 / 2.2),
-        TransferCharacteristics::Bt470bg => |l| l.clamp(0.0, 1.0).powf(1.0 / 2.8),
-        TransferCharacteristics::Smpte240 => to_gamma_smpte240,
-        TransferCharacteristics::Linear => |l| l.clamp(0.0, 1.0),
-        TransferCharacteristics::Log100 => to_gamma_log100,
-        TransferCharacteristics::Log100Sqrt10 => to_gamma_log100_sqrt10,
-        TransferCharacteristics::Iec61966 => to_gamma_iec61966,
-        TransferCharacteristics::Bt1361 => to_gamma_bt1361,
-        TransferCharacteristics::Srgb => to_gamma_srgb,
-        TransferCharacteristics::Pq => to_gamma_pq,
-        TransferCharacteristics::Smpte428 => {
-            |l| (0.916_555_3 * l.max(0.0)).min(1.0).powf(1.0 / 2.6)
+/// Maps RGB pixels in place between gamma-encoded `[0.0, 1.0]` values and linear extended SDR
+/// values (where `1.0` = SDR white = 203 nits).
+///
+/// For HLG, couples all three RGB channels via the ITU-R BT.2100 Reference OOTF / Inverse OOTF
+/// using luminance weights derived from the color primaries.
+#[derive(Clone, Copy)]
+pub struct TransferFunction(TransferKind);
+
+impl TransferFunction {
+    pub fn gamma_to_linear(tc: TransferCharacteristics, cp: ColorPrimaries) -> AvifResult<Self> {
+        if tc == TransferCharacteristics::Hlg {
+            return Ok(Self(TransferKind::HlgToLinear(compute_y_coeffs(cp)?)));
         }
-        TransferCharacteristics::Hlg => to_gamma_hlg,
-        // Bt709, Bt601, Bt2020_10bit, Bt2020_12bit, and unknown TCs default to Rec. 709.
-        _ => to_gamma_709,
+        let func: fn(f32) -> f32 = match tc {
+            TransferCharacteristics::Bt470m => |g| g.clamp(0.0, 1.0).powf(2.2),
+            TransferCharacteristics::Bt470bg => |g| g.clamp(0.0, 1.0).powf(2.8),
+            TransferCharacteristics::Smpte240 => to_linear_smpte240,
+            TransferCharacteristics::Linear => |g| g.clamp(0.0, 1.0),
+            TransferCharacteristics::Log100 => to_linear_log100,
+            TransferCharacteristics::Log100Sqrt10 => to_linear_log100_sqrt10,
+            TransferCharacteristics::Iec61966 => to_linear_iec61966,
+            TransferCharacteristics::Bt1361 => to_linear_bt1361,
+            TransferCharacteristics::Srgb => to_linear_srgb,
+            TransferCharacteristics::Pq => to_linear_pq,
+            TransferCharacteristics::Smpte428 => |g| g.clamp(0.0, 1.0).powf(2.6) / 0.916_555_3,
+            // Bt709, Bt601, Bt2020_10bit, Bt2020_12bit, and unknown TCs default to Rec. 709.
+            _ => to_linear_709,
+        };
+        Ok(Self(TransferKind::PerChannel(func)))
+    }
+
+    pub fn linear_to_gamma(tc: TransferCharacteristics, cp: ColorPrimaries) -> AvifResult<Self> {
+        if tc == TransferCharacteristics::Hlg {
+            return Ok(Self(TransferKind::HlgToGamma(compute_y_coeffs(cp)?)));
+        }
+        let func: fn(f32) -> f32 = match tc {
+            TransferCharacteristics::Bt470m => |l| l.clamp(0.0, 1.0).powf(1.0 / 2.2),
+            TransferCharacteristics::Bt470bg => |l| l.clamp(0.0, 1.0).powf(1.0 / 2.8),
+            TransferCharacteristics::Smpte240 => to_gamma_smpte240,
+            TransferCharacteristics::Linear => |l| l.clamp(0.0, 1.0),
+            TransferCharacteristics::Log100 => to_gamma_log100,
+            TransferCharacteristics::Log100Sqrt10 => to_gamma_log100_sqrt10,
+            TransferCharacteristics::Iec61966 => to_gamma_iec61966,
+            TransferCharacteristics::Bt1361 => to_gamma_bt1361,
+            TransferCharacteristics::Srgb => to_gamma_srgb,
+            TransferCharacteristics::Pq => to_gamma_pq,
+            TransferCharacteristics::Smpte428 => {
+                |l| (0.916_555_3 * l.max(0.0)).min(1.0).powf(1.0 / 2.6)
+            }
+            // Bt709, Bt601, Bt2020_10bit, Bt2020_12bit, and unknown TCs default to Rec. 709.
+            _ => to_gamma_709,
+        };
+        Ok(Self(TransferKind::PerChannel(func)))
+    }
+
+    pub fn apply(&self, rgb: &mut [f32; 3]) {
+        match &self.0 {
+            TransferKind::PerChannel(f) => {
+                for ch in rgb.iter_mut() {
+                    *ch = f(*ch);
+                }
+            }
+            TransferKind::HlgToLinear(y_coeffs) => to_linear_hlg(rgb, y_coeffs),
+            TransferKind::HlgToGamma(y_coeffs) => to_gamma_hlg(rgb, y_coeffs),
+        }
     }
 }
 
@@ -439,7 +527,6 @@ fn convert_linear_rgb(rgb_pixel: &mut [f32; 3], coeffs: &[[f64; 3]; 3]) {
     rgb_pixel[2] = res[2] as f32;
 }
 
-#[cfg(any(test, feature = "encoder"))]
 fn compute_y_coeffs(cp: ColorPrimaries) -> AvifResult<[f32; 3]> {
     let p = primaries_or_default(cp)?;
     let (rx, ry, gx, gy, bx, by, wx, wy) = (p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
@@ -674,8 +761,9 @@ pub fn apply_gainmap(
     let base_tc = base_image.transfer_characteristics;
     let weight = gainmap_weight(hdr_headroom, &gainmap.metadata);
 
-    let gamma_to_linear = gamma_to_linear_fn(base_tc);
-    let linear_to_gamma = linear_to_gamma_fn(output_transfer_characteristics);
+    let gamma_to_linear = TransferFunction::gamma_to_linear(base_tc, base_cp)?;
+    let linear_to_gamma =
+        TransferFunction::linear_to_gamma(output_transfer_characteristics, output_color_primaries)?;
 
     let base_layout = RgbLayout::from_image(&base_rgb)?;
     let out_layout = RgbLayout::from_image(&tone_mapped)?;
@@ -697,24 +785,20 @@ pub fn apply_gainmap(
             for (dst, src) in out_row.iter_mut().zip(base_row.iter()) {
                 let mut rgb_vals = [src[0], src[1], src[2]];
                 if output_transfer_characteristics != base_tc || primaries_differ {
-                    for ch in &mut rgb_vals {
-                        *ch = gamma_to_linear(*ch);
-                    }
+                    gamma_to_linear.apply(&mut rgb_vals);
                     if let Some(m) = &conv {
                         convert_linear_rgb(&mut rgb_vals, m);
                     }
                     let px_max = rgb_vals[0].max(rgb_vals[1]).max(rgb_vals[2]);
                     rgb_max_linear = rgb_max_linear.max(px_max);
                     rgb_sum_linear += px_max;
+                    linear_to_gamma.apply(&mut rgb_vals);
                     for ch in &mut rgb_vals {
-                        *ch = nan_safe_clamp(linear_to_gamma(*ch));
+                        *ch = nan_safe_clamp(*ch);
                     }
                 } else {
-                    let lin = [
-                        gamma_to_linear(src[0]),
-                        gamma_to_linear(src[1]),
-                        gamma_to_linear(src[2]),
-                    ];
+                    let mut lin = [src[0], src[1], src[2]];
+                    gamma_to_linear.apply(&mut lin);
                     let px_max = lin[0].max(lin[1]).max(lin[2]);
                     rgb_max_linear = rgb_max_linear.max(px_max);
                     rgb_sum_linear += px_max;
@@ -808,11 +892,8 @@ pub fn apply_gainmap(
         read_rgba_row(&base_rgb, &base_layout, y, &mut base_row)?;
         read_rgba_row(&gm_rgb, &gm_layout, y, &mut gm_row)?;
         for x in 0..(width as usize) {
-            let mut lin = [
-                gamma_to_linear(base_row[x][0]),
-                gamma_to_linear(base_row[x][1]),
-                gamma_to_linear(base_row[x][2]),
-            ];
+            let mut lin = [base_row[x][0], base_row[x][1], base_row[x][2]];
+            gamma_to_linear.apply(&mut lin);
             if let Some(m) = &in_conv {
                 convert_linear_rgb(&mut lin, m);
             }
@@ -828,13 +909,16 @@ pub fn apply_gainmap(
             if let Some(m) = &out_conv {
                 convert_linear_rgb(&mut mapped, m);
             }
-            for ch in &mut mapped {
+            for &ch in &mapped {
                 if !ch.is_finite() {
                     return Err(AvifError::InvalidToneMappedImage(
                         "Degenerate gain map parameters produce non-finite value".into(),
                     ));
                 }
-                *ch = nan_safe_clamp(linear_to_gamma(*ch));
+            }
+            linear_to_gamma.apply(&mut mapped);
+            for ch in &mut mapped {
+                *ch = nan_safe_clamp(*ch);
             }
             let a = base_row[x][3];
             if premultiply_alpha {
@@ -1018,8 +1102,10 @@ pub fn compute_gainmap(
     let math_cp = choose_color_space_for_gainmap_math(base_cp, alt_cp)?;
     let use_base_color_space = math_cp == base_cp;
 
-    let base_to_linear = gamma_to_linear_fn(base_image.transfer_characteristics);
-    let alt_to_linear = gamma_to_linear_fn(alt_image.transfer_characteristics);
+    let base_to_linear =
+        TransferFunction::gamma_to_linear(base_image.transfer_characteristics, base_cp)?;
+    let alt_to_linear =
+        TransferFunction::gamma_to_linear(alt_image.transfer_characteristics, alt_cp)?;
     let y_coeffs = compute_y_coeffs(math_cp)?;
 
     let rgb_conv = if color_spaces_differ {
@@ -1053,7 +1139,8 @@ pub fn compute_gainmap(
             let to_linear = if use_base_color_space { alt_to_linear } else { base_to_linear };
             let row_offset = (y as usize) * width_usize;
             for (x, px) in src_row.iter().enumerate() {
-                let mut lin = [to_linear(px[0]), to_linear(px[1]), to_linear(px[2])];
+                let mut lin = [px[0], px[1], px[2]];
+                to_linear.apply(&mut lin);
                 convert_linear_rgb(&mut lin, conv);
                 let idx = row_offset + x;
                 if single_channel {
@@ -1094,20 +1181,16 @@ pub fn compute_gainmap(
         let row_offset = (y as usize) * width_usize;
         for x in 0..width_usize {
             let b_lin = if read_base {
-                [
-                    base_to_linear(base_row[x][0]),
-                    base_to_linear(base_row[x][1]),
-                    base_to_linear(base_row[x][2]),
-                ]
+                let mut lin = [base_row[x][0], base_row[x][1], base_row[x][2]];
+                base_to_linear.apply(&mut lin);
+                lin
             } else {
                 [0.0; 3]
             };
             let a_lin = if read_alt {
-                [
-                    alt_to_linear(alt_row[x][0]),
-                    alt_to_linear(alt_row[x][1]),
-                    alt_to_linear(alt_row[x][2]),
-                ]
+                let mut lin = [alt_row[x][0], alt_row[x][1], alt_row[x][2]];
+                alt_to_linear.apply(&mut lin);
+                lin
             } else {
                 [0.0; 3]
             };
@@ -1359,8 +1442,13 @@ mod tests {
         Ok(())
     }
 
+    fn apply_transfer(tf: &TransferFunction, mut rgb: [f32; 3]) -> [f32; 3] {
+        tf.apply(&mut rgb);
+        rgb
+    }
+
     #[test]
-    fn transfer_curve_roundtrips() {
+    fn transfer_curve_roundtrips() -> AvifResult<()> {
         for tc in [
             TransferCharacteristics::Bt470m,
             TransferCharacteristics::Bt470bg,
@@ -1376,16 +1464,423 @@ mod tests {
             TransferCharacteristics::Hlg,
             TransferCharacteristics::Bt709,
         ] {
-            let to_lin = gamma_to_linear_fn(tc);
-            let to_gam = linear_to_gamma_fn(tc);
+            let to_lin = TransferFunction::gamma_to_linear(tc, ColorPrimaries::Bt2020)?;
+            let to_gam = TransferFunction::linear_to_gamma(tc, ColorPrimaries::Bt2020)?;
             for sample in [0.0f32, 0.1, 0.25, 0.5, 0.75, 1.0] {
-                let rt = to_gam(to_lin(sample));
+                let rt = apply_transfer(&to_gam, apply_transfer(&to_lin, [sample; 3]));
+                for (c, &val) in rt.iter().enumerate() {
+                    assert!(
+                        (val - sample).abs() < 1e-4,
+                        "tc={tc:?} ch={c} sample={sample} rt={val}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hlg_ootf() -> AvifResult<()> {
+        let to_linear = TransferFunction::gamma_to_linear(
+            TransferCharacteristics::Hlg,
+            ColorPrimaries::Bt2020,
+        )?;
+        let to_gamma = TransferFunction::linear_to_gamma(
+            TransferCharacteristics::Hlg,
+            ColorPrimaries::Bt2020,
+        )?;
+
+        let cases = [
+            ([0.6007f32, 0.2672, 0.1466], [0.3478f32, 0.0645, 0.0194]),
+            ([0.2329, 0.2680, 0.6666], [0.0446, 0.0590, 0.4315]),
+            ([0.6984, 0.2322, 0.0910], [0.5851, 0.0514, 0.0079]),
+            // Pure BT.2020 blue: 0.0593^0.2 * 1000 / 203 ~= 2.7997 (~568 nits).
+            ([0.0, 0.0, 1.0], [0.0, 0.0, 2.7997]),
+        ];
+        for (hlg_signal, expected_linear) in cases {
+            let linear = apply_transfer(&to_linear, hlg_signal);
+            let round_trip = apply_transfer(&to_gamma, linear);
+            for c in 0..3 {
                 assert!(
-                    (rt - sample).abs() < 1e-4,
-                    "tc={tc:?} sample={sample} rt={rt}"
+                    (linear[c] - expected_linear[c]).abs() < 1e-4,
+                    "ch={c} got={} expected={}",
+                    linear[c],
+                    expected_linear[c]
+                );
+                assert!(
+                    (round_trip[c] - hlg_signal[c]).abs() < 1e-4,
+                    "ch={c} rt={} expected={}",
+                    round_trip[c],
+                    hlg_signal[c]
                 );
             }
         }
+
+        // Luminance weights are derived from color primaries (Unspecified -> BT.709 / sRGB).
+        let hlg_peak_ext = HLG_PEAK_LUMINANCE_NITS / SDR_WHITE_NITS;
+        let primaries_expected_blue = [
+            (
+                ColorPrimaries::Smpte432,
+                0.079_286_9f32.powf(0.2) * hlg_peak_ext,
+            ),
+            (
+                ColorPrimaries::Bt709,
+                0.072_192_3f32.powf(0.2) * hlg_peak_ext,
+            ),
+            (
+                ColorPrimaries::Unspecified,
+                0.072_192_3f32.powf(0.2) * hlg_peak_ext,
+            ),
+        ];
+        for (primaries, expected_blue) in primaries_expected_blue {
+            let to_lin =
+                TransferFunction::gamma_to_linear(TransferCharacteristics::Hlg, primaries)?;
+            let to_gam =
+                TransferFunction::linear_to_gamma(TransferCharacteristics::Hlg, primaries)?;
+
+            let blue_lin = apply_transfer(&to_lin, [0.0, 0.0, 1.0]);
+            assert!(
+                (blue_lin[2] - expected_blue).abs() < 1e-4,
+                "primaries={primaries:?} got={} expected={expected_blue}",
+                blue_lin[2]
+            );
+
+            let signal = [0.7f32, 0.2, 0.9];
+            let back = apply_transfer(&to_gam, apply_transfer(&to_lin, signal));
+            for c in 0..3 {
+                assert!(
+                    (back[c] - signal[c]).abs() < 1e-4,
+                    "primaries={primaries:?} ch={c} back={} expected={}",
+                    back[c],
+                    signal[c]
+                );
+            }
+        }
+
+        // XYZ primaries have y_coeffs = [0, 1, 0]: pure green reaches peak, pure blue has Y=0.
+        let xyz_to_lin =
+            TransferFunction::gamma_to_linear(TransferCharacteristics::Hlg, ColorPrimaries::Xyz)?;
+        let xyz_green = apply_transfer(&xyz_to_lin, [0.0, 1.0, 0.0]);
+        assert!((xyz_green[1] - hlg_peak_ext).abs() < 1e-4);
+        assert_eq!(apply_transfer(&xyz_to_lin, [0.0, 0.0, 1.0]), [0.0; 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn hlg_clamping() -> AvifResult<()> {
+        let to_linear = TransferFunction::gamma_to_linear(
+            TransferCharacteristics::Hlg,
+            ColorPrimaries::Bt2020,
+        )?;
+        let to_gamma = TransferFunction::linear_to_gamma(
+            TransferCharacteristics::Hlg,
+            ColorPrimaries::Bt2020,
+        )?;
+        let hlg_peak_ext = HLG_PEAK_LUMINANCE_NITS / SDR_WHITE_NITS;
+
+        // Out-of-HLG-volume bright saturated colors (B_S > 1.0 after Note 5i) clamp to [0, 1].
+        let peak_blue = apply_transfer(&to_gamma, [0.0, 0.0, hlg_peak_ext]);
+        assert_eq!(peak_blue, [0.0, 0.0, 1.0]);
+
+        let sat_blue = apply_transfer(
+            &to_gamma,
+            [
+                0.05 * hlg_peak_ext,
+                0.05 * hlg_peak_ext,
+                0.80 * hlg_peak_ext,
+            ],
+        );
+        assert!(sat_blue[0] > 0.0 && sat_blue[0] < 1.0);
+        assert!((sat_blue[0] - sat_blue[1]).abs() < 1e-6);
+        assert_eq!(sat_blue[2], 1.0);
+
+        // Values above 1000 nits are pre-clamped before inverse OOTF so a clipped channel does
+        // not darken other channels via Y_D.
+        let above_peak = apply_transfer(
+            &to_gamma,
+            [10.0 * hlg_peak_ext, 0.2 * hlg_peak_ext, 0.2 * hlg_peak_ext],
+        );
+        let at_peak = apply_transfer(
+            &to_gamma,
+            [hlg_peak_ext, 0.2 * hlg_peak_ext, 0.2 * hlg_peak_ext],
+        );
+        for c in 0..3 {
+            assert!((above_peak[c] - at_peak[c]).abs() < 1e-6);
+        }
+
+        // Negative channels (e.g. from gamut conversion) are clamped to 0 before Y_D.
+        let neg_in = apply_transfer(&to_gamma, [-0.5, 0.1, 0.0]);
+        let clamped_neg = apply_transfer(&to_gamma, [0.0, 0.1, 0.0]);
+        for c in 0..3 {
+            assert!((neg_in[c] - clamped_neg[c]).abs() < 1e-6);
+        }
+        assert_eq!(apply_transfer(&to_gamma, [-1.0, -0.5, -0.1]), [0.0; 3]);
+
+        // NaN, infinity, and subnormal inputs remain finite in [0, 1] for to_gamma and
+        // [0, hlg_peak_ext] for to_linear.
+        assert_eq!(apply_transfer(&to_gamma, [f32::NAN, 0.5, 0.5]), [0.0; 3]);
+        let inf_in = apply_transfer(
+            &to_gamma,
+            [f32::INFINITY, 0.2 * hlg_peak_ext, 0.2 * hlg_peak_ext],
+        );
+        for c in 0..3 {
+            assert!((inf_in[c] - at_peak[c]).abs() < 1e-6);
+        }
+        let subnormal_out = apply_transfer(&to_gamma, [f32::from_bits(1), 0.0, 0.0]);
+        for ch in subnormal_out {
+            assert!(ch.is_finite() && (0.0..=1.0).contains(&ch));
+        }
+
+        // Forward HLG EOTF clamps gamma > 1.0, infinity, negative, and NaN inputs.
+        let above_one = apply_transfer(&to_linear, [1.5, 1.0, 2.0]);
+        let inf_gamma = apply_transfer(&to_linear, [f32::INFINITY; 3]);
+        for c in 0..3 {
+            assert!((above_one[c] - hlg_peak_ext).abs() < 1e-4);
+            assert!((inf_gamma[c] - hlg_peak_ext).abs() < 1e-4);
+        }
+        assert_eq!(apply_transfer(&to_linear, [-0.5, f32::NAN, 0.0]), [0.0; 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn compute_and_apply_gainmap_with_hlg() -> AvifResult<()> {
+        const NUM_COLORS: u32 = 3;
+        // Replicate each color so find_min_max_without_outliers() keeps all of them.
+        const HEIGHT: u32 = 4;
+
+        // Saturated BT.2020 HLG signals and expected BT.2100 Table 5 linear values.
+        const HLG_SIGNALS: [[f32; 3]; NUM_COLORS as usize] = [
+            [0.6007, 0.2672, 0.1466],
+            [0.2329, 0.2680, 0.6666],
+            [0.0000, 0.0000, 1.0000], // Pure BT.2020 blue: ~568 nits.
+        ];
+        const EXPECTED_LINEAR: [[f32; 3]; NUM_COLORS as usize] = [
+            [0.3478, 0.0645, 0.0194],
+            [0.0446, 0.0590, 0.4315],
+            [0.0000, 0.0000, 2.7997],
+        ];
+
+        let max_ch = f32::from((1u16 << 12) - 1);
+        let mut sdr_rgb = rgb::Image {
+            width: NUM_COLORS,
+            height: HEIGHT,
+            depth: 12,
+            format: rgb::Format::Rgb,
+            ..Default::default()
+        };
+        sdr_rgb.allocate()?;
+        let mut hlg_rgb = rgb::Image {
+            width: NUM_COLORS,
+            height: HEIGHT,
+            depth: 12,
+            format: rgb::Format::Rgb,
+            ..Default::default()
+        };
+        hlg_rgb.allocate()?;
+        for y in 0..HEIGHT {
+            let sdr_row = sdr_rgb.row16_mut(y)?;
+            let hlg_row = hlg_rgb.row16_mut(y)?;
+            for (x, signal) in HLG_SIGNALS.iter().enumerate() {
+                let sdr_v = (0.5 * max_ch).round() as u16;
+                sdr_row[x * 3] = sdr_v;
+                sdr_row[x * 3 + 1] = sdr_v;
+                sdr_row[x * 3 + 2] = sdr_v;
+                for c in 0..3 {
+                    hlg_row[x * 3 + c] = (signal[c] * max_ch).round() as u16;
+                }
+            }
+        }
+
+        let mut sdr_base = image::Image {
+            width: NUM_COLORS,
+            height: HEIGHT,
+            depth: 12,
+            yuv_format: PixelFormat::Yuv444,
+            yuv_range: image::YuvRange::Full,
+            color_primaries: ColorPrimaries::Bt2020,
+            transfer_characteristics: TransferCharacteristics::Srgb,
+            matrix_coefficients: MatrixCoefficients::Identity,
+            ..Default::default()
+        };
+        sdr_rgb.convert_to_yuv(&mut sdr_base)?;
+
+        let mut hlg_alt = image::Image {
+            width: NUM_COLORS,
+            height: HEIGHT,
+            depth: 12,
+            yuv_format: PixelFormat::Yuv444,
+            yuv_range: image::YuvRange::Full,
+            color_primaries: ColorPrimaries::Bt2020,
+            transfer_characteristics: TransferCharacteristics::Hlg,
+            matrix_coefficients: MatrixCoefficients::Identity,
+            ..Default::default()
+        };
+        hlg_rgb.convert_to_yuv(&mut hlg_alt)?;
+
+        let gm = compute_gainmap(
+            &sdr_base,
+            &hlg_alt,
+            NUM_COLORS,
+            HEIGHT,
+            12,
+            PixelFormat::Yuv444,
+        )?;
+        let alt_headroom = ufraction_to_f32(gm.metadata.alternate_hdr_headroom);
+
+        // Apply to PQ BT.2020 and verify linear values and MaxCLL (~568 nits, not 1000 nits
+        // from the old per-channel approximation).
+        let (pq_out, clli) = apply_gainmap(
+            &sdr_base,
+            &gm,
+            alt_headroom,
+            ColorPrimaries::Bt2020,
+            TransferCharacteristics::Pq,
+            16,
+        )?;
+        assert!(
+            (i32::from(clli.max_cll) - 568).abs() <= 5,
+            "got max_cll={}",
+            clli.max_cll
+        );
+
+        let pq_to_linear =
+            TransferFunction::gamma_to_linear(TransferCharacteristics::Pq, ColorPrimaries::Bt2020)?;
+        let pq_row0 = pq_out.row16(0)?;
+        let max_u16 = f32::from(u16::MAX);
+        for (x, expected) in EXPECTED_LINEAR.iter().enumerate() {
+            let mut pixel = [
+                f32::from(pq_row0[x * 3]) / max_u16,
+                f32::from(pq_row0[x * 3 + 1]) / max_u16,
+                f32::from(pq_row0[x * 3 + 2]) / max_u16,
+            ];
+            pq_to_linear.apply(&mut pixel);
+            for c in 0..3 {
+                assert!(
+                    (pixel[c] - expected[c]).abs() < 0.01,
+                    "x={x} ch={c} got={} expected={}",
+                    pixel[c],
+                    expected[c]
+                );
+            }
+        }
+
+        // Apply back to HLG BT.2020 and verify round-trip.
+        let (hlg_out, _) = apply_gainmap(
+            &sdr_base,
+            &gm,
+            alt_headroom,
+            ColorPrimaries::Bt2020,
+            TransferCharacteristics::Hlg,
+            16,
+        )?;
+        let hlg_row0 = hlg_out.row16(0)?;
+        for (x, expected) in HLG_SIGNALS.iter().enumerate() {
+            for c in 0..3 {
+                let got = f32::from(hlg_row0[x * 3 + c]) / max_u16;
+                assert!(
+                    (got - expected[c]).abs() < 0.005,
+                    "x={x} ch={c} got={got} expected={}",
+                    expected[c]
+                );
+            }
+        }
+
+        // Also exercise weight == 0.0 fast paths with an HLG base image (both pass-through CLLI
+        // calculation and HLG -> PQ transfer conversion).
+        let (hlg_base_passthrough, passthrough_clli) = apply_gainmap(
+            &hlg_alt,
+            &gm,
+            0.0,
+            ColorPrimaries::Bt2020,
+            TransferCharacteristics::Hlg,
+            16,
+        )?;
+        assert!(
+            (i32::from(passthrough_clli.max_cll) - 568).abs() <= 5,
+            "passthrough max_cll={}",
+            passthrough_clli.max_cll
+        );
+        let pt_row0 = hlg_base_passthrough.row16(0)?;
+        for (x, expected) in HLG_SIGNALS.iter().enumerate() {
+            for c in 0..3 {
+                let got = f32::from(pt_row0[x * 3 + c]) / max_u16;
+                assert!(
+                    (got - expected[c]).abs() < 0.001,
+                    "passthrough x={x} ch={c} got={got} expected={}",
+                    expected[c]
+                );
+            }
+        }
+
+        let (hlg_to_pq, hlg_to_pq_clli) = apply_gainmap(
+            &hlg_alt,
+            &gm,
+            0.0,
+            ColorPrimaries::Bt2020,
+            TransferCharacteristics::Pq,
+            16,
+        )?;
+        assert!(
+            (i32::from(hlg_to_pq_clli.max_cll) - 568).abs() <= 5,
+            "hlg_to_pq max_cll={}",
+            hlg_to_pq_clli.max_cll
+        );
+        let hlg_to_pq_row0 = hlg_to_pq.row16(0)?;
+        for (x, expected) in EXPECTED_LINEAR.iter().enumerate() {
+            let mut pixel = [
+                f32::from(hlg_to_pq_row0[x * 3]) / max_u16,
+                f32::from(hlg_to_pq_row0[x * 3 + 1]) / max_u16,
+                f32::from(hlg_to_pq_row0[x * 3 + 2]) / max_u16,
+            ];
+            pq_to_linear.apply(&mut pixel);
+            for c in 0..3 {
+                assert!(
+                    (pixel[c] - expected[c]).abs() < 0.005,
+                    "hlg_to_pq x={x} ch={c} got={} expected={}",
+                    pixel[c],
+                    expected[c]
+                );
+            }
+        }
+
+        // Cross-primaries HLG: BT.2020 SDR base + Display P3 (Smpte432) HLG alt exercises
+        // compute_gainmap()'s gamut conversion pass with alt_to_linear using Smpte432 y_coeffs
+        // (~602 nits for pure P3 blue vs ~568 nits for BT.2020).
+        let mut p3_hlg_alt = hlg_alt.try_deep_clone()?;
+        p3_hlg_alt.color_primaries = ColorPrimaries::Smpte432;
+        let gm_p3 = compute_gainmap(
+            &sdr_base,
+            &p3_hlg_alt,
+            NUM_COLORS,
+            HEIGHT,
+            12,
+            PixelFormat::Yuv444,
+        )?;
+        assert!(gm_p3.metadata.use_base_color_space);
+        let p3_alt_headroom = ufraction_to_f32(gm_p3.metadata.alternate_hdr_headroom);
+        let (p3_pq_out, _) = apply_gainmap(
+            &sdr_base,
+            &gm_p3,
+            p3_alt_headroom,
+            ColorPrimaries::Smpte432,
+            TransferCharacteristics::Pq,
+            16,
+        )?;
+        let p3_pq_row0 = p3_pq_out.row16(0)?;
+        let mut p3_blue_lin = [
+            f32::from(p3_pq_row0[2 * 3]) / max_u16,
+            f32::from(p3_pq_row0[2 * 3 + 1]) / max_u16,
+            f32::from(p3_pq_row0[2 * 3 + 2]) / max_u16,
+        ];
+        pq_to_linear.apply(&mut p3_blue_lin);
+        let expected_p3_blue =
+            0.079_286_9f32.powf(0.2) * (HLG_PEAK_LUMINANCE_NITS / SDR_WHITE_NITS);
+        assert!(
+            (p3_blue_lin[2] - expected_p3_blue).abs() < 0.02,
+            "p3 blue got={} expected={expected_p3_blue}",
+            p3_blue_lin[2]
+        );
+        Ok(())
     }
 
     #[test]
