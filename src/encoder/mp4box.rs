@@ -606,7 +606,7 @@ impl Encoder {
         modification_time: u64,
     ) -> AvifResult<()> {
         for index in 0..self.items.len() {
-            let item = &self.items[index];
+            let item = self.items.get(index).ok_or(AvifError::InvalidArgument)?;
             if item.samples.is_empty() {
                 continue;
             }
@@ -627,7 +627,7 @@ impl Encoder {
             if item.category == Category::Color {
                 self.write_track_meta(stream)?;
             }
-            let item = &self.items[index];
+            let item = self.items.get(index).ok_or(AvifError::InvalidArgument)?;
             // mdia
             {
                 stream.start_box("mdia")?;
@@ -660,7 +660,10 @@ impl Encoder {
                     let force_write_extended_pixi = self.settings.must_write_extended_pixi();
                     let codec_supports_native_alpha_channel =
                         self.settings.codec_supports_native_alpha_channel();
-                    let item_mut = &mut self.items[index];
+                    let item_mut = self
+                        .items
+                        .get_mut(index)
+                        .ok_or(AvifError::InvalidArgument)?;
                     item_mut.write_stbl(
                         stream,
                         &self.image_metadata,
@@ -751,7 +754,7 @@ impl Encoder {
             loop {
                 let mut has_more_samples = false;
                 for item_id in layered_item_id {
-                    let item = &self.items[*item_id as usize - 1];
+                    let item = self.item(*item_id)?;
 
                     if item.samples.len() <= layer_index {
                         // Already written all samples for this item.

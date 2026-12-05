@@ -260,29 +260,28 @@ impl Encoder {
         // dimg item references in item id order, so as long as colorItemID < bitDepthExtensionColorItemId, the order
         // will be correct.
         assert!(self.primary_item_id < bit_depth_extension_item_id);
-        let primary_index = self.primary_item_id as usize - 1;
-        if self.items[primary_index].dimg_from_id.is_some() {
+        let primary_item = self.item_mut(self.primary_item_id)?;
+        if primary_item.dimg_from_id.is_some() {
             // The internal API only allows one dimg value per item.
             return AvifError::not_implemented();
         }
-        self.items[primary_index].dimg_from_id = Some(sato_item_id);
-        let bit_depth_extension_item_index = bit_depth_extension_item_id as usize - 1;
-        self.items[bit_depth_extension_item_index].dimg_from_id = Some(sato_item_id);
-        self.items[bit_depth_extension_item_index].is_sato_least_significant_input = true;
+        primary_item.dimg_from_id = Some(sato_item_id);
+        let bit_depth_extension_item = self.item_mut(bit_depth_extension_item_id)?;
+        bit_depth_extension_item.dimg_from_id = Some(sato_item_id);
+        bit_depth_extension_item.is_sato_least_significant_input = true;
 
         if self.alpha_present {
             let bit_depth_extension_alpha_item_id =
                 self.add_items(grid, Category::Alpha, /*hidden=*/ true)?;
-            let bit_depth_extension_alpha_item_index =
-                bit_depth_extension_alpha_item_id as usize - 1;
-            self.items[bit_depth_extension_alpha_item_index].iref_type = Some("auxl".into());
-            self.items[bit_depth_extension_alpha_item_index].iref_to_id =
-                Some(bit_depth_extension_item_id);
-            self.items[bit_depth_extension_alpha_item_index].is_sato_least_significant_input = true;
+            let bit_depth_extension_alpha_item =
+                self.item_mut(bit_depth_extension_alpha_item_id)?;
+            bit_depth_extension_alpha_item.iref_type = Some("auxl".into());
+            bit_depth_extension_alpha_item.iref_to_id = Some(bit_depth_extension_item_id);
+            bit_depth_extension_alpha_item.is_sato_least_significant_input = true;
             if self.image_metadata.alpha_premultiplied {
-                self.items[bit_depth_extension_item_index].iref_type = Some("prem".into());
-                self.items[bit_depth_extension_item_index].iref_to_id =
-                    Some(bit_depth_extension_alpha_item_id);
+                let bit_depth_extension_item = self.item_mut(bit_depth_extension_item_id)?;
+                bit_depth_extension_item.iref_type = Some("prem".into());
+                bit_depth_extension_item.iref_to_id = Some(bit_depth_extension_alpha_item_id);
             }
         }
         Ok(())
@@ -543,7 +542,7 @@ impl Encoder {
         assert!(sign_exponent_msb_item_id < exponent_msb_mantissa_msb_item_id);
         assert!(exponent_msb_mantissa_msb_item_id < mantissa_lsb_item_id);
         {
-            let sign_exponent_msb_item = &mut self.items[sign_exponent_msb_item_id as usize - 1];
+            let sign_exponent_msb_item = self.item_mut(sign_exponent_msb_item_id)?;
             if sign_exponent_msb_item.dimg_from_id.is_some() {
                 // The internal API only allows one dimg value per item.
                 return AvifError::not_implemented();
@@ -551,12 +550,12 @@ impl Encoder {
             sign_exponent_msb_item.dimg_from_id = Some(sato_item_id);
         }
         {
-            let mantissa_msb_item = &mut self.items[exponent_msb_mantissa_msb_item_id as usize - 1];
+            let mantissa_msb_item = self.item_mut(exponent_msb_mantissa_msb_item_id)?;
             mantissa_msb_item.dimg_from_id = Some(sato_item_id);
             mantissa_msb_item.is_sato_least_significant_input = false;
         }
         {
-            let mantissa_lsb_item = &mut self.items[mantissa_lsb_item_id as usize - 1];
+            let mantissa_lsb_item = self.item_mut(mantissa_lsb_item_id)?;
             mantissa_lsb_item.dimg_from_id = Some(sato_item_id);
             mantissa_lsb_item.is_sato_least_significant_input = true;
         }

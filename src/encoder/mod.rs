@@ -348,6 +348,20 @@ impl Encoder {
         &self.settings
     }
 
+    pub(crate) fn item(&self, id: u16) -> AvifResult<&Item> {
+        usize::from(id)
+            .checked_sub(1)
+            .and_then(|i| self.items.get(i))
+            .ok_or(AvifError::InvalidArgument)
+    }
+
+    pub(crate) fn item_mut(&mut self, id: u16) -> AvifResult<&mut Item> {
+        usize::from(id)
+            .checked_sub(1)
+            .and_then(|i| self.items.get_mut(i))
+            .ok_or(AvifError::InvalidArgument)
+    }
+
     pub fn update_settings(&mut self, mutable: &MutableSettings) -> AvifResult<()> {
         self.settings.mutable = *mutable;
         Ok(())
@@ -669,11 +683,11 @@ impl Encoder {
 
         if self.alpha_present && !self.settings.codec_supports_native_alpha_channel() {
             let alpha_item_id = self.add_items(&grid, Category::Alpha, /*hidden=*/ false)?;
-            let alpha_item = &mut self.items[alpha_item_id as usize - 1];
+            let alpha_item = self.item_mut(alpha_item_id)?;
             alpha_item.iref_type = Some(String::from("auxl"));
             alpha_item.iref_to_id = Some(color_item_id);
             if self.image_metadata.alpha_premultiplied {
-                let color_item = &mut self.items[color_item_id as usize - 1];
+                let color_item = self.item_mut(color_item_id)?;
                 color_item.iref_type = Some(String::from("prem"));
                 color_item.iref_to_id = Some(alpha_item_id);
             }
@@ -688,7 +702,7 @@ impl Encoder {
             let gainmap_item_id =
                 self.add_items(&gainmap_grid, Category::Gainmap, /*hidden=*/ true)?;
             for item_id in [color_item_id, gainmap_item_id] {
-                self.items[item_id as usize - 1].dimg_from_id = Some(tonemap_item_id);
+                self.item_mut(item_id)?.dimg_from_id = Some(tonemap_item_id);
             }
         }
 
@@ -848,7 +862,7 @@ impl Encoder {
         // Encode the AV1 OBUs.
         let num_items = self.items.len();
         for i in 0..num_items {
-            let item = &self.items[i];
+            let item = self.items.get(i).ok_or(AvifError::InvalidArgument)?;
             if item.codec.is_none() {
                 continue;
             }
@@ -961,7 +975,7 @@ impl Encoder {
                 scaling_mode: self.settings.mutable.scaling_mode,
                 codec_specific_options: self.codec_specific_options.try_clone()?,
             };
-            let item = &mut self.items[i];
+            let item = self.items.get_mut(i).ok_or(AvifError::InvalidArgument)?;
             item.codec
                 .as_mut()
                 .ok_or(AvifError::NoCodecAvailable)?
