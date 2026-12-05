@@ -304,6 +304,28 @@ impl<const N: usize> TxLanes for Wide<N> {
             }
             return Wide(((sum + Simd::splat(2048)) >> 12).cast::<i32>() - corr);
         }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+        if K <= 4 && k.iter().all(|&x| (-4096..=16384).contains(&x)) {
+            // Widening `i32 -> i64` products (`vpmuldq` + `vpaddq` + `vpsrlq $12`).
+            // Negative constants are replaced by `k + 4096` (with `a` subtracted
+            // after the shift) like the aarch64 path, so LLVM keeps `vpmuldq`
+            // instead of truncating them to 44-bit unsigned constants. Adding
+            // `2^48 + 2048` guarantees `sum > 0` for all `i32` inputs when
+            // `K <= 4` and `0 <= k <= 16384`, so logical shift + truncate drops
+            // `2^36` modulo `2^32` with zero subtraction.
+            let mut sum = Simd::<i64, N>::splat((1i64 << 48) + 2048);
+            let mut corr = Simd::<i32, N>::splat(0);
+            for i in 0..K {
+                let ki = if k[i] < 0 {
+                    corr += a[i].0;
+                    k[i] + 4096
+                } else {
+                    k[i]
+                };
+                sum += a[i].0.cast::<i64>() * Simd::splat(ki).cast::<i64>();
+            }
+            return Wide((sum.cast::<u64>() >> Simd::splat(12)).cast::<i32>() - corr);
+        }
         let mut hi = Simd::splat(0);
         let mut lo = Simd::splat(2048);
         for i in 0..K {
@@ -493,17 +515,16 @@ fn dot_rnd12_pmadd<const N: usize, const K: usize, const WRAP: bool>(
             lo += pmadd16(l, kx, ky);
             hi += pmadd16(h, kx, ky);
         }
-        let (lo, hi) = if WRAP {
-            ((lo >> 12).cast::<i16>(), (hi >> 12).cast::<i16>())
+        let r = if WRAP {
+            // In-lane `vpackssdw` order.
+            simd_swizzle!(
+                (lo >> 12).cast::<i16>(),
+                (hi >> 12).cast::<i16>(),
+                [0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15]
+            )
         } else {
-            (sat16(lo >> 12), sat16(hi >> 12))
+            sat16_pair16(lo >> 12, hi >> 12)
         };
-        // In-lane `vpackssdw` order.
-        let r = simd_swizzle!(
-            lo,
-            hi,
-            [0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15]
-        );
         return Some(r.resize::<N>(0));
     }
     if N == 8 {
@@ -515,12 +536,15 @@ fn dot_rnd12_pmadd<const N: usize, const K: usize, const WRAP: bool>(
             lo += pmadd8(l, kx, ky);
             hi += pmadd8(h, kx, ky);
         }
-        let (lo, hi) = if WRAP {
-            ((lo >> 12).cast::<i16>(), (hi >> 12).cast::<i16>())
+        let r = if WRAP {
+            simd_swizzle!(
+                (lo >> 12).cast::<i16>(),
+                (hi >> 12).cast::<i16>(),
+                [0, 1, 2, 3, 4, 5, 6, 7]
+            )
         } else {
-            (sat16(lo >> 12), sat16(hi >> 12))
+            sat16_pair(lo >> 12, hi >> 12)
         };
-        let r = simd_swizzle!(lo, hi, [0, 1, 2, 3, 4, 5, 6, 7]);
         return Some(r.resize::<N>(0));
     }
     let mut s = Simd::<i32, 4>::splat(if rnd_in_pairs { 0 } else { 1 << 11 });
@@ -529,28 +553,84 @@ fn dot_rnd12_pmadd<const N: usize, const K: usize, const WRAP: bool>(
         let xy = simd_swizzle!(x.resize::<4>(0), y.resize::<4>(0), [0, 4, 1, 5, 2, 6, 3, 7]);
         s += pmadd8(xy, kx, ky);
     }
-    let r = if WRAP { (s >> 12).cast::<i16>() } else { sat16(s >> 12) };
+    let r = if WRAP {
+        (s >> 12).cast::<i16>()
+    } else {
+        let sh = s >> 12;
+        sat16_pair(sh, sh).resize::<4>(0)
+    };
     Some(r.resize::<N>(0))
 }
 
 /// Narrows `i32` lanes to `i16` with saturation (`packssdw`).
 #[inline(always)]
 pub(super) fn sat16<const N: usize>(x: Simd<i32, N>) -> Simd<i16, N> {
-    x.simd_clamp(Simd::splat(i16::MIN as i32), Simd::splat(i16::MAX as i32))
+    x.simd_max(Simd::splat(i16::MIN as i32))
+        .simd_min(Simd::splat(i16::MAX as i32))
         .cast()
+}
+
+/// Concatenates and saturates `[lo | hi]` into 8 `i16` lanes (`vpackssdw xmm`).
+#[inline(always)]
+fn sat16_pair(lo: Simd<i32, 4>, hi: Simd<i32, 4>) -> Simd<i16, 8> {
+    sat16(simd_swizzle!(lo, hi, [0, 1, 2, 3, 4, 5, 6, 7]))
+}
+
+/// Concatenates and saturates `lo` and `hi` in AVX2 in-lane `vpackssdw ymm`
+/// order (`[lo[0..4] | hi[0..4] | lo[4..8] | hi[4..8]]`).
+#[inline(always)]
+fn sat16_pair16(lo: Simd<i32, 8>, hi: Simd<i32, 8>) -> Simd<i16, 16> {
+    sat16(simd_swizzle!(
+        lo,
+        hi,
+        [0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15]
+    ))
+}
+
+/// `((x * k8 + 2^14) >> 15) as i16` (lowers to SSSE3/AVX2/AVX-512 `vpmulhrsw`
+/// for `k8 != i16::MIN`).
+#[inline(always)]
+fn pmulhrsw<const M: usize>(x: Simd<i16, M>, k8: i16) -> Simd<i16, M> {
+    debug_assert!(k8 != i16::MIN);
+    (((x.cast::<i32>() * Simd::splat(k8).cast::<i32>()) + Simd::splat(1 << 14)) >> 15).cast::<i16>()
 }
 
 /// `Round2(a * k, 12)` of `i16` lanes, saturated to 16 bits (wrapping on
 /// aarch64 for `|k| <= 4096`, see `dot_rnd12_wrap`).
 ///
-/// On x86_64, `k` is split as `k' + c * 4096` with `|k'| <= 2047` so
-/// `k16 = 16 * k'` fits in `i16` and `Round2(a * k', 12) =
-/// (a * k16 + 2^15) >> 16 = pmulhw(a, k16) + (pmullw(a, k16) >> 15)`
-/// in 4 instructions (avoiding `dot_rnd12_pmadd` where LLVM constant-folds
-/// `1 * 2048` and falls back to `pmuludq`).
+/// On x86_64 with SSSE3+, `k` is floor-split into `k = k' + c * 4096`
+/// (`0 <= k' <= 4095`), using `vpmulhrsw` with the non-negative `k8 = k' * 8`
+/// (avoiding `i16::MIN` and LLVM's demanded-bits folding of negative
+/// constants) followed by `|c|` saturating `±a` steps. Pre-SSSE3 x86_64 falls
+/// back to `pmulhw` + `pmullw`.
 #[inline(always)]
 fn mul_rnd12<const N: usize, const FORCE_CORR: bool>(a: Simd<i16, N>, k: i32) -> Simd<i16, N> {
     if let Some(r) = dot_rnd12_wrap::<N, 1, FORCE_CORR>([a], [k]) {
+        return r;
+    }
+    if cfg!(all(target_arch = "x86_64", target_feature = "ssse3")) && matches!(N, 4 | 8 | 16) {
+        let mul8 = |k8: i16| -> Simd<i16, N> {
+            if N == 4 {
+                pmulhrsw::<8>(a.resize::<8>(0), k8).resize::<N>(0)
+            } else {
+                pmulhrsw::<N>(a, k8)
+            }
+        };
+        // `Round2(a * k, 12) = Round2(a * k', 12) + c * a` exactly, and the
+        // `±a` steps are monotonic, so saturating each step equals saturating
+        // the final sum.
+        let c = k >> 12;
+        let kp = k - c * 4096;
+        let mut r = if kp == 0 { Simd::splat(0) } else { mul8((kp * 8) as i16) };
+        if c > 0 {
+            for _ in 0..c {
+                r = r.saturating_add(a);
+            }
+        } else if c < 0 {
+            for _ in 0..-c {
+                r = r.saturating_sub(a);
+            }
+        }
         return r;
     }
     if cfg!(target_arch = "x86_64") {
@@ -1254,10 +1334,18 @@ fn add_row_sat16<T: Pixel, const N: usize, const BD: u32>(d: &mut [T; N], r16: S
     let any: &mut dyn Any = d;
     if let Some(d) = any.downcast_mut::<[u8; N]>() {
         let v = Simd::from_array(*d).cast::<i16>().saturating_add(r16);
-        *d = v.simd_clamp(Simd::splat(0), max).cast::<u8>().to_array();
+        *d = v
+            .simd_max(Simd::splat(0))
+            .simd_min(max)
+            .cast::<u8>()
+            .to_array();
     } else if let Some(d) = any.downcast_mut::<[u16; N]>() {
         let v = Simd::from_array(*d).cast::<i16>().saturating_add(r16);
-        *d = v.simd_clamp(Simd::splat(0), max).cast::<u16>().to_array();
+        *d = v
+            .simd_max(Simd::splat(0))
+            .simd_min(max)
+            .cast::<u16>()
+            .to_array();
     } else {
         // Not reached (pixels are u8 or u16).
         let v = load_i32::<T, N>(d) + r16.cast::<i32>();
@@ -2059,17 +2147,13 @@ fn col_pass_bd<T: Pixel, const N: usize, const H: usize, const BD: u32>(
         if N == 4 && w >= 8 {
             let clamp4 = Clamp::<Simd<i32, 4>>::bits(p.col_range);
             for j0 in (0..w / 8).map(|k| k * 8) {
-                let r0 = sat16(
-                    clamp4
-                        .apply(Simd::<i32, 4>::from_slice(&buf[j0..]).m1(2896))
-                        .rnd(4),
-                );
-                let r1 = sat16(
-                    clamp4
-                        .apply(Simd::<i32, 4>::from_slice(&buf[j0 + 4..]).m1(2896))
-                        .rnd(4),
-                );
-                let mut r = simd_swizzle!(r0, r1, [0, 1, 2, 3, 4, 5, 6, 7]);
+                let r0 = clamp4
+                    .apply(Simd::<i32, 4>::from_slice(&buf[j0..]).m1(2896))
+                    .rnd(4);
+                let r1 = clamp4
+                    .apply(Simd::<i32, 4>::from_slice(&buf[j0 + 4..]).m1(2896))
+                    .rnd(4);
+                let mut r = sat16_pair(r0, r1);
                 let x0 = if p.flip_lr {
                     r = r.reverse();
                     w - j0 - 8
@@ -2119,21 +2203,13 @@ fn col_pass_bd<T: Pixel, const N: usize, const H: usize, const BD: u32>(
             let x0 = if p.flip_lr { w - j0 - 8 } else { j0 };
             if !p.flip_lr && !p.flip_ud {
                 visit_rows::<T, 8, H>(&mut dst[x0..], stride, |y, d| {
-                    let r = simd_swizzle!(
-                        sat16(c0[y].rnd(4)),
-                        sat16(c1[y].rnd(4)),
-                        [0, 1, 2, 3, 4, 5, 6, 7]
-                    );
+                    let r = sat16_pair(c0[y].rnd(4), c1[y].rnd(4));
                     add_row_sat16::<T, 8, BD>(d, r);
                 });
             } else {
                 visit_rows::<T, 8, H>(&mut dst[x0..], stride, |y, d| {
                     let yi = if p.flip_ud { h - 1 - y } else { y };
-                    let r = simd_swizzle!(
-                        sat16(c0[yi].rnd(4)),
-                        sat16(c1[yi].rnd(4)),
-                        [0, 1, 2, 3, 4, 5, 6, 7]
-                    );
+                    let r = sat16_pair(c0[yi].rnd(4), c1[yi].rnd(4));
                     add_row_sat16::<T, 8, BD>(d, if p.flip_lr { r.reverse() } else { r });
                 });
             }
@@ -2522,12 +2598,7 @@ fn sub4_8x8_rows32<const BD: u32>(rows: [Simd<i32, 4>; 4], row_kind: Tx1d) -> [S
 /// (`psrad` + `packssdw`).
 #[inline(always)]
 fn pack_rnd12(lo: Simd<i32, 4>, hi: Simd<i32, 4>) -> Simd<i16, 8> {
-    let r = Simd::splat(1 << 11);
-    simd_swizzle!(
-        sat16((lo + r) >> 12),
-        sat16((hi + r) >> 12),
-        [0, 1, 2, 3, 4, 5, 6, 7]
-    )
+    sat16((simd_swizzle!(lo, hi, [0, 1, 2, 3, 4, 5, 6, 7]) + Simd::splat(1 << 11)) >> 12)
 }
 
 /// 4-point DCT or ADST of 4 vectors of 4 lanes held as `a = [vec 0 |
@@ -2609,17 +2680,31 @@ fn transform_add_4x4_packed<T: Pixel, C: Coeff, const BD: u32>(
     let [o01, o23] = dct_adst4_packed(p.row_kind == Tx1d::Adst, a, b);
     // Columns.
     let [r01, r23] = dct_adst4_packed(p.col_kind == Tx1d::Adst, o01, o23);
-    let (r01, r23) = (S16(r01).rnd4_add(), S16(r23).rnd4_add());
-    let (r2, r3) = if p.col_kind == Tx1d::Adst {
-        (r23.resize::<4>(0), simd_swizzle!(r23, [4, 5, 6, 7]))
-    } else {
-        (simd_swizzle!(r23, [4, 5, 6, 7]), r23.resize::<4>(0))
-    };
-    let mut rows = [r01.resize::<4>(0), simd_swizzle!(r01, [4, 5, 6, 7]), r2, r3];
+    let (mut r01, mut r23) = (S16(r01).rnd4_add(), S16(r23).rnd4_add());
     if p.row_kind == Tx1d::Dct {
-        rows = amap(rows, |r| simd_swizzle!(r, [0, 1, 3, 2]));
+        r01 = simd_swizzle!(r01, [0, 1, 3, 2, 4, 5, 7, 6]);
+        r23 = simd_swizzle!(r23, [0, 1, 3, 2, 4, 5, 7, 6]);
     }
-    visit_rows::<T, 4, 4>(dst, stride, |y, d| add_row16::<T, 4, BD>(d, rows[y]));
+    let stride = stride & 0xffff_ffff;
+    assert!(stride >= 4);
+    let dst = &mut dst[..3 * stride + 4];
+    let (top, bot) = dst.split_at_mut(2 * stride);
+    let (d0, d1) = top.split_at_mut(stride);
+    let (d2, d3) = bot.split_at_mut(stride);
+    let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
+        d0.first_chunk_mut::<4>(),
+        d1.first_chunk_mut::<4>(),
+        d2.first_chunk_mut::<4>(),
+        d3.first_chunk_mut::<4>(),
+    ) else {
+        return true;
+    };
+    add_rows2_4::<T, BD>(d0, d1, r01);
+    if p.col_kind == Tx1d::Adst {
+        add_rows2_4::<T, BD>(d2, d3, r23);
+    } else {
+        add_rows2_4::<T, BD>(d3, d2, r23);
+    }
     true
 }
 
@@ -2748,7 +2833,8 @@ fn add_rows2_4<T: Pixel, const BD: u32>(da: &mut [T; 4], db: &mut [T; 4], r: Sim
             [0, 1, 2, 3, 4, 5, 6, 7]
         );
         let v = (d.cast::<i16>() + r)
-            .simd_clamp(Simd::splat(0), max)
+            .simd_max(Simd::splat(0))
+            .simd_min(max)
             .cast::<u16>();
         *da = simd_swizzle!(v, [0, 1, 2, 3]).to_array();
         *db = simd_swizzle!(v, [4, 5, 6, 7]).to_array();
@@ -2761,7 +2847,8 @@ fn add_rows2_4<T: Pixel, const BD: u32>(da: &mut [T; 4], db: &mut [T; 4], r: Sim
             [0, 1, 2, 3, 4, 5, 6, 7]
         );
         let v = (d.cast::<i16>() + r)
-            .simd_clamp(Simd::splat(0), max)
+            .simd_max(Simd::splat(0))
+            .simd_min(max)
             .cast::<u8>();
         *da = simd_swizzle!(v, [0, 1, 2, 3]).to_array();
         *db = simd_swizzle!(v, [4, 5, 6, 7]).to_array();
@@ -3294,10 +3381,18 @@ fn add_row16<T: Pixel, const N: usize, const BD: u32>(d: &mut [T; N], r: Simd<i1
     let any: &mut dyn Any = d;
     if let Some(d) = any.downcast_mut::<[u8; N]>() {
         let v = Simd::from_array(*d).cast::<i16>() + r;
-        *d = v.simd_clamp(Simd::splat(0), max).cast::<u8>().to_array();
+        *d = v
+            .simd_max(Simd::splat(0))
+            .simd_min(max)
+            .cast::<u8>()
+            .to_array();
     } else if let Some(d) = any.downcast_mut::<[u16; N]>() {
         let v = Simd::from_array(*d).cast::<i16>() + r;
-        *d = v.simd_clamp(Simd::splat(0), max).cast::<u16>().to_array();
+        *d = v
+            .simd_max(Simd::splat(0))
+            .simd_min(max)
+            .cast::<u16>()
+            .to_array();
     } else {
         // Not reached (pixels are u8 or u16).
         for (o, &x) in d.iter_mut().zip(r.as_array()) {
@@ -3406,7 +3501,8 @@ fn add_rows2_4_sat<T: Pixel, const BD: u32>(da: &mut [T; 4], db: &mut [T; 4], r:
         let v = d
             .cast::<i16>()
             .saturating_add(r)
-            .simd_clamp(Simd::splat(0), max)
+            .simd_max(Simd::splat(0))
+            .simd_min(max)
             .cast::<u16>();
         *da = simd_swizzle!(v, [0, 1, 2, 3]).to_array();
         *db = simd_swizzle!(v, [4, 5, 6, 7]).to_array();
@@ -3421,7 +3517,8 @@ fn add_rows2_4_sat<T: Pixel, const BD: u32>(da: &mut [T; 4], db: &mut [T; 4], r:
         let v = d
             .cast::<i16>()
             .saturating_add(r)
-            .simd_clamp(Simd::splat(0), max)
+            .simd_max(Simd::splat(0))
+            .simd_min(max)
             .cast::<u8>();
         *da = simd_swizzle!(v, [0, 1, 2, 3]).to_array();
         *db = simd_swizzle!(v, [4, 5, 6, 7]).to_array();
@@ -3629,8 +3726,8 @@ fn inv_wht4x4_add_bd<T: Pixel, const BD: u32>(
     // Column transforms with one column per lane: r[i] lane j.
     let r = iwht4::<0>(transpose(o));
     if tx_type == TxType::DCT_DCT || (!flip_ud(tx_type) && !flip_lr(tx_type)) {
-        let r01 = simd_swizzle!(sat16(r[0]), sat16(r[1]), [0, 1, 2, 3, 4, 5, 6, 7]);
-        let r23 = simd_swizzle!(sat16(r[2]), sat16(r[3]), [0, 1, 2, 3, 4, 5, 6, 7]);
+        let r01 = sat16_pair(r[0], r[1]);
+        let r23 = sat16_pair(r[2], r[3]);
         let stride = stride & 0xffff_ffff;
         assert!(stride >= 4);
         let dst = &mut dst[..3 * stride + 4];
@@ -4108,6 +4205,20 @@ mod tests {
     #[test]
     fn matches_portable_8bit_in_u16() {
         run_all::<u16, 8>(8, 0x7777_1111_2222_9999);
+    }
+
+    /// `m2_wrap` narrows out-of-range results modulo 2^16 (matching dav1d's
+    /// `ITX_MUL2X_PACK`) instead of saturating like `m2`.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn m2_wrap_wraps_out_of_range_results() {
+        let (ka, kb) = (799, -4017);
+        let exact = (i16::MAX as i64 * ka + i16::MIN as i64 * kb + 2048) >> 12;
+        assert!(exact > i16::MAX as i64);
+        let a = S16::<8>(Simd::splat(i16::MAX));
+        let b = S16::<8>(Simd::splat(i16::MIN));
+        let r = a.m2_wrap(ka as i32, b, kb as i32);
+        assert_eq!(r.0, Simd::splat(exact as i16));
     }
 
     /// The aarch64 4x4 path (run on every architecture) matches the

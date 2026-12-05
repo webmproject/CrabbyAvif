@@ -508,7 +508,13 @@ fn mul_const<const K: i32>(x: I32s) -> I32s {
 /// low mantissa bits (a float to int `cast` is not vectorized because of
 /// its saturating semantics). The formula gives 0 for z = 0 and 255 for
 /// z = 255 instead of 1 and 256: add 1 there.
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+#[cfg_attr(
+    any(
+        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "sse4.1")
+    ),
+    allow(dead_code)
+)]
 #[inline(always)]
 fn sgr_a2(z: I32s) -> I32s {
     const MAGIC: f32 = (3 << 22) as f32;
@@ -519,6 +525,45 @@ fn sgr_a2(z: I32s) -> I32s {
     let (zero, one) = (I32s::splat(0), I32s::splat(1));
     let fix = (z.simd_eq(zero) | z.simd_eq(I32s::splat(255))).select(one, zero);
     q + fix
+}
+
+/// Computes `256 - SGR_A2[z]` from `p`, `pmax`, and `sv` via one `f32`
+/// Newton-Raphson reciprocal step without `divps` or `-(d >> 8)` fixup.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+#[inline(always)]
+fn x_from_p_nr<const BD: u32, const M: usize>(
+    p: Simd<i32, M>,
+    pmax: Simd<i32, M>,
+    sv: Simd<i32, M>,
+) -> Simd<i32, M> {
+    const MAGIC: f32 = (3 << 22) as f32;
+    const RECIP_BIAS: u32 = 0x80f0_0100;
+    let pc = if BD == 8 {
+        // By Cauchy-Schwarz, n * sum(x^2) >= (sum(x))^2 with no rounding at
+        // BD == 8, so p >= 0 always.
+        p.simd_min(pmax)
+    } else {
+        p.simd_max(Simd::splat(0)).simd_min(pmax)
+    };
+    // d = z + 1 = ((pc * s + 2^19) >> 20) + 1 = (pc * s + 3 * 2^19) >> 20 in [1, 256].
+    // When d == 256 (z == 255), d_adj = d + (d & 256) = 512, where NR yields
+    // 0.49804783 -> rounds to 0, eliminating both d16 liveness across NR and
+    // the trailing -(d16 >> 8) subtraction.
+    let d = (pc * sv + Simd::splat(3 << 19)) >> 20;
+    let d_adj = d + (d & Simd::splat(256));
+    let df = d_adj.cast::<f32>();
+    let r0 = Simd::<f32, M>::from_bits(Simd::splat(RECIP_BIAS) - df.to_bits());
+    let q = r0 * (Simd::splat(32.0) - df * r0) + Simd::splat(MAGIC);
+    q.to_bits().cast::<i32>() - Simd::splat(MAGIC.to_bits() as i32)
+}
+
+#[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+#[inline(always)]
+fn narrow_sat8(lo: Simd<i32, 4>, hi: Simd<i32, 4>) -> Simd<i16, 8> {
+    let v: Simd<i32, 8> = simd_swizzle!(lo, hi, [0, 1, 2, 3, 4, 5, 6, 7]);
+    v.simd_max(Simd::splat(i16::MIN as i32))
+        .simd_min(Simd::splat(i16::MAX as i32))
+        .cast::<i16>()
 }
 
 #[inline(always)]
@@ -727,10 +772,9 @@ fn ab_from_vsum_w<const R: usize>(
     let rnd_a = I32s::splat((1 << sh_a) >> 1);
     let sh_b = (bd - 8) as i32;
     let rnd_b = I32s::splat((1 << sh_b) >> 1);
-    let pmax = I32s::splat(
-        ((255u32 << SGRPROJ_MTABLE_BITS) - (1 << (SGRPROJ_MTABLE_BITS - 1))).div_ceil(s) as i32,
-    );
-    let sv = I32s::splat(s as i32);
+    let pmax_s =
+        ((255u32 << SGRPROJ_MTABLE_BITS) - (1 << (SGRPROJ_MTABLE_BITS - 1))).div_ceil(s) as i32;
+    let s_s = s as i32;
     let one_over_n = U32s::splat(one_over_n(R));
     let rnd_r = U32s::splat(1 << (SGRPROJ_RECIP_BITS - 1));
 
@@ -765,6 +809,8 @@ fn ab_from_vsum_w<const R: usize>(
 
     #[cfg(target_arch = "aarch64")]
     {
+        let pmax = I32s::splat(pmax_s);
+        let sv = I32s::splat(s_s);
         let z_from_p = |p: I32s| -> Simd<u8, N> {
             let y16 = ((p.simd_min(pmax) * sv) >> 16)
                 .cast::<i16>()
@@ -814,19 +860,57 @@ fn ab_from_vsum_w<const R: usize>(
             );
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    for k in 0..steps {
-        let j = k * N;
-        let (bsum, p) = step_bp(j);
-        let p = (p & !(p >> 31)).simd_min(pmax);
-        let rnd_z = I32s::splat(1 << (SGRPROJ_MTABLE_BITS - 1));
-        let z = (p * sv + rnd_z) >> SGRPROJ_MTABLE_BITS as i32;
-        let x = (I32s::splat(1 << SGRPROJ_SGR_BITS) - sgr_a2(z)).cast::<i16>();
-        let b2 = x.cast::<u16>().cast::<u32>() * bsum.cast::<u32>() * one_over_n;
-        x.copy_to_slice(&mut ab.a[j..j + N]);
-        ((b2 + rnd_r) >> SGRPROJ_RECIP_BITS)
-            .cast::<i32>()
-            .copy_to_slice(&mut ab.b[j..j + N]);
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    {
+        #[cfg(target_feature = "avx2")]
+        let pmax = I32s::splat(pmax_s);
+        #[cfg(target_feature = "avx2")]
+        let sv = I32s::splat(s_s);
+        #[cfg(not(target_feature = "avx2"))]
+        let pmax4 = Simd::<i32, 4>::splat(pmax_s);
+        #[cfg(not(target_feature = "avx2"))]
+        let sv4 = Simd::<i32, 4>::splat(s_s);
+        for k in 0..steps {
+            let j = k * N;
+            let (bsum, p) = step_bp(j);
+            #[cfg(target_feature = "avx2")]
+            let x = x_from_p_nr::<12, N>(p, pmax, sv).cast::<i16>();
+            #[cfg(not(target_feature = "avx2"))]
+            let x = {
+                let p0: Simd<i32, 4> = simd_swizzle!(p, [0, 1, 2, 3]);
+                let p1: Simd<i32, 4> = simd_swizzle!(p, [4, 5, 6, 7]);
+                narrow_sat8(
+                    x_from_p_nr::<12, 4>(p0, pmax4, sv4),
+                    x_from_p_nr::<12, 4>(p1, pmax4, sv4),
+                )
+            };
+            let b2 = x.cast::<u16>().cast::<u32>() * bsum.cast::<u32>() * one_over_n;
+            x.copy_to_slice(&mut ab.a[j..j + N]);
+            ((b2 + rnd_r) >> SGRPROJ_RECIP_BITS)
+                .cast::<i32>()
+                .copy_to_slice(&mut ab.b[j..j + N]);
+        }
+    }
+    #[cfg(all(
+        not(target_arch = "aarch64"),
+        not(all(target_arch = "x86_64", target_feature = "sse4.1"))
+    ))]
+    {
+        let pmax = I32s::splat(pmax_s);
+        let sv = I32s::splat(s_s);
+        for k in 0..steps {
+            let j = k * N;
+            let (bsum, p) = step_bp(j);
+            let p = (p & !(p >> 31)).simd_min(pmax);
+            let rnd_z = I32s::splat(1 << (SGRPROJ_MTABLE_BITS - 1));
+            let z = (p * sv + rnd_z) >> SGRPROJ_MTABLE_BITS as i32;
+            let x = (I32s::splat(1 << SGRPROJ_SGR_BITS) - sgr_a2(z)).cast::<i16>();
+            let b2 = x.cast::<u16>().cast::<u32>() * bsum.cast::<u32>() * one_over_n;
+            x.copy_to_slice(&mut ab.a[j..j + N]);
+            ((b2 + rnd_r) >> SGRPROJ_RECIP_BITS)
+                .cast::<i32>()
+                .copy_to_slice(&mut ab.b[j..j + N]);
+        }
     }
 }
 
@@ -1430,11 +1514,19 @@ mod narrow {
     /// on 256-bit vectors leave the sums (they work within 128-bit lanes),
     /// and `packssdw` of the two halves restores the natural order, so the
     /// `vperm2i128` / `vpermq` fix-ups of [`madd`] + [`narrow_sat`] go away.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "avx512bw")
+    ))]
     const Q: [usize; N] = [0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15];
     /// In-lane interleave of two `N` lane vectors: `punpcklwd` then
     /// `punpckhwd` of every 128-bit lane.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "avx512bw")
+    ))]
     const INTERLEAVE_P: [usize; 2 * N] = {
         let mut t = [0; 2 * N];
         let mut i = 0;
@@ -1448,9 +1540,13 @@ mod narrow {
 
     /// `a * fa + b * fb` per lane (exact), for splat factors `fa` and `fb`,
     /// with the result lanes in the order [`Q`] on 256-bit x86 (natural order
-    /// on 128-bit SSE2 and aarch64). Only combine the result with other `madd_p`
-    /// results and splats, and narrow it with [`narrow_sat_p`].
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    /// on 128-bit SSE2, 512-bit AVX-512, and aarch64). Only combine the result
+    /// with other `madd_p` results and splats, and narrow it with [`narrow_sat_p`].
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "avx512bw")
+    ))]
     #[inline(always)]
     fn madd_p(a: I16s, b: I16s, fa: I16s, fb: I16s) -> I32s {
         let x: Simd<i16, { 2 * N }> = simd_swizzle!(a, b, INTERLEAVE_P);
@@ -1464,7 +1560,11 @@ mod narrow {
         even + odd
     }
 
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "avx512bw")
+    )))]
     #[inline(always)]
     fn madd_p(a: I16s, b: I16s, fa: I16s, fb: I16s) -> I32s {
         madd(a, b, fa, fb)
@@ -1477,7 +1577,11 @@ mod narrow {
     #[inline(always)]
     fn narrow_sat_p(v: I32s) -> I16s {
         let n = narrow_sat(v);
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512bw")
+        ))]
         let n = {
             let q = Simd::<u64, 4>::from_ne_bytes(n.to_ne_bytes());
             let q: Simd<u64, 4> = simd_swizzle!(q, [0, 2, 1, 3]);
@@ -1650,12 +1754,6 @@ mod narrow {
         }
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
-    #[inline(always)]
-    fn ld_row(row: &RingRow, k: usize) -> I16s {
-        row[k]
-    }
-
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn load_u8x16<T: Pixel>(src: &[T]) -> Simd<u8, 16> {
@@ -1670,6 +1768,70 @@ mod narrow {
     #[inline(always)]
     fn add_u8_i16(a: Simd<u8, 16>, b: Simd<u8, 16>) -> I16s {
         (a.cast::<u16>() + b.cast::<u16>()).cast::<i16>()
+    }
+
+    #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+    #[inline(always)]
+    fn pack_tap_pair8(fa: i16, fb: i16) -> Simd<i16, 8> {
+        Simd::from_array([fa, fb, fa, fb, fa, fb, fa, fb])
+    }
+
+    #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+    #[inline(always)]
+    fn madd8_pair(
+        a: Simd<i16, 8>,
+        b: Simd<i16, 8>,
+        fp: Simd<i16, 8>,
+    ) -> (Simd<i32, 4>, Simd<i32, 4>) {
+        let lo: Simd<i16, 8> = simd_swizzle!(a, b, [0, 8, 1, 9, 2, 10, 3, 11]);
+        let hi: Simd<i16, 8> = simd_swizzle!(a, b, [4, 12, 5, 13, 6, 14, 7, 15]);
+        let f32 = fp.cast::<i32>();
+        let plo = lo.cast::<i32>() * f32;
+        let phi = hi.cast::<i32>() * f32;
+        (
+            simd_swizzle!(plo, [0, 2, 4, 6]) + simd_swizzle!(plo, [1, 3, 5, 7]),
+            simd_swizzle!(phi, [0, 2, 4, 6]) + simd_swizzle!(phi, [1, 3, 5, 7]),
+        )
+    }
+
+    #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+    #[inline(always)]
+    fn lo8(v: I16s) -> Simd<i16, 8> {
+        simd_swizzle!(v, [0, 1, 2, 3, 4, 5, 6, 7])
+    }
+
+    #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+    #[inline(always)]
+    fn hi8(v: I16s) -> Simd<i16, 8> {
+        simd_swizzle!(v, [8, 9, 10, 11, 12, 13, 14, 15])
+    }
+
+    #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+    #[inline(always)]
+    fn load_px8<T: Pixel>(src: &[T]) -> Simd<i16, 8> {
+        if T::MAX_BITDEPTH == 8 {
+            let mut a = [0u8; 8];
+            for (d, s) in a.iter_mut().zip(&src[..8]) {
+                *d = s.to_i32() as u8;
+            }
+            Simd::<u8, 8>::from_array(a).cast::<i16>()
+        } else {
+            let mut a = [0i16; 8];
+            for (d, s) in a.iter_mut().zip(&src[..8]) {
+                *d = s.to_i32() as i16;
+            }
+            Simd::from_array(a)
+        }
+    }
+
+    #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+    #[inline(always)]
+    fn store_ring_slot(out_slot: &mut I16s, lo: Simd<i16, 8>, hi: Simd<i16, 8>) {
+        *out_slot = simd_swizzle!(
+            lo,
+            hi,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
     }
 
     /// Horizontal pass of [`wiener_filter`] for one padded source row `src_row`
@@ -1690,11 +1852,12 @@ mod narrow {
     /// `[-2^15, 2^15 - 1]` gives exactly the clamp bounds after `>> 3`.
     /// 8-bit rows are stored plus [`WIENER8_BIAS`] (see
     /// [`wiener_vpass_row_u8`]).
-    #[inline(always)]
+    #[cfg_attr(target_arch = "x86_64", inline(never))]
+    #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
     fn wiener_hpass_row<T: Pixel, const BD: u32, const TAP5: bool>(
         src_row: &[T],
         w: usize,
-        hf: &[I16s; 4],
+        hf: [i16; 4],
         out: &mut RingRow,
     ) {
         const ROUND0: u32 = 3;
@@ -1708,26 +1871,127 @@ mod narrow {
         );
         let src_chunks = &src_row[..c_tail + 6];
         if BD == 8 {
-            let bias8 = I16s::splat(4 - (1 << 14));
-            #[cfg(target_arch = "aarch64")]
-            if T::MAX_BITDEPTH == 8 {
-                for (k, out_slot) in out[..chunks].iter_mut().enumerate() {
-                    let win = &src_chunks[k * N..k * N + N + 6];
-                    let u1 = load_u8x16(&win[1..]);
-                    let u2 = load_u8x16(&win[2..]);
-                    let u3 = load_u8x16(&win[3..]);
-                    let u4 = load_u8x16(&win[4..]);
-                    let u5 = load_u8x16(&win[5..]);
-                    let p3 = u3.cast::<u16>().cast::<i16>();
+            #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+            {
+                let hf0 = Simd::<i16, 8>::splat(hf[0]);
+                let hf1 = Simd::<i16, 8>::splat(hf[1]);
+                let hf2 = Simd::<i16, 8>::splat(hf[2]);
+                let hf3 = Simd::<i16, 8>::splat(hf[3]);
+                let bias8 = Simd::<i16, 8>::splat(4 - (1 << 14));
+                let wbias = Simd::<i16, 8>::splat(WIENER8_BIAS);
+                let eval8 = |p0: Simd<i16, 8>,
+                             p1: Simd<i16, 8>,
+                             p2: Simd<i16, 8>,
+                             p3: Simd<i16, 8>,
+                             p4: Simd<i16, 8>,
+                             p5: Simd<i16, 8>,
+                             p6: Simd<i16, 8>|
+                 -> Simd<i16, 8> {
                     let m = if TAP5 {
-                        add_u8_i16(u1, u5) * hf[1] + add_u8_i16(u2, u4) * hf[2] + p3 * hf[3]
+                        (p1 + p5) * hf1 + (p2 + p4) * hf2 + p3 * hf3
                     } else {
-                        let u0 = load_u8x16(&win[0..]);
-                        let u6 = load_u8x16(&win[6..]);
-                        add_u8_i16(u0, u6) * hf[0]
-                            + add_u8_i16(u1, u5) * hf[1]
-                            + add_u8_i16(u2, u4) * hf[2]
-                            + p3 * hf[3]
+                        (p0 + p6) * hf0 + (p1 + p5) * hf1 + (p2 + p4) * hf2 + p3 * hf3
+                    };
+                    (m.saturating_add((p3 << 7) + bias8) >> 3) + wbias
+                };
+                for (k, out_slot) in out[..chunks].iter_mut().enumerate() {
+                    let c = k * N;
+                    let win = &src_chunks[c..c + N + 6];
+                    let p1 = load_px8(&win[1..]);
+                    let p2 = load_px8(&win[2..]);
+                    let p3 = load_px8(&win[3..]);
+                    let p4 = load_px8(&win[4..]);
+                    let p5 = load_px8(&win[5..]);
+                    let (p0, p6) =
+                        if TAP5 { (p1, p5) } else { (load_px8(&win[0..]), load_px8(&win[6..])) };
+                    let lo = eval8(p0, p1, p2, p3, p4, p5, p6);
+                    let p1 = load_px8(&win[9..]);
+                    let p2 = load_px8(&win[10..]);
+                    let p3 = load_px8(&win[11..]);
+                    let p4 = load_px8(&win[12..]);
+                    let p5 = load_px8(&win[13..]);
+                    let (p0, p6) =
+                        if TAP5 { (p1, p5) } else { (load_px8(&win[8..]), load_px8(&win[14..])) };
+                    let hi = eval8(p0, p1, p2, p3, p4, p5, p6);
+                    store_ring_slot(out_slot, lo, hi);
+                }
+                if c_tail < w && chunks < LR_CHUNKS {
+                    let [p0, p1, p2, p3, p4, p5, p6] = load_wiener_tail(&src_row[c_tail..]);
+                    let lo = eval8(
+                        lo8(p0),
+                        lo8(p1),
+                        lo8(p2),
+                        lo8(p3),
+                        lo8(p4),
+                        lo8(p5),
+                        lo8(p6),
+                    );
+                    let hi = eval8(
+                        hi8(p0),
+                        hi8(p1),
+                        hi8(p2),
+                        hi8(p3),
+                        hi8(p4),
+                        hi8(p5),
+                        hi8(p6),
+                    );
+                    store_ring_slot(&mut out[chunks], lo, hi);
+                }
+                return;
+            }
+            #[cfg(any(target_arch = "aarch64", target_feature = "avx2"))]
+            {
+                let hf = hf.map(I16s::splat);
+                let bias8 = I16s::splat(4 - (1 << 14));
+                #[cfg(target_arch = "aarch64")]
+                if T::MAX_BITDEPTH == 8 {
+                    for (k, out_slot) in out[..chunks].iter_mut().enumerate() {
+                        let win = &src_chunks[k * N..k * N + N + 6];
+                        let u1 = load_u8x16(&win[1..]);
+                        let u2 = load_u8x16(&win[2..]);
+                        let u3 = load_u8x16(&win[3..]);
+                        let u4 = load_u8x16(&win[4..]);
+                        let u5 = load_u8x16(&win[5..]);
+                        let p3 = u3.cast::<u16>().cast::<i16>();
+                        let m = if TAP5 {
+                            add_u8_i16(u1, u5) * hf[1] + add_u8_i16(u2, u4) * hf[2] + p3 * hf[3]
+                        } else {
+                            let u0 = load_u8x16(&win[0..]);
+                            let u6 = load_u8x16(&win[6..]);
+                            add_u8_i16(u0, u6) * hf[0]
+                                + add_u8_i16(u1, u5) * hf[1]
+                                + add_u8_i16(u2, u4) * hf[2]
+                                + p3 * hf[3]
+                        };
+                        let v = m.saturating_add((p3 << 7) + bias8) >> 3;
+                        *out_slot = v + I16s::splat(WIENER8_BIAS);
+                    }
+                    if c_tail < w && chunks < LR_CHUNKS {
+                        let [p0, p1, p2, p3, p4, p5, p6] = load_wiener_tail(&src_row[c_tail..]);
+                        let m = if TAP5 {
+                            (p1 + p5) * hf[1] + (p2 + p4) * hf[2] + p3 * hf[3]
+                        } else {
+                            (p0 + p6) * hf[0] + (p1 + p5) * hf[1] + (p2 + p4) * hf[2] + p3 * hf[3]
+                        };
+                        let v = m.saturating_add((p3 << 7) + bias8) >> 3;
+                        out[chunks] = v + I16s::splat(WIENER8_BIAS);
+                    }
+                    return;
+                }
+                for (k, out_slot) in out[..chunks].iter_mut().enumerate() {
+                    let c = k * N;
+                    let win = &src_chunks[c..c + N + 6];
+                    let p1 = load_px(&win[1..]);
+                    let p2 = load_px(&win[2..]);
+                    let p3 = load_px(&win[3..]);
+                    let p4 = load_px(&win[4..]);
+                    let p5 = load_px(&win[5..]);
+                    let m = if TAP5 {
+                        (p1 + p5) * hf[1] + (p2 + p4) * hf[2] + p3 * hf[3]
+                    } else {
+                        let p0 = load_px(&win[0..]);
+                        let p6 = load_px(&win[6..]);
+                        (p0 + p6) * hf[0] + (p1 + p5) * hf[1] + (p2 + p4) * hf[2] + p3 * hf[3]
                     };
                     let v = m.saturating_add((p3 << 7) + bias8) >> 3;
                     *out_slot = v + I16s::splat(WIENER8_BIAS);
@@ -1744,6 +2008,123 @@ mod narrow {
                 }
                 return;
             }
+        }
+        let offset = 1i32 << (BD + FILTER_BITS - ROUND0 - 1);
+        let limit = (1i32 << (BD + 1 + FILTER_BITS - ROUND0)) - 1;
+        let mid = (limit + 1) / 2 - offset;
+        // Rounding minus the midpoint, a multiple of 4 (`mid << ROUND0`).
+        let rnd0_s = (1 << (ROUND0 - 1)) - (mid << ROUND0);
+        debug_assert_eq!(rnd0_s % 4, 0);
+        const {
+            assert!(BD == 8 || BD == 10);
+        }
+        #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+        {
+            let fp01 = pack_tap_pair8(hf[0], hf[1]);
+            let fp23 = pack_tap_pair8(hf[2], hf[3]);
+            let fp12 = pack_tap_pair8(hf[1], hf[2]);
+            let fp3r = pack_tap_pair8(hf[3], (rnd0_s / 4) as i16);
+            let four = Simd::<i16, 8>::splat(4);
+            let rnd0 = Simd::<i32, 4>::splat(rnd0_s);
+            let eval8 = |p0: Simd<i16, 8>,
+                         p1: Simd<i16, 8>,
+                         p2: Simd<i16, 8>,
+                         p3: Simd<i16, 8>,
+                         p4: Simd<i16, 8>,
+                         p5: Simd<i16, 8>,
+                         p6: Simd<i16, 8>|
+             -> Simd<i16, 8> {
+                let (s_lo, s_hi) = if TAP5 {
+                    let (a_lo, a_hi) = madd8_pair(p1 + p5, p2 + p4, fp12);
+                    let (b_lo, b_hi) = madd8_pair(p3, four, fp3r);
+                    (a_lo + b_lo, a_hi + b_hi)
+                } else {
+                    let (a_lo, a_hi) = madd8_pair(p0 + p6, p1 + p5, fp01);
+                    let (b_lo, b_hi) = madd8_pair(p2 + p4, p3, fp23);
+                    (a_lo + b_lo + rnd0, a_hi + b_hi + rnd0)
+                };
+                narrow_sat8(s_lo >> (ROUND0 as i32 - 1), s_hi >> (ROUND0 as i32 - 1)) >> 1
+            };
+            for (k, out_slot) in out[..chunks].iter_mut().enumerate() {
+                let c = k * N;
+                let win = &src_chunks[c..c + N + 6];
+                let p1 = load_px8(&win[1..]);
+                let p2 = load_px8(&win[2..]);
+                let p3 = load_px8(&win[3..]);
+                let p4 = load_px8(&win[4..]);
+                let p5 = load_px8(&win[5..]);
+                let (p0, p6) =
+                    if TAP5 { (p1, p5) } else { (load_px8(&win[0..]), load_px8(&win[6..])) };
+                let lo = eval8(p0, p1, p2, p3, p4, p5, p6);
+                let p1 = load_px8(&win[9..]);
+                let p2 = load_px8(&win[10..]);
+                let p3 = load_px8(&win[11..]);
+                let p4 = load_px8(&win[12..]);
+                let p5 = load_px8(&win[13..]);
+                let (p0, p6) =
+                    if TAP5 { (p1, p5) } else { (load_px8(&win[8..]), load_px8(&win[14..])) };
+                let hi = eval8(p0, p1, p2, p3, p4, p5, p6);
+                store_ring_slot(out_slot, lo, hi);
+            }
+            if c_tail < w && chunks < LR_CHUNKS {
+                let [p0, p1, p2, p3, p4, p5, p6] = load_wiener_tail(&src_row[c_tail..]);
+                let lo = eval8(
+                    lo8(p0),
+                    lo8(p1),
+                    lo8(p2),
+                    lo8(p3),
+                    lo8(p4),
+                    lo8(p5),
+                    lo8(p6),
+                );
+                let hi = eval8(
+                    hi8(p0),
+                    hi8(p1),
+                    hi8(p2),
+                    hi8(p3),
+                    hi8(p4),
+                    hi8(p5),
+                    hi8(p6),
+                );
+                store_ring_slot(&mut out[chunks], lo, hi);
+            }
+        }
+        #[cfg(any(target_arch = "aarch64", target_feature = "avx2"))]
+        {
+            let hf = hf.map(I16s::splat);
+            let rnd0 = I32s::splat(rnd0_s);
+            // For the 5-tap filter on x86, the rounding is folded into the second `madd`
+            // as `4 * (rnd0 / 4)` (exact).
+            #[cfg(not(target_arch = "aarch64"))]
+            let four = I16s::splat(4);
+            #[cfg(not(target_arch = "aarch64"))]
+            let rnd0_q = I16s::splat((rnd0_s / 4) as i16);
+            let hsum =
+                |p0: I16s, p1: I16s, p2: I16s, p3: I16s, p4: I16s, p5: I16s, p6: I16s| -> I32s {
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        if TAP5 {
+                            rnd0 + madd_p(p1 + p5, p2 + p4, hf[1], hf[2]) + mul_wide(p3, hf[3])
+                        } else {
+                            rnd0 + madd_p(p0 + p6, p1 + p5, hf[0], hf[1])
+                                + madd_p(p2 + p4, p3, hf[2], hf[3])
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        if TAP5 {
+                            madd_p(p1 + p5, p2 + p4, hf[1], hf[2]) + madd_p(p3, four, hf[3], rnd0_q)
+                        } else {
+                            madd_p(p0 + p6, p1 + p5, hf[0], hf[1])
+                                + madd_p(p2 + p4, p3, hf[2], hf[3])
+                                + rnd0
+                        }
+                    }
+                };
+            // For BD == 10, the clamp range `[-offset - mid, limit - offset - mid]`
+            // is `[-2^14, 2^14 - 1]`, which is `[-2^15, 2^15 - 1] >> 1`, so
+            // saturating `s >> (ROUND0 - 1)` to `i16` (`packssdw`) and shifting right
+            // by 1 (`psraw $1`) performs both `>> ROUND0` and the clamp.
             for (k, out_slot) in out[..chunks].iter_mut().enumerate() {
                 let c = k * N;
                 let win = &src_chunks[c..c + N + 6];
@@ -1752,85 +2133,16 @@ mod narrow {
                 let p3 = load_px(&win[3..]);
                 let p4 = load_px(&win[4..]);
                 let p5 = load_px(&win[5..]);
-                let m = if TAP5 {
-                    (p1 + p5) * hf[1] + (p2 + p4) * hf[2] + p3 * hf[3]
-                } else {
-                    let p0 = load_px(&win[0..]);
-                    let p6 = load_px(&win[6..]);
-                    (p0 + p6) * hf[0] + (p1 + p5) * hf[1] + (p2 + p4) * hf[2] + p3 * hf[3]
-                };
-                let v = m.saturating_add((p3 << 7) + bias8) >> 3;
-                *out_slot = v + I16s::splat(WIENER8_BIAS);
+                let (p0, p6) =
+                    if TAP5 { (p1, p5) } else { (load_px(&win[0..]), load_px(&win[6..])) };
+                let s = hsum(p0, p1, p2, p3, p4, p5, p6);
+                *out_slot = narrow_sat_p(s >> (ROUND0 as i32 - 1)) >> 1;
             }
             if c_tail < w && chunks < LR_CHUNKS {
                 let [p0, p1, p2, p3, p4, p5, p6] = load_wiener_tail(&src_row[c_tail..]);
-                let m = if TAP5 {
-                    (p1 + p5) * hf[1] + (p2 + p4) * hf[2] + p3 * hf[3]
-                } else {
-                    (p0 + p6) * hf[0] + (p1 + p5) * hf[1] + (p2 + p4) * hf[2] + p3 * hf[3]
-                };
-                let v = m.saturating_add((p3 << 7) + bias8) >> 3;
-                out[chunks] = v + I16s::splat(WIENER8_BIAS);
+                let s = hsum(p0, p1, p2, p3, p4, p5, p6);
+                out[chunks] = narrow_sat_p(s >> (ROUND0 as i32 - 1)) >> 1;
             }
-            return;
-        }
-        let offset = 1i32 << (BD + FILTER_BITS - ROUND0 - 1);
-        let limit = (1i32 << (BD + 1 + FILTER_BITS - ROUND0)) - 1;
-        let mid = (limit + 1) / 2 - offset;
-        // Rounding minus the midpoint, a multiple of 4 (`mid << ROUND0`).
-        let rnd0_s = (1 << (ROUND0 - 1)) - (mid << ROUND0);
-        debug_assert_eq!(rnd0_s % 4, 0);
-        let rnd0 = I32s::splat(rnd0_s);
-        // For the 5-tap filter on x86, the rounding is folded into the second `madd`
-        // as `4 * (rnd0 / 4)` (exact).
-        #[cfg(not(target_arch = "aarch64"))]
-        let four = I16s::splat(4);
-        #[cfg(not(target_arch = "aarch64"))]
-        let rnd0_q = I16s::splat((rnd0_s / 4) as i16);
-        const {
-            assert!(BD == 8 || BD == 10);
-        }
-        let hsum = |p0: I16s, p1: I16s, p2: I16s, p3: I16s, p4: I16s, p5: I16s, p6: I16s| -> I32s {
-            #[cfg(target_arch = "aarch64")]
-            {
-                if TAP5 {
-                    rnd0 + madd_p(p1 + p5, p2 + p4, hf[1], hf[2]) + mul_wide(p3, hf[3])
-                } else {
-                    rnd0 + madd_p(p0 + p6, p1 + p5, hf[0], hf[1])
-                        + madd_p(p2 + p4, p3, hf[2], hf[3])
-                }
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                if TAP5 {
-                    madd_p(p1 + p5, p2 + p4, hf[1], hf[2]) + madd_p(p3, four, hf[3], rnd0_q)
-                } else {
-                    madd_p(p0 + p6, p1 + p5, hf[0], hf[1])
-                        + madd_p(p2 + p4, p3, hf[2], hf[3])
-                        + rnd0
-                }
-            }
-        };
-        // For BD == 10, the clamp range `[-offset - mid, limit - offset - mid]`
-        // is `[-2^14, 2^14 - 1]`, which is `[-2^15, 2^15 - 1] >> 1`, so
-        // saturating `s >> (ROUND0 - 1)` to `i16` (`packssdw`) and shifting right
-        // by 1 (`psraw $1`) performs both `>> ROUND0` and the clamp.
-        for (k, out_slot) in out[..chunks].iter_mut().enumerate() {
-            let c = k * N;
-            let win = &src_chunks[c..c + N + 6];
-            let p1 = load_px(&win[1..]);
-            let p2 = load_px(&win[2..]);
-            let p3 = load_px(&win[3..]);
-            let p4 = load_px(&win[4..]);
-            let p5 = load_px(&win[5..]);
-            let (p0, p6) = if TAP5 { (p1, p5) } else { (load_px(&win[0..]), load_px(&win[6..])) };
-            let s = hsum(p0, p1, p2, p3, p4, p5, p6);
-            *out_slot = narrow_sat_p(s >> (ROUND0 as i32 - 1)) >> 1;
-        }
-        if c_tail < w && chunks < LR_CHUNKS {
-            let [p0, p1, p2, p3, p4, p5, p6] = load_wiener_tail(&src_row[c_tail..]);
-            let s = hsum(p0, p1, p2, p3, p4, p5, p6);
-            out[chunks] = narrow_sat_p(s >> (ROUND0 as i32 - 1)) >> 1;
         }
     }
 
@@ -1858,7 +2170,7 @@ mod narrow {
     }
 
     /// `[a, b]` concatenation of two 16 lane vectors.
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(not(target_arch = "aarch64"), target_feature = "avx2"))]
     const CONCAT32: [usize; 32] = {
         let mut t = [0; 32];
         let mut i = 0;
@@ -1870,7 +2182,7 @@ mod narrow {
     };
 
     /// Stores 32 pixels `v` (`u8` lanes) to `dst[..32]`.
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(not(target_arch = "aarch64"), target_feature = "avx2"))]
     #[inline(always)]
     fn store_px32<T: Pixel>(dst: &mut [T], v: Simd<u8, 32>) {
         for (d, s) in dst[..32].iter_mut().zip(v.to_array()) {
@@ -1884,10 +2196,11 @@ mod narrow {
     /// `2^16` times the spec sum before `Round2(., 11)`, so the pixel is
     /// `clamp(sum >> 16, 0, 255)` (dav1d's `packuswb` / `psrlw` layout; here
     /// `psrad` + `packssdw` + `packuswb`).
-    #[inline(always)]
+    #[cfg_attr(target_arch = "x86_64", inline(never))]
+    #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
     fn wiener_vpass_row_u8<T: Pixel, const TAP5: bool>(
         rows: [&RingRow; 7],
-        vf32: &[I16s; 4],
+        vf32: [i16; 4],
         out: &mut [T],
         w: usize,
     ) {
@@ -1899,6 +2212,7 @@ mod narrow {
         // per-iteration slice bounds checks.
         #[cfg(target_arch = "aarch64")]
         {
+            let vf32 = vf32.map(I16s::splat);
             let chunks = (w / N).min(LR_CHUNKS);
             let eval = |v0: I16s,
                         v1: I16s,
@@ -1954,8 +2268,102 @@ mod narrow {
                 store_px16_u8_tail(&mut out[c..w], u);
             }
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
         {
+            let chunks = (w / N).min(LR_CHUNKS);
+            let fp12 = pack_tap_pair8(vf32[1], vf32[2]);
+            let fp30 = pack_tap_pair8(vf32[3], vf32[0]);
+            let fp01 = pack_tap_pair8(vf32[0], vf32[1]);
+            let fp23 = pack_tap_pair8(vf32[2], vf32[3]);
+            let eval8 = |u0: Simd<i16, 8>,
+                         u1: Simd<i16, 8>,
+                         u2: Simd<i16, 8>,
+                         u3: Simd<i16, 8>,
+                         u4: Simd<i16, 8>,
+                         u5: Simd<i16, 8>,
+                         u6: Simd<i16, 8>|
+             -> Simd<i16, 8> {
+                let (s_lo, s_hi) = if TAP5 {
+                    let (a_lo, a_hi) = madd8_pair(u1 + u5, u2 + u4, fp12);
+                    let (b_lo, b_hi) = madd8_pair(u3, u3, fp30);
+                    (a_lo + b_lo, a_hi + b_hi)
+                } else {
+                    let (a_lo, a_hi) = madd8_pair(u0 + u6, u1 + u5, fp01);
+                    let (b_lo, b_hi) = madd8_pair(u2 + u4, u3, fp23);
+                    (a_lo + b_lo, a_hi + b_hi)
+                };
+                narrow_sat8(s_lo >> 16, s_hi >> 16)
+            };
+            let eval = |v0: I16s,
+                        v1: I16s,
+                        v2: I16s,
+                        v3: I16s,
+                        v4: I16s,
+                        v5: I16s,
+                        v6: I16s|
+             -> Simd<u8, N> {
+                let lo = eval8(
+                    lo8(v0),
+                    lo8(v1),
+                    lo8(v2),
+                    lo8(v3),
+                    lo8(v4),
+                    lo8(v5),
+                    lo8(v6),
+                );
+                let hi = eval8(
+                    hi8(v0),
+                    hi8(v1),
+                    hi8(v2),
+                    hi8(v3),
+                    hi8(v4),
+                    hi8(v5),
+                    hi8(v6),
+                );
+                let v: I16s = simd_swizzle!(
+                    lo,
+                    hi,
+                    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+                );
+                v.simd_clamp(I16s::splat(0), I16s::splat(255)).cast::<u8>()
+            };
+            if TAP5 {
+                for (((((&v1, &v2), &v3), &v4), &v5), o) in r1[..chunks]
+                    .iter()
+                    .zip(&r2[..chunks])
+                    .zip(&r3[..chunks])
+                    .zip(&r4[..chunks])
+                    .zip(&r5[..chunks])
+                    .zip(out[..chunks * N].chunks_exact_mut(N))
+                {
+                    store_px16_u8(o, eval(v1, v1, v2, v3, v4, v5, v5));
+                }
+            } else {
+                for (((((((&v0, &v1), &v2), &v3), &v4), &v5), &v6), o) in r0[..chunks]
+                    .iter()
+                    .zip(&r1[..chunks])
+                    .zip(&r2[..chunks])
+                    .zip(&r3[..chunks])
+                    .zip(&r4[..chunks])
+                    .zip(&r5[..chunks])
+                    .zip(&r6[..chunks])
+                    .zip(out[..chunks * N].chunks_exact_mut(N))
+                {
+                    store_px16_u8(o, eval(v0, v1, v2, v3, v4, v5, v6));
+                }
+            }
+            let c = chunks * N;
+            if c < w && chunks < LR_CHUNKS {
+                let u = eval(
+                    r0[chunks], r1[chunks], r2[chunks], r3[chunks], r4[chunks], r5[chunks],
+                    r6[chunks],
+                );
+                store_px16_u8_tail(&mut out[c..w], u);
+            }
+        }
+        #[cfg(all(not(target_arch = "aarch64"), target_feature = "avx2"))]
+        {
+            let vf32 = vf32.map(I16s::splat);
             // `sum >> 16` of chunk `k` as `i16` lanes (natural order).
             let px = |k: usize| -> I16s {
                 let s = if TAP5 {
@@ -1988,11 +2396,228 @@ mod narrow {
     }
 
     /// Like [`store_px32`], for a tail slice `dst` shorter than 32.
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(not(target_arch = "aarch64"), target_feature = "avx2"))]
     #[inline(never)]
     fn store_px32_tail<T: Pixel>(dst: &mut [T], v: Simd<u8, 32>) {
         for (d, &s) in dst.iter_mut().zip(v.as_array()) {
             *d = T::from_i32(s as i32);
+        }
+    }
+
+    /// Vertical pass of the 10-bit Wiener filter for one output row `out` (`w` pixels).
+    #[cfg_attr(target_arch = "x86_64", inline(never))]
+    #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
+    fn wiener_vpass_row_10<T: Pixel, const TAP5: bool>(
+        rows: [&RingRow; 7],
+        vf: [i16; 4],
+        rnd1_s: i32,
+        max_px_s: i16,
+        out: &mut [T],
+        w: usize,
+    ) {
+        const ROUND1: u32 = 11;
+        assert!(w <= LR_MAX_W && out.len() >= w);
+        let [r0, r1, r2, r3, r4, r5, r6] = rows;
+        let chunks = (w / N).min(LR_CHUNKS);
+        #[cfg(target_arch = "aarch64")]
+        {
+            // For BD == 10, `(S + 1024) >> 11` lies in `[-1952, 2976]`, strictly inside
+            // `i16`: starting at `mid_bias` lowers the whole sum to `smlal`/`smlal2`,
+            // and `((s + 1024) >> 11).cast::<i16>()` lowers to `rshrn #11` + `rshrn2 #11`.
+            let vf = vf.map(I16s::splat);
+            let mid_bias = I32s::splat(rnd1_s - (1 << (ROUND1 - 1)));
+            let rnd_11 = I32s::splat(1 << (ROUND1 - 1));
+            let max_px = I16s::splat(max_px_s);
+            let eval =
+                |v0: I16s, v1: I16s, v2: I16s, v3: I16s, v4: I16s, v5: I16s, v6: I16s| -> I16s {
+                    let s = if TAP5 {
+                        mid_bias + madd_p(v1 + v5, v2 + v4, vf[1], vf[2]) + mul_wide(v3, vf[3])
+                    } else {
+                        mid_bias
+                            + madd_p(v0 + v6, v1 + v5, vf[0], vf[1])
+                            + madd_p(v2 + v4, v3, vf[2], vf[3])
+                    };
+                    ((s + rnd_11) >> ROUND1 as i32)
+                        .cast::<i16>()
+                        .simd_max(I16s::splat(0))
+                        .simd_min(max_px)
+                };
+            if TAP5 {
+                for (((((&v1, &v2), &v3), &v4), &v5), o) in r1[..chunks]
+                    .iter()
+                    .zip(&r2[..chunks])
+                    .zip(&r3[..chunks])
+                    .zip(&r4[..chunks])
+                    .zip(&r5[..chunks])
+                    .zip(out[..chunks * N].chunks_exact_mut(N))
+                {
+                    store_px(o, eval(v1, v1, v2, v3, v4, v5, v5));
+                }
+            } else {
+                for (((((((&v0, &v1), &v2), &v3), &v4), &v5), &v6), o) in r0[..chunks]
+                    .iter()
+                    .zip(&r1[..chunks])
+                    .zip(&r2[..chunks])
+                    .zip(&r3[..chunks])
+                    .zip(&r4[..chunks])
+                    .zip(&r5[..chunks])
+                    .zip(&r6[..chunks])
+                    .zip(out[..chunks * N].chunks_exact_mut(N))
+                {
+                    store_px(o, eval(v0, v1, v2, v3, v4, v5, v6));
+                }
+            }
+            let c = chunks * N;
+            if c < w && chunks < LR_CHUNKS {
+                let v = eval(
+                    r0[chunks], r1[chunks], r2[chunks], r3[chunks], r4[chunks], r5[chunks],
+                    r6[chunks],
+                );
+                store_px_tail(&mut out[c..w], v);
+            }
+        }
+        #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+        {
+            let fp12 = pack_tap_pair8(vf[1], vf[2]);
+            let fp3r = pack_tap_pair8(vf[3], (rnd1_s / 256) as i16);
+            let fp01 = pack_tap_pair8(vf[0], vf[1]);
+            let fp23 = pack_tap_pair8(vf[2], vf[3]);
+            let k256 = Simd::<i16, 8>::splat(256);
+            let rnd1 = Simd::<i32, 4>::splat(rnd1_s);
+            let zero8 = Simd::<i16, 8>::splat(0);
+            let max_px8 = Simd::<i16, 8>::splat(max_px_s);
+            let eval8 = |u0: Simd<i16, 8>,
+                         u1: Simd<i16, 8>,
+                         u2: Simd<i16, 8>,
+                         u3: Simd<i16, 8>,
+                         u4: Simd<i16, 8>,
+                         u5: Simd<i16, 8>,
+                         u6: Simd<i16, 8>|
+             -> Simd<i16, 8> {
+                let (s_lo, s_hi) = if TAP5 {
+                    let (a_lo, a_hi) = madd8_pair(u1 + u5, u2 + u4, fp12);
+                    let (b_lo, b_hi) = madd8_pair(u3, k256, fp3r);
+                    (a_lo + b_lo, a_hi + b_hi)
+                } else {
+                    let (a_lo, a_hi) = madd8_pair(u0 + u6, u1 + u5, fp01);
+                    let (b_lo, b_hi) = madd8_pair(u2 + u4, u3, fp23);
+                    (a_lo + b_lo + rnd1, a_hi + b_hi + rnd1)
+                };
+                narrow_sat8(s_lo >> ROUND1 as i32, s_hi >> ROUND1 as i32)
+                    .simd_max(zero8)
+                    .simd_min(max_px8)
+            };
+            let eval =
+                |v0: I16s, v1: I16s, v2: I16s, v3: I16s, v4: I16s, v5: I16s, v6: I16s| -> I16s {
+                    let lo = eval8(
+                        lo8(v0),
+                        lo8(v1),
+                        lo8(v2),
+                        lo8(v3),
+                        lo8(v4),
+                        lo8(v5),
+                        lo8(v6),
+                    );
+                    let hi = eval8(
+                        hi8(v0),
+                        hi8(v1),
+                        hi8(v2),
+                        hi8(v3),
+                        hi8(v4),
+                        hi8(v5),
+                        hi8(v6),
+                    );
+                    simd_swizzle!(
+                        lo,
+                        hi,
+                        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+                    )
+                };
+            if TAP5 {
+                for (((((&v1, &v2), &v3), &v4), &v5), o) in r1[..chunks]
+                    .iter()
+                    .zip(&r2[..chunks])
+                    .zip(&r3[..chunks])
+                    .zip(&r4[..chunks])
+                    .zip(&r5[..chunks])
+                    .zip(out[..chunks * N].chunks_exact_mut(N))
+                {
+                    store_px(o, eval(v1, v1, v2, v3, v4, v5, v5));
+                }
+            } else {
+                for (((((((&v0, &v1), &v2), &v3), &v4), &v5), &v6), o) in r0[..chunks]
+                    .iter()
+                    .zip(&r1[..chunks])
+                    .zip(&r2[..chunks])
+                    .zip(&r3[..chunks])
+                    .zip(&r4[..chunks])
+                    .zip(&r5[..chunks])
+                    .zip(&r6[..chunks])
+                    .zip(out[..chunks * N].chunks_exact_mut(N))
+                {
+                    store_px(o, eval(v0, v1, v2, v3, v4, v5, v6));
+                }
+            }
+            let c = chunks * N;
+            if c < w && chunks < LR_CHUNKS {
+                let v = eval(
+                    r0[chunks], r1[chunks], r2[chunks], r3[chunks], r4[chunks], r5[chunks],
+                    r6[chunks],
+                );
+                store_px_tail(&mut out[c..w], v);
+            }
+        }
+        #[cfg(all(not(target_arch = "aarch64"), target_feature = "avx2"))]
+        {
+            let vf = vf.map(I16s::splat);
+            let k256 = I16s::splat(256);
+            let rnd1_q = I16s::splat((rnd1_s / 256) as i16);
+            let rnd1 = I32s::splat(rnd1_s);
+            let max_px = I16s::splat(max_px_s);
+            let eval =
+                |v0: I16s, v1: I16s, v2: I16s, v3: I16s, v4: I16s, v5: I16s, v6: I16s| -> I16s {
+                    let s = if TAP5 {
+                        madd_p(v1 + v5, v2 + v4, vf[1], vf[2]) + madd_p(v3, k256, vf[3], rnd1_q)
+                    } else {
+                        madd_p(v0 + v6, v1 + v5, vf[0], vf[1])
+                            + madd_p(v2 + v4, v3, vf[2], vf[3])
+                            + rnd1
+                    };
+                    clip_px_p(s >> ROUND1 as i32, max_px)
+                };
+            if TAP5 {
+                for (((((&v1, &v2), &v3), &v4), &v5), o) in r1[..chunks]
+                    .iter()
+                    .zip(&r2[..chunks])
+                    .zip(&r3[..chunks])
+                    .zip(&r4[..chunks])
+                    .zip(&r5[..chunks])
+                    .zip(out[..chunks * N].chunks_exact_mut(N))
+                {
+                    store_px(o, eval(v1, v1, v2, v3, v4, v5, v5));
+                }
+            } else {
+                for (((((((&v0, &v1), &v2), &v3), &v4), &v5), &v6), o) in r0[..chunks]
+                    .iter()
+                    .zip(&r1[..chunks])
+                    .zip(&r2[..chunks])
+                    .zip(&r3[..chunks])
+                    .zip(&r4[..chunks])
+                    .zip(&r5[..chunks])
+                    .zip(&r6[..chunks])
+                    .zip(out[..chunks * N].chunks_exact_mut(N))
+                {
+                    store_px(o, eval(v0, v1, v2, v3, v4, v5, v6));
+                }
+            }
+            let c = chunks * N;
+            if c < w && chunks < LR_CHUNKS {
+                let v = eval(
+                    r0[chunks], r1[chunks], r2[chunks], r3[chunks], r4[chunks], r5[chunks],
+                    r6[chunks],
+                );
+                store_px_tail(&mut out[c..w], v);
+            }
         }
     }
 
@@ -2028,7 +2653,7 @@ mod narrow {
         let offset = 1i32 << (BD + FILTER_BITS - ROUND0 - 1);
         let limit = (1i32 << (BD + 1 + FILTER_BITS - ROUND0)) - 1;
         let mid = (limit + 1) / 2 - offset;
-        let max_px = (1i32 << BD) - 1;
+        let max_px_s = ((1i32 << BD) - 1) as i16;
 
         if BD == 8 {
             debug_assert!(coeffs[1][0] >= -5 && coeffs[1][0] <= 10);
@@ -2036,32 +2661,23 @@ mod narrow {
             debug_assert!(coeffs[1][2] >= -17 && coeffs[1][2] <= 46);
         }
         // Taps are in [-23, 218]; 8-bit horizontal pass uses f3' = f3 - 128.
-        let hf: [I16s; 4] = [
-            I16s::splat(hfilter[0] as i16),
-            I16s::splat(hfilter[1] as i16),
-            I16s::splat(hfilter[2] as i16),
-            I16s::splat((if BD == 8 { hfilter[3] - 128 } else { hfilter[3] }) as i16),
+        let hf: [i16; 4] = [
+            hfilter[0] as i16,
+            hfilter[1] as i16,
+            hfilter[2] as i16,
+            (if BD == 8 { hfilter[3] - 128 } else { hfilter[3] }) as i16,
         ];
-        let vf: [I16s; 4] = [
-            I16s::splat(vfilter[0] as i16),
-            I16s::splat(vfilter[1] as i16),
-            I16s::splat(vfilter[2] as i16),
-            I16s::splat(vfilter[3] as i16),
+        let vf: [i16; 4] = [
+            vfilter[0] as i16,
+            vfilter[1] as i16,
+            vfilter[2] as i16,
+            vfilter[3] as i16,
         ];
         // 8-bit vertical taps scaled by 32 (`|32 f| <= 32 * 218 < 2^15`).
-        let vf32: [I16s; 4] = std::array::from_fn(|t| I16s::splat((vfilter[t] * 32) as i16));
+        let vf32: [i16; 4] = std::array::from_fn(|t| (vfilter[t] * 32) as i16);
         let rnd1_s = (1 << (ROUND1 - 1)) + (mid << FILTER_BITS);
-        #[cfg(not(target_arch = "aarch64"))]
-        let rnd1 = I32s::splat(rnd1_s);
         // `rnd1` is a multiple of 256 (`mid` is even), for the 5-tap fold on x86.
         debug_assert_eq!(rnd1_s % 256, 0);
-        #[cfg(not(target_arch = "aarch64"))]
-        let k256 = I16s::splat(256);
-        #[cfg(not(target_arch = "aarch64"))]
-        let rnd1_q = I16s::splat((rnd1_s / 256) as i16);
-        #[cfg(target_arch = "aarch64")]
-        let mid_bias = I32s::splat(mid << FILTER_BITS);
-        let max_px = I16s::splat(max_px as i16);
         let swidth = w + 2 * LR_BORDER;
         let h5 = coeffs[1][0] == 0;
         // Power-of-two ring of 8 intermediate rows (`r & 7` indexing avoids
@@ -2079,16 +2695,13 @@ mod narrow {
             w: usize,
             h: usize,
             swidth: usize,
-            hf: &[I16s; 4],
-            vf: &[I16s; 4],
-            vf32: &[I16s; 4],
-            #[cfg(not(target_arch = "aarch64"))] k256: I16s,
-            #[cfg(not(target_arch = "aarch64"))] rnd1_q: I16s,
-            #[cfg(target_arch = "aarch64")] mid_bias: I32s,
-            max_px: I16s,
+            hf: [i16; 4],
+            vf: [i16; 4],
+            vf32: [i16; 4],
+            rnd1_s: i32,
+            max_px_s: i16,
             ring: &mut [RingRow; 8],
         ) {
-            const ROUND1: u32 = 11;
             for r in 1..5 {
                 wiener_hpass_row::<T, BD, H5>(&src[r][..swidth], w, hf, &mut ring[r & 7]);
             }
@@ -2102,60 +2715,15 @@ mod narrow {
                 let out = &mut dst[r * dst_stride..r * dst_stride + w];
                 if BD == 8 {
                     wiener_vpass_row_u8::<T, true>([r1, r1, r2, r3, r4, r5, r5], vf32, out, w);
-                    continue;
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    // For BD == 10, `(S + 1024) >> 11` lies in `[-1952, 2976]`, strictly inside
-                    // `i16`: starting at `mid_bias` lowers the whole sum to `smlal`/`smlal2`,
-                    // and `((s + 1024) >> 11).cast::<i16>()` lowers to `rshrn #11` + `rshrn2 #11`.
-                    let rnd_11 = I32s::splat(1 << (ROUND1 - 1));
-                    let chunks = (w / N).min(LR_CHUNKS);
-                    let eval = |v1: I16s, v2: I16s, v3: I16s, v4: I16s, v5: I16s| -> I16s {
-                        let s =
-                            mid_bias + madd_p(v1 + v5, v2 + v4, vf[1], vf[2]) + mul_wide(v3, vf[3]);
-                        ((s + rnd_11) >> ROUND1 as i32)
-                            .cast::<i16>()
-                            .simd_max(I16s::splat(0))
-                            .simd_min(max_px)
-                    };
-                    for (((((&v1, &v2), &v3), &v4), &v5), o) in r1[..chunks]
-                        .iter()
-                        .zip(&r2[..chunks])
-                        .zip(&r3[..chunks])
-                        .zip(&r4[..chunks])
-                        .zip(&r5[..chunks])
-                        .zip(out[..chunks * N].chunks_exact_mut(N))
-                    {
-                        store_px(o, eval(v1, v2, v3, v4, v5));
-                    }
-                    let c = chunks * N;
-                    if c < w && chunks < LR_CHUNKS {
-                        let v = eval(r1[chunks], r2[chunks], r3[chunks], r4[chunks], r5[chunks]);
-                        store_px_tail(&mut out[c..], v);
-                    }
-                }
-                #[cfg(not(target_arch = "aarch64"))]
-                {
-                    // Rounding folded into the second `madd` as 256 * (rnd1 / 256).
-                    let vsum = |k: usize| {
-                        madd_p(
-                            ld_row(r1, k) + ld_row(r5, k),
-                            ld_row(r2, k) + ld_row(r4, k),
-                            vf[1],
-                            vf[2],
-                        ) + madd_p(ld_row(r3, k), k256, vf[3], rnd1_q)
-                    };
-                    for k in 0..w / N {
-                        let c = k * N;
-                        let v = clip_px_p(vsum(k) >> ROUND1 as i32, max_px);
-                        store_px(&mut out[c..], v);
-                    }
-                    let (k, c) = (w / N, w / N * N);
-                    if c < w {
-                        let v = clip_px_p(vsum(k) >> ROUND1 as i32, max_px);
-                        store_px_tail(&mut out[c..], v);
-                    }
+                } else {
+                    wiener_vpass_row_10::<T, true>(
+                        [r1, r1, r2, r3, r4, r5, r5],
+                        vf,
+                        rnd1_s,
+                        max_px_s,
+                        out,
+                        w,
+                    );
                 }
             }
         }
@@ -2168,15 +2736,13 @@ mod narrow {
             w: usize,
             h: usize,
             swidth: usize,
-            hf: &[I16s; 4],
-            vf: &[I16s; 4],
-            vf32: &[I16s; 4],
-            #[cfg(not(target_arch = "aarch64"))] rnd1: I32s,
-            #[cfg(target_arch = "aarch64")] mid_bias: I32s,
-            max_px: I16s,
+            hf: [i16; 4],
+            vf: [i16; 4],
+            vf32: [i16; 4],
+            rnd1_s: i32,
+            max_px_s: i16,
             ring: &mut [RingRow; 8],
         ) {
-            const ROUND1: u32 = 11;
             for (r, slot) in ring.iter_mut().enumerate().take(6) {
                 wiener_hpass_row::<T, BD, H5>(&src[r][..swidth], w, hf, slot);
             }
@@ -2187,146 +2753,31 @@ mod narrow {
                 let out = &mut dst[r * dst_stride..r * dst_stride + w];
                 if BD == 8 {
                     wiener_vpass_row_u8::<T, false>([r0, r1, r2, r3, r4, r5, r6], vf32, out, w);
-                    continue;
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    let rnd_11 = I32s::splat(1 << (ROUND1 - 1));
-                    let chunks = (w / N).min(LR_CHUNKS);
-                    let eval = |v0: I16s,
-                                v1: I16s,
-                                v2: I16s,
-                                v3: I16s,
-                                v4: I16s,
-                                v5: I16s,
-                                v6: I16s|
-                     -> I16s {
-                        let s = mid_bias
-                            + madd_p(v0 + v6, v1 + v5, vf[0], vf[1])
-                            + madd_p(v2 + v4, v3, vf[2], vf[3]);
-                        ((s + rnd_11) >> ROUND1 as i32)
-                            .cast::<i16>()
-                            .simd_max(I16s::splat(0))
-                            .simd_min(max_px)
-                    };
-                    for (((((((&v0, &v1), &v2), &v3), &v4), &v5), &v6), o) in r0[..chunks]
-                        .iter()
-                        .zip(&r1[..chunks])
-                        .zip(&r2[..chunks])
-                        .zip(&r3[..chunks])
-                        .zip(&r4[..chunks])
-                        .zip(&r5[..chunks])
-                        .zip(&r6[..chunks])
-                        .zip(out[..chunks * N].chunks_exact_mut(N))
-                    {
-                        store_px(o, eval(v0, v1, v2, v3, v4, v5, v6));
-                    }
-                    let c = chunks * N;
-                    if c < w && chunks < LR_CHUNKS {
-                        let v = eval(
-                            r0[chunks], r1[chunks], r2[chunks], r3[chunks], r4[chunks], r5[chunks],
-                            r6[chunks],
-                        );
-                        store_px_tail(&mut out[c..], v);
-                    }
-                }
-                #[cfg(not(target_arch = "aarch64"))]
-                {
-                    let vsum = |k: usize| {
-                        madd_p(
-                            ld_row(r0, k) + ld_row(r6, k),
-                            ld_row(r1, k) + ld_row(r5, k),
-                            vf[0],
-                            vf[1],
-                        ) + madd_p(ld_row(r2, k) + ld_row(r4, k), ld_row(r3, k), vf[2], vf[3])
-                            + rnd1
-                    };
-                    for k in 0..w / N {
-                        let c = k * N;
-                        let v = clip_px_p(vsum(k) >> ROUND1 as i32, max_px);
-                        store_px(&mut out[c..], v);
-                    }
-                    let (k, c) = (w / N, w / N * N);
-                    if c < w {
-                        let v = clip_px_p(vsum(k) >> ROUND1 as i32, max_px);
-                        store_px_tail(&mut out[c..], v);
-                    }
+                } else {
+                    wiener_vpass_row_10::<T, false>(
+                        [r0, r1, r2, r3, r4, r5, r6],
+                        vf,
+                        rnd1_s,
+                        max_px_s,
+                        out,
+                        w,
+                    );
                 }
             }
         }
 
         match (coeffs[0][0] == 0, h5) {
             (true, true) => run_v5::<T, BD, true>(
-                dst,
-                dst_stride,
-                src,
-                w,
-                h,
-                swidth,
-                &hf,
-                &vf,
-                &vf32,
-                #[cfg(not(target_arch = "aarch64"))]
-                k256,
-                #[cfg(not(target_arch = "aarch64"))]
-                rnd1_q,
-                #[cfg(target_arch = "aarch64")]
-                mid_bias,
-                max_px,
-                ring,
+                dst, dst_stride, src, w, h, swidth, hf, vf, vf32, rnd1_s, max_px_s, ring,
             ),
             (true, false) => run_v5::<T, BD, false>(
-                dst,
-                dst_stride,
-                src,
-                w,
-                h,
-                swidth,
-                &hf,
-                &vf,
-                &vf32,
-                #[cfg(not(target_arch = "aarch64"))]
-                k256,
-                #[cfg(not(target_arch = "aarch64"))]
-                rnd1_q,
-                #[cfg(target_arch = "aarch64")]
-                mid_bias,
-                max_px,
-                ring,
+                dst, dst_stride, src, w, h, swidth, hf, vf, vf32, rnd1_s, max_px_s, ring,
             ),
             (false, true) => run_v7::<T, BD, true>(
-                dst,
-                dst_stride,
-                src,
-                w,
-                h,
-                swidth,
-                &hf,
-                &vf,
-                &vf32,
-                #[cfg(not(target_arch = "aarch64"))]
-                rnd1,
-                #[cfg(target_arch = "aarch64")]
-                mid_bias,
-                max_px,
-                ring,
+                dst, dst_stride, src, w, h, swidth, hf, vf, vf32, rnd1_s, max_px_s, ring,
             ),
             (false, false) => run_v7::<T, BD, false>(
-                dst,
-                dst_stride,
-                src,
-                w,
-                h,
-                swidth,
-                &hf,
-                &vf,
-                &vf32,
-                #[cfg(not(target_arch = "aarch64"))]
-                rnd1,
-                #[cfg(target_arch = "aarch64")]
-                mid_bias,
-                max_px,
-                ring,
+                dst, dst_stride, src, w, h, swidth, hf, vf, vf32, rnd1_s, max_px_s, ring,
             ),
         }
     }
@@ -2786,22 +3237,44 @@ mod narrow {
         pmax: I32s,
         #[cfg(target_arch = "aarch64")]
         sv: I32s,
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+        pmax: i32,
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+        s: i32,
         /// `s` in `0..4096`.
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(all(
+            not(target_arch = "aarch64"),
+            not(all(target_arch = "x86_64", target_feature = "sse4.1"))
+        ))]
         sv16: I16s,
         /// `2 * s` in `0..8192`, so `(pl * s) >> 15 == mul_hi_i16(pl, 2 * s)`.
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(all(
+            not(target_arch = "aarch64"),
+            not(all(target_arch = "x86_64", target_feature = "sse4.1"))
+        ))]
         sv2: I16s,
         /// `8160 / s + 1`: clamping `ph` to `ph_max` keeps `ph * s` in `i16`
         /// while still reaching `d = z + 1 >= 256`.
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(all(
+            not(target_arch = "aarch64"),
+            not(all(target_arch = "x86_64", target_feature = "sse4.1"))
+        ))]
         ph_max: I16s,
         /// 4-lane versions of `sv16`, `sv2` and `ph_max` for [`Self::x4`].
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(all(
+            not(target_arch = "aarch64"),
+            not(all(target_arch = "x86_64", target_feature = "sse4.1"))
+        ))]
         sv16_4: I16x4,
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(all(
+            not(target_arch = "aarch64"),
+            not(all(target_arch = "x86_64", target_feature = "sse4.1"))
+        ))]
         sv2_4: I16x4,
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(all(
+            not(target_arch = "aarch64"),
+            not(all(target_arch = "x86_64", target_feature = "sse4.1"))
+        ))]
         ph_max4: I16x4,
     }
 
@@ -2809,8 +3282,6 @@ mod narrow {
         #[inline(always)]
         fn new(s: u32) -> Self {
             debug_assert!(s > 0 && s < 1 << 12);
-            #[cfg(not(target_arch = "aarch64"))]
-            let ph_max = (8160 / s + 1) as i16;
             #[cfg(target_arch = "aarch64")]
             {
                 let pmax = ((255u32 << SGRPROJ_MTABLE_BITS) - (1 << (SGRPROJ_MTABLE_BITS - 1)))
@@ -2820,8 +3291,21 @@ mod narrow {
                     sv: I32s::splat(s as i32),
                 }
             }
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
             {
+                let pmax = ((255u32 << SGRPROJ_MTABLE_BITS) - (1 << (SGRPROJ_MTABLE_BITS - 1)))
+                    .div_ceil(s);
+                Self {
+                    pmax: pmax as i32,
+                    s: s as i32,
+                }
+            }
+            #[cfg(all(
+                not(target_arch = "aarch64"),
+                not(all(target_arch = "x86_64", target_feature = "sse4.1"))
+            ))]
+            {
+                let ph_max = (8160 / s + 1) as i16;
                 Self {
                     sv16: I16s::splat(s as i16),
                     sv2: I16s::splat((s << 1) as i16),
@@ -2852,6 +3336,51 @@ mod narrow {
             self.x_u8::<BD>(p).cast::<u16>().cast::<i16>()
         }
 
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+        #[inline(always)]
+        fn x<const BD: u32>(self, p: I32s) -> I16s {
+            #[cfg(target_feature = "avx2")]
+            {
+                narrow_sat(x_from_p_nr::<BD, N>(
+                    p,
+                    I32s::splat(self.pmax),
+                    I32s::splat(self.s),
+                ))
+            }
+            #[cfg(not(target_feature = "avx2"))]
+            {
+                let pmax4 = I32x4::splat(self.pmax);
+                let sv4 = I32x4::splat(self.s);
+                let p0: I32x4 = simd_swizzle!(p, [0, 1, 2, 3]);
+                let p1: I32x4 = simd_swizzle!(p, [4, 5, 6, 7]);
+                let p2: I32x4 = simd_swizzle!(p, [8, 9, 10, 11]);
+                let p3: I32x4 = simd_swizzle!(p, [12, 13, 14, 15]);
+                let lo = narrow_sat8(
+                    x_from_p_nr::<BD, 4>(p0, pmax4, sv4),
+                    x_from_p_nr::<BD, 4>(p1, pmax4, sv4),
+                );
+                let hi = narrow_sat8(
+                    x_from_p_nr::<BD, 4>(p2, pmax4, sv4),
+                    x_from_p_nr::<BD, 4>(p3, pmax4, sv4),
+                );
+                simd_swizzle!(
+                    lo,
+                    hi,
+                    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+                )
+            }
+        }
+
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+        #[inline(always)]
+        fn x4<const BD: u32>(self, p: I32x4) -> I16x4 {
+            narrow_sat4(x_from_p_nr::<BD, 4>(
+                p,
+                I32x4::splat(self.pmax),
+                I32x4::splat(self.s),
+            ))
+        }
+
         /// Without `pmulld`, `pminsd` and `pshufb` (SSE2):
         ///
         /// * With `p = ph * 2^15 + pl` (`ph = p >> 15` signed, `pl` in
@@ -2865,7 +3394,10 @@ mod narrow {
         ///   `q = r0 * (32 - d * r0) ≈ 256 / d`, which rounds to the exact
         ///   `SGR_X[z]` for all `0 <= z <= 254` (and `1` at `z = 255`, where
         ///   subtracting `d16 >> 8` yields `0`) without any `divps`.
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(all(
+            not(target_arch = "aarch64"),
+            not(all(target_arch = "x86_64", target_feature = "sse4.1"))
+        ))]
         #[inline(always)]
         fn x<const BD: u32>(self, p: I32s) -> I16s {
             const MAGIC: f32 = (3 << 22) as f32;
@@ -2886,9 +3418,12 @@ mod narrow {
 
         /// 4-lane version of [`Self::x`], operating on a single 128-bit `f32x4` /
         /// `i32x4` register for the 2-column tail (`w..w + 2`) of [`ab_from_vsum`].
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(all(
+            not(target_arch = "aarch64"),
+            not(all(target_arch = "x86_64", target_feature = "sse4.1"))
+        ))]
         #[inline(always)]
-        fn x4(self, p: I32x4) -> I16x4 {
+        fn x4<const BD: u32>(self, p: I32x4) -> I16x4 {
             const MAGIC: f32 = (3 << 22) as f32;
             const RECIP_BIAS: u32 = 0x80f0_0100;
             let ph = narrow_sat4(p >> 15)
@@ -3016,6 +3551,8 @@ mod narrow {
                     mul_const::<9>(a)
                 } else if BD == 8 {
                     mul_const::<25>(a)
+                } else if cfg!(all(target_arch = "x86_64", target_feature = "sse4.1")) {
+                    a * I32s::splat(25)
                 } else {
                     // `16 * a = (asum + 8) & !15`; keeping `16 * a` as a bitwise mask
                     // prevents LLVM from folding `16 * a + 9 * a` into `a * 25` (which
@@ -3062,11 +3599,13 @@ mod narrow {
                     mul_const4::<9>(a)
                 } else if BD == 8 {
                     mul_const4::<25>(a)
+                } else if cfg!(all(target_arch = "x86_64", target_feature = "sse4.1")) {
+                    a * I32x4::splat(25)
                 } else {
                     ((asum + I32x4::splat(8)) & I32x4::splat(-16)) + mul_const4::<9>(a)
                 };
                 let p = an - dd.cast::<i32>() * dd.cast::<i32>();
-                let x = xc.x4(p);
+                let x = xc.x4::<BD>(p);
                 let b2 = if R == 2 {
                     const SH: i32 = SGRPROJ_RECIP_BITS as i32 - 2;
                     ((x * I16x4::splat(41)).cast::<i32>() * bsum.cast::<i32>()
