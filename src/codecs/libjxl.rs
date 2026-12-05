@@ -380,10 +380,7 @@ impl Encoder for Libjxl {
         };
         let encoded_bytes_with_header = Self::encode(encoder)?;
 
-        let expected_header = self
-            .expected_header
-            .as_ref()
-            .ok_or(AvifError::InvalidArgument)?;
+        let expected_header = self.expected_header.as_ref().ok_or(AvifError::InvalidArgument)?;
         if encoded_bytes_with_header.len() <= expected_header.len()
             || encoded_bytes_with_header.get(..expected_header.len())
                 != Some(expected_header.as_slice())
@@ -603,9 +600,9 @@ impl Libjxl {
             .basic_info()
             .ok_or_else(|| AvifError::UnknownError("Missing JPEG XL basic info".into()))?;
         let depth: u8 = match basic_info.bit_depth {
-            jxl_api::JxlBitDepth::Int { bits_per_sample } => bits_per_sample
-                .try_into()
-                .map_err(|_| AvifError::InvalidArgument)?,
+            jxl_api::JxlBitDepth::Int { bits_per_sample } => {
+                bits_per_sample.try_into().map_err(|_| AvifError::InvalidArgument)?
+            }
             // TODO: b/456440247 - Support floating point samples.
             jxl_api::JxlBitDepth::Float { .. } => return AvifError::not_implemented(),
         };
@@ -656,9 +653,7 @@ impl Libjxl {
         // The pixel format can only be set before the first frame header is decoded. Setting the
         // same value again for the following frames is allowed and is a no-op.
         let pixel_format = rgb_image_to_jxl_rs_pixel_format(&rgb, basic_info.extra_channels.len())?;
-        decoder
-            .set_pixel_format(pixel_format)
-            .map_err(map_dec_err)?;
+        decoder.set_pixel_format(pixel_format).map_err(map_dec_err)?;
 
         expect_event(decoder.process(&mut input, None, None), |e| {
             *e == jxl_api::Event::FrameHeader
@@ -717,12 +712,7 @@ impl Libjxl {
     pub(crate) fn version() -> String {
         // SAFETY: `JxlEncoderVersion` takes no arguments and returns a constant `u32` version.
         let version = unsafe { JxlEncoderVersion() };
-        format!(
-            "jxl: v{}.{}.{}",
-            version / 1000000,
-            (version % 1000000) / 1000,
-            version % 1000
-        )
+        format!("jxl: v{}.{}.{}", version / 1000000, (version % 1000000) / 1000, version % 1000)
     }
 }
 
@@ -960,11 +950,7 @@ fn reconstruct_jxl_header(container: ContainerFeatures) -> AvifResult<Vec<u8>> {
 #[test]
 fn libjxl_enc_dec_test() -> Result<(), AvifError> {
     let mut encoder = Libjxl::default();
-    let config = EncoderConfig {
-        is_single_image: true,
-        quality: 100.0,
-        ..Default::default()
-    };
+    let config = EncoderConfig { is_single_image: true, quality: 100.0, ..Default::default() };
 
     let image = {
         let mut image = Image {
@@ -1049,7 +1035,7 @@ fn libjxl_enc_dec_test() -> Result<(), AvifError> {
         android_mediacodec_output_color_format: AndroidMediaCodecOutputColorFormat::default(),
     })?;
     decoder.get_next_image(
-        output_samples[0].sample_data(),
+        output_samples[0].sample_data()?,
         0xff,
         &mut decoded,
         Category::Color,

@@ -299,8 +299,10 @@ impl Sample {
 
     // The range of data_output_by_codec bytes that correspond to sample data
     // (in opposition to codec configuration fields or other codec-agnostic container boxes).
-    pub(crate) fn sample_data(&self) -> &[u8] {
-        &self.data_output_by_codec[self.sample_data_range.start..self.sample_data_range.end]
+    pub(crate) fn sample_data(&self) -> AvifResult<&[u8]> {
+        self.data_output_by_codec
+            .get(self.sample_data_range.start..self.sample_data_range.end)
+            .ok_or(AvifError::InvalidArgument)
     }
 }
 
@@ -1270,5 +1272,23 @@ mod tests {
             tiling_mode.log2(height, width),
             (expected_tile_columns_log2, expected_tile_rows_log2)
         );
+    }
+
+    #[test]
+    fn sample_data() {
+        let data = vec![10, 20, 30, 40];
+
+        let valid = Sample::create(data.clone(), 1..3, true);
+        assert_eq!(valid.sample_data().unwrap(), &[20, 30]);
+
+        let empty_at_end = Sample::create(data.clone(), 4..4, true);
+        assert_eq!(empty_at_end.sample_data().unwrap(), &[]);
+
+        let out_of_bounds = Sample::create(data.clone(), 1..5, true);
+        assert_eq!(out_of_bounds.sample_data(), Err(AvifError::InvalidArgument));
+
+        #[allow(clippy::reversed_empty_ranges)]
+        let inverted = Sample::create(data, 3..1, true);
+        assert_eq!(inverted.sample_data(), Err(AvifError::InvalidArgument));
     }
 }

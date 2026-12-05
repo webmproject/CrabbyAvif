@@ -116,11 +116,7 @@ fn av2_profile(image: &Image, category: Category) -> AvifResult<&Av2Profile> {
         Av2Profile {
             seq_profile: 3,
             depths: &[8, 10], // bit_depth_idc 1 or 0
-            formats: &[
-                PixelFormat::Yuv400,
-                PixelFormat::Yuv420,
-                PixelFormat::Yuv422,
-            ],
+            formats: &[PixelFormat::Yuv400, PixelFormat::Yuv420, PixelFormat::Yuv422],
         },
         // Main_444_10_IP1
         Av2Profile {
@@ -260,11 +256,7 @@ fn add_output_sample(
     output_samples: &mut Vec<Sample>,
 ) -> AvifResult<()> {
     let sample_data_range = Av2CodecConfiguration::get_sample_obus_range(&data_output_by_codec)?;
-    output_samples.try_push(Sample::create(
-        data_output_by_codec,
-        sample_data_range,
-        sync,
-    ))
+    output_samples.try_push(Sample::create(data_output_by_codec, sample_data_range, sync))
 }
 
 impl Encoder for Avm {
@@ -376,10 +368,7 @@ impl Encoder for Avm {
                 self.codec_control(avme_enc_control_id_AV2E_SET_LOSSLESS, 1)?;
             }
             if config.tile_rows_log2 != 0 {
-                self.codec_control(
-                    avme_enc_control_id_AV2E_SET_TILE_ROWS,
-                    config.tile_rows_log2,
-                )?;
+                self.codec_control(avme_enc_control_id_AV2E_SET_TILE_ROWS, config.tile_rows_log2)?;
             }
             if config.tile_columns_log2 != 0 {
                 self.codec_control(
@@ -480,35 +469,22 @@ impl Encoder for Avm {
 
             self.encoder_avm_config = Some(avm_config);
             self.encoder_config = Some(config.try_clone()?);
-        } else if self
-            .encoder_config
-            .as_ref()
-            .ok_or(AvifError::InvalidArgument)?
-            != config
-        {
-            let avm_config = self
-                .encoder_avm_config
-                .as_ref()
-                .ok_or(AvifError::InvalidArgument)?;
+        } else if self.encoder_config.as_ref().ok_or(AvifError::InvalidArgument)? != config {
+            let avm_config = self.encoder_avm_config.as_ref().ok_or(AvifError::InvalidArgument)?;
             if avm_config.g_w != image.width || avm_config.g_h != image.height {
                 // Dimension changes are forbidden.
                 return AvifError::invalid_argument();
             }
             let rc_end_usage = avm_config.rc_end_usage;
-            let last_config = self
-                .encoder_config
-                .as_ref()
-                .ok_or(AvifError::InvalidArgument)?;
+            let last_config = self.encoder_config.as_ref().ok_or(AvifError::InvalidArgument)?;
             let quality_changed = last_config.quality != config.quality;
             let tile_rows_changed = last_config.tile_rows_log2 != config.tile_rows_log2;
             let tile_cols_changed = last_config.tile_columns_log2 != config.tile_columns_log2;
             if quality_changed {
                 if rc_end_usage == avm_rc_mode_AVM_VBR || rc_end_usage == avm_rc_mode_AVM_CBR {
                     let ctx = self.context.as_mut().ok_or(AvifError::InvalidArgument)?;
-                    let avm_config = self
-                        .encoder_avm_config
-                        .as_mut()
-                        .ok_or(AvifError::InvalidArgument)?;
+                    let avm_config =
+                        self.encoder_avm_config.as_mut().ok_or(AvifError::InvalidArgument)?;
                     (avm_config.rc_min_quantizer, avm_config.rc_max_quantizer) =
                         avm_min_max_quantizers(quantizer);
                     let ctx_ptr: *mut avm_codec_ctx_t = ctx;
@@ -530,10 +506,7 @@ impl Encoder for Avm {
                 )?;
             }
             if tile_rows_changed {
-                self.codec_control(
-                    avme_enc_control_id_AV2E_SET_TILE_ROWS,
-                    config.tile_rows_log2,
-                )?;
+                self.codec_control(avme_enc_control_id_AV2E_SET_TILE_ROWS, config.tile_rows_log2)?;
             }
             if tile_cols_changed {
                 self.codec_control(
@@ -557,10 +530,8 @@ impl Encoder for Avm {
                 if quantizer == 0 { 1 } else { 0 },
             )?;
         }
-        let current_encoder_config = self
-            .encoder_config
-            .as_ref()
-            .ok_or(AvifError::InvalidArgument)?;
+        let current_encoder_config =
+            self.encoder_config.as_ref().ok_or(AvifError::InvalidArgument)?;
         let scaling_mode = avm_scaling_mode(&current_encoder_config.scaling_mode)?;
         if scaling_mode.h_scaling_mode != avm_scaling_mode_1d_AVME_NORMAL
             || scaling_mode.v_scaling_mode != avm_scaling_mode_1d_AVME_NORMAL
@@ -782,9 +753,7 @@ impl Encoder for Avm {
         let first_sample = output_samples.first().ok_or(AvifError::NoContent)?;
         let all_obus = first_sample.data_output_by_codec();
         let config_obus = Av2CodecConfiguration::get_config_obus_range_and_count(all_obus)?;
-        let config_obus_slice = all_obus
-            .get(config_obus.range)
-            .ok_or(AvifError::NoContent)?;
+        let config_obus_slice = all_obus.get(config_obus.range).ok_or(AvifError::NoContent)?;
         let codec_config =
             Av2CodecConfiguration::from_av2_config_obus(config_obus.count, config_obus_slice)?;
         Ok(CodecConfiguration::Av2(codec_config))
@@ -820,9 +789,8 @@ fn copy_avm_planes(
             if src_stride_in_bytes % 2 != 0 {
                 return AvifError::unknown_error("AVM returned an odd stride for 16-bit samples");
             }
-            let src_stride_in_samples: usize = (src_stride_in_bytes / 2)
-                .try_into()
-                .map_err(AvifError::map_unknown_error)?;
+            let src_stride_in_samples: usize =
+                (src_stride_in_bytes / 2).try_into().map_err(AvifError::map_unknown_error)?;
             if src_stride_in_samples < plane_width {
                 return AvifError::unknown_error("AVM returned a stride smaller than width");
             }
@@ -839,9 +807,8 @@ fn copy_avm_planes(
             for y in 0..plane_height {
                 let row_start = checked_mul!(y, src_stride_in_samples)?;
                 let row_end = checked_add!(row_start, plane_width)?;
-                let src_row = src_plane
-                    .get(row_start..row_end)
-                    .ok_or(AvifError::InvalidArgument)?;
+                let src_row =
+                    src_plane.get(row_start..row_end).ok_or(AvifError::InvalidArgument)?;
                 let dst_row = image.row_mut(dst_plane, u32_from_usize(y)?)?;
                 for (&src_pixel, dst_pixel) in src_row.iter().zip(dst_row.iter_mut()) {
                     *dst_pixel = src_pixel as u8;
@@ -852,9 +819,8 @@ fn copy_avm_planes(
         // Steal the pointers from the decoder's image directly.
         for &(src_plane_idx, dst_plane) in plane_mappings {
             let dst_idx = dst_plane.as_usize();
-            image.row_bytes[dst_idx] = avm_image.stride[src_plane_idx]
-                .try_into()
-                .map_err(AvifError::map_unknown_error)?;
+            image.row_bytes[dst_idx] =
+                avm_image.stride[src_plane_idx].try_into().map_err(AvifError::map_unknown_error)?;
             image.planes[dst_idx] = Some(Pixels::from_raw_pointer(
                 avm_image.planes[src_plane_idx],
                 image.depth.into(),
@@ -889,10 +855,8 @@ impl Decoder for Avm {
     }
 
     fn initialize(&mut self, config: &DecoderConfig) -> AvifResult<()> {
-        self.decoder_config = Some(DecoderConfig {
-            codec_config: config.codec_config.try_clone()?,
-            ..*config
-        });
+        self.decoder_config =
+            Some(DecoderConfig { codec_config: config.codec_config.try_clone()?, ..*config });
         Ok(())
     }
 
@@ -915,10 +879,7 @@ impl Decoder for Avm {
         }
         let mut first_time = self.context.is_none();
         if first_time {
-            let decoder_config = self
-                .decoder_config
-                .as_ref()
-                .ok_or(AvifError::InvalidArgument)?;
+            let decoder_config = self.decoder_config.as_ref().ok_or(AvifError::InvalidArgument)?;
             let max_threads = decoder_config.max_threads;
             let all_layers = decoder_config.all_layers;
             // SAFETY: `avm_codec_av2_dx` has no preconditions and returns a static descriptor.
@@ -993,10 +954,8 @@ impl Decoder for Avm {
                 let mut config_obus_then_av2_payload = Vec::new();
                 let av2_payload = if first_time {
                     first_time = false;
-                    let decoder_config = self
-                        .decoder_config
-                        .as_ref()
-                        .ok_or(AvifError::InvalidArgument)?;
+                    let decoder_config =
+                        self.decoder_config.as_ref().ok_or(AvifError::InvalidArgument)?;
                     let config_obus = match &decoder_config.codec_config {
                         CodecConfiguration::Av2(av2c) => &av2c.config_obus,
                         _ => return AvifError::invalid_argument(),
@@ -1033,9 +992,7 @@ impl Decoder for Avm {
                         // SAFETY: `ptr` was checked to be non-null above and libavm guarantees
                         // `avm_codec_error_detail` returns a valid NUL-terminated C string owned
                         // by `ctx_ptr` until the next codec call or destruction.
-                        unsafe { CStr::from_ptr(ptr) }
-                            .to_string_lossy()
-                            .into_owned()
+                        unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
                     };
                     return AvifError::unknown_error(format!(
                         "avm_codec_decode() failed: {err}: {detail}"
@@ -1091,10 +1048,7 @@ impl Decoder for Avm {
             }
             image.width = avm_image.d_w;
             image.height = avm_image.d_h;
-            image.depth = avm_image
-                .bit_depth
-                .try_into()
-                .map_err(AvifError::map_unknown_error)?;
+            image.depth = avm_image.bit_depth.try_into().map_err(AvifError::map_unknown_error)?;
             image.yuv_format = yuv_format;
             image.yuv_range = match avm_image.range {
                 avm_color_range_AVM_CR_STUDIO_RANGE => YuvRange::Limited,
@@ -1163,10 +1117,7 @@ impl Decoder for Avm {
             }
             image.width = avm_image.d_w;
             image.height = avm_image.d_h;
-            image.depth = avm_image
-                .bit_depth
-                .try_into()
-                .map_err(AvifError::map_unknown_error)?;
+            image.depth = avm_image.bit_depth.try_into().map_err(AvifError::map_unknown_error)?;
 
             assign_avm_alpha_plane(image, avm_image)?;
         }
@@ -1254,11 +1205,7 @@ impl Avm {
 #[test]
 fn avm_enc_dec_test() -> Result<(), AvifError> {
     let mut encoder = Avm::default();
-    let config = EncoderConfig {
-        is_single_image: true,
-        quality: 100.0,
-        ..Default::default()
-    };
+    let config = EncoderConfig { is_single_image: true, quality: 100.0, ..Default::default() };
 
     let image = {
         let mut image = Image {
@@ -1306,7 +1253,7 @@ fn avm_enc_dec_test() -> Result<(), AvifError> {
         android_mediacodec_output_color_format: AndroidMediaCodecOutputColorFormat::default(),
     })?;
     decoder.get_next_image(
-        output_samples[0].sample_data(),
+        output_samples[0].sample_data()?,
         0xff,
         &mut decoded,
         Category::Color,
@@ -1362,10 +1309,7 @@ fn avm_enc_dec_alpha_layer_test() -> Result<(), AvifError> {
     )?;
 
     let mut decoder = Avm::default();
-    let mut decoded = Image {
-        alpha_present: true,
-        ..Default::default()
-    };
+    let mut decoded = Image { alpha_present: true, ..Default::default() };
     decoder.initialize(&DecoderConfig {
         operating_point: 0,
         all_layers: false,
@@ -1380,7 +1324,7 @@ fn avm_enc_dec_alpha_layer_test() -> Result<(), AvifError> {
         android_mediacodec_output_color_format: AndroidMediaCodecOutputColorFormat::default(),
     })?;
     decoder.get_next_image(
-        output_samples[0].sample_data(),
+        output_samples[0].sample_data()?,
         0xff,
         &mut decoded,
         Category::Color,
@@ -1452,7 +1396,7 @@ fn avm_enc_dec_opaque_alpha_test() -> Result<(), AvifError> {
         android_mediacodec_output_color_format: AndroidMediaCodecOutputColorFormat::default(),
     })?;
     decoder.get_next_image(
-        output_samples[0].sample_data(),
+        output_samples[0].sample_data()?,
         0xff,
         &mut decoded,
         Category::Color,
@@ -1471,11 +1415,7 @@ fn avm_enc_dec_opaque_alpha_test() -> Result<(), AvifError> {
 #[test]
 fn avm_mismatched_uv_stride_rejected() -> Result<(), AvifError> {
     let mut encoder = Avm::default();
-    let config = EncoderConfig {
-        is_single_image: true,
-        quality: 100.0,
-        ..Default::default()
-    };
+    let config = EncoderConfig { is_single_image: true, quality: 100.0, ..Default::default() };
     let mut image = Image {
         width: 4,
         height: 4,
@@ -1488,8 +1428,6 @@ fn avm_mismatched_uv_stride_rejected() -> Result<(), AvifError> {
     image.row_bytes[1] = 4;
     image.planes[1] = Some(Pixels::Buffer(vec![0u8; 8]));
     let mut output_samples = vec![];
-    assert!(encoder
-        .encode_image(&image, Category::Color, &config, &mut output_samples)
-        .is_err());
+    assert!(encoder.encode_image(&image, Category::Color, &config, &mut output_samples).is_err());
     Ok(())
 }

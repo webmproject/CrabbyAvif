@@ -146,10 +146,7 @@ static TUNE_IQ_QUALITY_TO_QUANTIZER: [i32; 101] = [
 fn aom_quality_to_quantizer(quality: i32, is_tune_iq: bool) -> AvifResult<i32> {
     if is_tune_iq {
         let index = usize::try_from(quality).map_err(|_| AvifError::InvalidArgument)?;
-        TUNE_IQ_QUALITY_TO_QUANTIZER
-            .get(index)
-            .copied()
-            .ok_or(AvifError::InvalidArgument)
+        TUNE_IQ_QUALITY_TO_QUANTIZER.get(index).copied().ok_or(AvifError::InvalidArgument)
     } else {
         Ok(((100 - quality) * 63 + 50) / 100)
     }
@@ -159,10 +156,7 @@ fn aom_min_max_quantizers(quantizer: i32) -> (u32, u32) {
     if quantizer == 0 {
         (0, 0)
     } else {
-        (
-            (quantizer - 4).max(0) as u32,
-            (quantizer + 4).min(63) as u32,
-        )
+        ((quantizer - 4).max(0) as u32, (quantizer + 4).min(63) as u32)
     }
 }
 
@@ -695,7 +689,7 @@ impl Encoder for Aom {
         // Harvest codec configuration from AV1 sequence header.
         let first_sample = output_samples.first().ok_or(AvifError::NoContent)?;
         Ok(CodecConfiguration::Av1(
-            Av1SequenceHeader::parse_from_obus(first_sample.sample_data())?.config,
+            Av1SequenceHeader::parse_from_obus(first_sample.sample_data()?)?.config,
         ))
     }
 }
