@@ -420,6 +420,11 @@ impl Encoder {
             is_lossless,
             &item.samples,
         )?;
+        let sample_data = item
+            .samples
+            .first()
+            .ok_or(AvifError::InvalidArgument)?
+            .sample_data()?;
         let config = DecoderConfig {
             operating_point: 0,
             all_layers: false,
@@ -428,14 +433,14 @@ impl Encoder {
             depth: num_bits,
             max_threads: self.settings.threads,
             image_size_limit: NonZero::new(DEFAULT_IMAGE_SIZE_LIMIT),
-            max_input_size: item.samples[0].sample_data().len(),
+            max_input_size: sample_data.len(),
             codec_config,
             category,
             android_mediacodec_output_color_format: Default::default(),
         };
         decoder_codec.initialize(&config)?;
         decoder_codec.get_next_image(
-            item.samples[0].sample_data(),
+            sample_data,
             0xff,
             &mut decoded_base_image,
             category,
