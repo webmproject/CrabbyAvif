@@ -695,7 +695,7 @@ impl Encoder for Aom {
         // Harvest codec configuration from AV1 sequence header.
         let first_sample = output_samples.first().ok_or(AvifError::NoContent)?;
         Ok(CodecConfiguration::Av1(
-            Av1SequenceHeader::parse_from_obus(first_sample.sample_data())?.config,
+            Av1SequenceHeader::parse_from_obus(first_sample.sample_data()?)?.config,
         ))
     }
 }
