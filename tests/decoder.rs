@@ -1439,6 +1439,51 @@ fn nth_image(max_threads: u32) {
     assert!(decoder.nth_image(50).is_err());
 }
 
+// Verifies random forward, backward, reverse, and repeated nth_image() seeks match sequential
+// reference frames bit-for-bit across single-keyframe, multi-keyframe, and alpha sequences.
+#[test_matrix(
+    [
+        "anim.avif",
+        "colors-animated-8bpc-alpha-exif-xmp.avif",
+        "colors-animated-12bpc-keyframes-0-2-3.avif",
+    ],
+    [1u32, 4u32, 8u32]
+)]
+fn nth_image_random_seek_parity(filename: &str, max_threads: u32) -> AvifResult<()> {
+    if !HAS_DECODER || codec_unavailable(DAV1D) {
+        return Ok(());
+    }
+    let mut seq = get_decoder_with_codec(filename, DAV1D);
+    seq.parse()?;
+    let count = seq.image_count() as usize;
+    let mut reference_frames = Vec::with_capacity(count);
+    for _ in 0..count {
+        seq.next_image()?;
+        reference_frames.push(seq.image().unwrap().try_deep_clone()?);
+    }
+
+    let mut rand_dec = get_decoder_with_codec(filename, DAV1D);
+    rand_dec.settings.max_threads = max_threads;
+    rand_dec.parse()?;
+
+    let probe_indices: Vec<usize> = if count >= 150 {
+        vec![
+            140, 20, 145, 5, 139, 138, 137, 136, 145, 145, 146, 55, 95, 21, 56, 96, 149, 0, 140,
+            20, 145, 5, 139,
+        ]
+    } else {
+        vec![4, 1, 1, 2, 3, 0, 4, 2, 1, 3, 0, 4]
+    };
+    for &idx in &probe_indices {
+        rand_dec.nth_image(idx as u32)?;
+        assert!(utils::are_images_equal(
+            rand_dec.image().unwrap(),
+            &reference_frames[idx]
+        )?);
+    }
+    Ok(())
+}
+
 #[test_matrix([DAV1D, NATIVE])]
 fn color_and_alpha_dimensions_do_not_match(codec: CodecChoice) {
     if !cfg!(feature = "native_av1") && codec == NATIVE {
