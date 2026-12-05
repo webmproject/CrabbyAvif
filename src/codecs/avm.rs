@@ -1306,7 +1306,7 @@ fn avm_enc_dec_test() -> Result<(), AvifError> {
         android_mediacodec_output_color_format: AndroidMediaCodecOutputColorFormat::default(),
     })?;
     decoder.get_next_image(
-        output_samples[0].sample_data(),
+        output_samples[0].sample_data()?,
         0xff,
         &mut decoded,
         Category::Color,
@@ -1380,7 +1380,7 @@ fn avm_enc_dec_alpha_layer_test() -> Result<(), AvifError> {
         android_mediacodec_output_color_format: AndroidMediaCodecOutputColorFormat::default(),
     })?;
     decoder.get_next_image(
-        output_samples[0].sample_data(),
+        output_samples[0].sample_data()?,
         0xff,
         &mut decoded,
         Category::Color,
@@ -1452,7 +1452,7 @@ fn avm_enc_dec_opaque_alpha_test() -> Result<(), AvifError> {
         android_mediacodec_output_color_format: AndroidMediaCodecOutputColorFormat::default(),
     })?;
     decoder.get_next_image(
-        output_samples[0].sample_data(),
+        output_samples[0].sample_data()?,
         0xff,
         &mut decoded,
         Category::Color,

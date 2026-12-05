@@ -299,8 +299,10 @@ impl Sample {
 
     // The range of data_output_by_codec bytes that correspond to sample data
     // (in opposition to codec configuration fields or other codec-agnostic container boxes).
-    pub(crate) fn sample_data(&self) -> &[u8] {
-        &self.data_output_by_codec[self.sample_data_range.start..self.sample_data_range.end]
+    pub(crate) fn sample_data(&self) -> AvifResult<&[u8]> {
+        self.data_output_by_codec
+            .get(self.sample_data_range.start..self.sample_data_range.end)
+            .ok_or(AvifError::InvalidArgument)
     }
 }
 
@@ -669,11 +671,17 @@ impl Encoder {
 
         if self.alpha_present && !self.settings.codec_supports_native_alpha_channel() {
             let alpha_item_id = self.add_items(&grid, Category::Alpha, /*hidden=*/ false)?;
-            let alpha_item = &mut self.items[alpha_item_id as usize - 1];
+            let alpha_item = self
+                .items
+                .get_mut(checked_sub!(usize::from(alpha_item_id), 1)?)
+                .ok_or(AvifError::InvalidArgument)?;
             alpha_item.iref_type = Some(String::from("auxl"));
             alpha_item.iref_to_id = Some(color_item_id);
             if self.image_metadata.alpha_premultiplied {
-                let color_item = &mut self.items[color_item_id as usize - 1];
+                let color_item = self
+                    .items
+                    .get_mut(checked_sub!(usize::from(color_item_id), 1)?)
+                    .ok_or(AvifError::InvalidArgument)?;
                 color_item.iref_type = Some(String::from("prem"));
                 color_item.iref_to_id = Some(alpha_item_id);
             }
@@ -688,7 +696,10 @@ impl Encoder {
             let gainmap_item_id =
                 self.add_items(&gainmap_grid, Category::Gainmap, /*hidden=*/ true)?;
             for item_id in [color_item_id, gainmap_item_id] {
-                self.items[item_id as usize - 1].dimg_from_id = Some(tonemap_item_id);
+                self.items
+                    .get_mut(checked_sub!(usize::from(item_id), 1)?)
+                    .ok_or(AvifError::InvalidArgument)?
+                    .dimg_from_id = Some(tonemap_item_id);
             }
         }
 
@@ -752,7 +763,7 @@ impl Encoder {
                     return AvifError::invalid_argument();
                 }
                 // Keep the sign+exponent_msb cells as the primary item (cell_images).
-                &images[..cell_count]
+                images.get(..cell_count).ok_or(AvifError::InvalidArgument)?
             }
             _ => images,
         };
@@ -848,7 +859,7 @@ impl Encoder {
         // Encode the AV1 OBUs.
         let num_items = self.items.len();
         for i in 0..num_items {
-            let item = &self.items[i];
+            let item = self.items.get(i).ok_or(AvifError::InvalidArgument)?;
             if item.codec.is_none() {
                 continue;
             }
@@ -931,16 +942,28 @@ impl Encoder {
                         (false, false) => {
                             // image already points to the sign bit and exponent most significant
                             // bits.
-                            assert!(std::ptr::eq(image, images[item.cell_index]));
+                            assert!(std::ptr::eq(
+                                image,
+                                *images
+                                    .get(item.cell_index)
+                                    .ok_or(AvifError::InvalidArgument)?
+                            ));
                         }
                         (true, false) => {
                             // Least significant bit of the exponent and most significant bits of
                             // the mantissa.
-                            image = images[cell_images.len() + item.cell_index];
+                            image = *images
+                                .get(checked_add!(cell_images.len(), item.cell_index)?)
+                                .ok_or(AvifError::InvalidArgument)?;
                         }
                         (true, true) => {
                             // Least significant bits of the mantissa.
-                            image = images[cell_images.len() * 2 + item.cell_index];
+                            image = *images
+                                .get(checked_add!(
+                                    checked_mul!(cell_images.len(), 2)?,
+                                    item.cell_index
+                                )?)
+                                .ok_or(AvifError::InvalidArgument)?;
                         }
                         _ => unreachable!(),
                     }
@@ -961,7 +984,7 @@ impl Encoder {
                 scaling_mode: self.settings.mutable.scaling_mode,
                 codec_specific_options: self.codec_specific_options.try_clone()?,
             };
-            let item = &mut self.items[i];
+            let item = self.items.get_mut(i).ok_or(AvifError::InvalidArgument)?;
             item.codec
                 .as_mut()
                 .ok_or(AvifError::NoCodecAvailable)?
