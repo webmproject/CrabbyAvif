@@ -828,4 +828,110 @@ mod tests {
         assert!(image.row16(Plane::V, 0)?.iter().all(|&v| v == 512));
         Ok(())
     }
+
+    #[test_case(false ; "owned")]
+    #[test_case(true ; "pointer")]
+    fn scale_opaque_nv12(is_pointer_input: bool) -> AvifResult<()> {
+        let mut backing_y = Vec::new();
+        let mut backing_uv = Vec::new();
+        let mut image = image::Image {
+            width: 99,
+            height: 49,
+            depth: 8,
+            yuv_format: PixelFormat::AndroidNv12,
+            ..Default::default()
+        };
+        if is_pointer_input {
+            backing_y.resize(99 * 49, 0u8);
+            for y in 0..49 {
+                let val = if y < 24 { 100 } else { 200 };
+                backing_y[y * 99..(y + 1) * 99].fill(val);
+            }
+            backing_uv.resize(100 * 25, 0u8);
+            for y in 0..25 {
+                let (u, v) = if y < 12 { (120, 140) } else { (160, 180) };
+                for pair in backing_uv[y * 100..(y + 1) * 100].as_chunks_mut::<2>().0 {
+                    pair[0] = u;
+                    pair[1] = v;
+                }
+            }
+            image.planes[Plane::Y.as_usize()] =
+                Some(Pixels::from_raw_pointer(backing_y.as_mut_ptr(), 8, 49, 99)?);
+            image.row_bytes[Plane::Y.as_usize()] = 99;
+            image.planes[Plane::U.as_usize()] = Some(Pixels::from_raw_pointer(
+                backing_uv.as_mut_ptr(),
+                8,
+                25,
+                100,
+            )?);
+            image.row_bytes[Plane::U.as_usize()] = 100;
+        } else {
+            image.allocate_planes(Category::Color)?;
+            for y in 0..49 {
+                let val = if y < 24 { 100 } else { 200 };
+                image.row_mut(Plane::Y, y)?.fill(val);
+            }
+            for y in 0..25 {
+                let (u, v) = if y < 12 { (120, 140) } else { (160, 180) };
+                for pair in image.row_mut(Plane::U, y)?.as_chunks_mut::<2>().0 {
+                    pair[0] = u;
+                    pair[1] = v;
+                }
+            }
+        }
+        assert!(!image.has_alpha());
+
+        image.scale(49, 24)?;
+
+        assert_eq!(image.width, 49);
+        assert_eq!(image.height, 24);
+        assert_eq!(image.depth, 8);
+        assert_eq!(image.yuv_format, PixelFormat::AndroidNv12);
+        assert!(image.has_plane(Plane::Y));
+        assert!(image.has_plane(Plane::U));
+        assert!(!image.has_plane(Plane::V));
+        assert!(!image.has_alpha());
+        assert!(image.planes[Plane::A.as_usize()].is_none());
+        assert_eq!(image.row_bytes[Plane::A.as_usize()], 0);
+        for y in 0..24 {
+            let row = image.row(Plane::Y, y)?;
+            if y < 10 {
+                assert!(row.iter().all(|&v| v == 100));
+            } else if y >= 14 {
+                assert!(row.iter().all(|&v| v == 200));
+            } else {
+                assert!(row.iter().all(|&v| (100..=200).contains(&v)));
+            }
+        }
+        for y in 0..12 {
+            let row = image.row(Plane::U, y)?;
+            for pair in row.as_chunks::<2>().0 {
+                if y < 5 {
+                    assert_eq!(*pair, [120, 140]);
+                } else if y >= 7 {
+                    assert_eq!(*pair, [160, 180]);
+                } else {
+                    assert!((120..=160).contains(&pair[0]));
+                    assert!((140..=180).contains(&pair[1]));
+                }
+            }
+        }
+        if is_pointer_input {
+            for y in 0..49 {
+                let expected = if y < 24 { 100 } else { 200 };
+                assert!(backing_y[y * 99..(y + 1) * 99]
+                    .iter()
+                    .all(|&v| v == expected));
+            }
+            for y in 0..25 {
+                let expected = if y < 12 { [120, 140] } else { [160, 180] };
+                assert!(backing_uv[y * 100..(y + 1) * 100]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|&p| p == expected));
+            }
+        }
+        Ok(())
+    }
 }

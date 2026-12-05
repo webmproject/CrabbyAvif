@@ -1424,6 +1424,102 @@ TEST(ScaleTest, ScaleNV12WithCopyOddDimensions) {
   EXPECT_NE(image->alphaRowBytes, 0);
 }
 
+TEST(ScaleTest, ScaleOpaqueNV12) {
+  const uint32_t width = 99;
+  const uint32_t height = 49;
+  ImagePtr image(
+      avifImageCreate(width, height, 8, AVIF_PIXEL_FORMAT_ANDROID_NV12));
+  ASSERT_NE(image, nullptr);
+  ASSERT_EQ(avifImageAllocatePlanes(image.get(), AVIF_PLANES_YUV),
+            AVIF_RESULT_OK);
+  ASSERT_EQ(image->alphaPlane, nullptr);
+  ASSERT_EQ(image->alphaRowBytes, 0);
+  ASSERT_EQ(image->imageOwnsAlphaPlane, AVIF_FALSE);
+  ASSERT_EQ(avifImageIsOpaque(image.get()), AVIF_TRUE);
+
+  const uint32_t uv_width = avifImagePlaneWidth(image.get(), AVIF_CHAN_U);
+  const uint32_t uv_height = avifImagePlaneHeight(image.get(), AVIF_CHAN_U);
+  ASSERT_EQ(uv_width, 100u);
+  ASSERT_EQ(uv_height, 25u);
+  ASSERT_NE(image->yuvPlanes[0], nullptr);
+  ASSERT_NE(image->yuvPlanes[1], nullptr);
+  ASSERT_GE(image->yuvRowBytes[0], width);
+  ASSERT_GE(image->yuvRowBytes[1], uv_width);
+
+  // Fill with a two-band vertical pattern so scaling must overwrite the
+  // top-left region in place rather than matching unmodified input bytes.
+  for (uint32_t y = 0; y < height; ++y) {
+    const uint8_t y_val = (y < 24) ? 100 : 200;
+    std::memset(image->yuvPlanes[0] + y * image->yuvRowBytes[0], y_val, width);
+  }
+  for (uint32_t y = 0; y < uv_height; ++y) {
+    const uint8_t u_val = (y < 12) ? 120 : 160;
+    const uint8_t v_val = (y < 12) ? 140 : 180;
+    uint8_t* row = image->yuvPlanes[1] + y * image->yuvRowBytes[1];
+    for (uint32_t x = 0; x + 1 < uv_width; x += 2) {
+      row[x] = u_val;
+      row[x + 1] = v_val;
+    }
+  }
+
+  const uint32_t scaled_width = 49;
+  const uint32_t scaled_height = 24;
+  ASSERT_EQ(avifImageScale(image.get(), scaled_width, scaled_height, nullptr),
+            AVIF_RESULT_OK);
+
+  EXPECT_EQ(image->width, scaled_width);
+  EXPECT_EQ(image->height, scaled_height);
+  EXPECT_EQ(image->depth, 8);
+  EXPECT_EQ(image->yuvFormat, AVIF_PIXEL_FORMAT_ANDROID_NV12);
+  const uint32_t scaled_uv_width =
+      avifImagePlaneWidth(image.get(), AVIF_CHAN_U);
+  const uint32_t scaled_uv_height =
+      avifImagePlaneHeight(image.get(), AVIF_CHAN_U);
+  ASSERT_EQ(scaled_uv_width, 50u);
+  ASSERT_EQ(scaled_uv_height, 12u);
+  ASSERT_NE(image->yuvPlanes[0], nullptr);
+  ASSERT_NE(image->yuvPlanes[1], nullptr);
+  ASSERT_GE(image->yuvRowBytes[0], scaled_width);
+  ASSERT_GE(image->yuvRowBytes[1], scaled_uv_width);
+  EXPECT_EQ(image->yuvPlanes[2], nullptr);
+  EXPECT_EQ(image->yuvRowBytes[2], 0);
+  EXPECT_EQ(image->alphaPlane, nullptr);
+  EXPECT_EQ(image->alphaRowBytes, 0);
+  EXPECT_EQ(image->imageOwnsAlphaPlane, AVIF_FALSE);
+  EXPECT_EQ(avifImageIsOpaque(image.get()), AVIF_TRUE);
+
+  for (uint32_t y = 0; y < scaled_height; ++y) {
+    const uint8_t* row = image->yuvPlanes[0] + y * image->yuvRowBytes[0];
+    for (uint32_t x = 0; x < scaled_width; ++x) {
+      if (y < 10) {
+        EXPECT_EQ(row[x], 100);
+      } else if (y >= 14) {
+        EXPECT_EQ(row[x], 200);
+      } else {
+        EXPECT_GE(row[x], 100);
+        EXPECT_LE(row[x], 200);
+      }
+    }
+  }
+  for (uint32_t y = 0; y < scaled_uv_height; ++y) {
+    const uint8_t* row = image->yuvPlanes[1] + y * image->yuvRowBytes[1];
+    for (uint32_t x = 0; x + 1 < scaled_uv_width; x += 2) {
+      if (y < 5) {
+        EXPECT_EQ(row[x], 120);
+        EXPECT_EQ(row[x + 1], 140);
+      } else if (y >= 7) {
+        EXPECT_EQ(row[x], 160);
+        EXPECT_EQ(row[x + 1], 180);
+      } else {
+        EXPECT_GE(row[x], 120);
+        EXPECT_LE(row[x], 160);
+        EXPECT_GE(row[x + 1], 140);
+        EXPECT_LE(row[x + 1], 180);
+      }
+    }
+  }
+}
+
 struct InvalidClapPropertyParam {
   uint32_t width;
   uint32_t height;
