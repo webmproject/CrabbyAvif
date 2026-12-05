@@ -260,29 +260,44 @@ impl Encoder {
         // dimg item references in item id order, so as long as colorItemID < bitDepthExtensionColorItemId, the order
         // will be correct.
         assert!(self.primary_item_id < bit_depth_extension_item_id);
-        let primary_index = self.primary_item_id as usize - 1;
-        if self.items[primary_index].dimg_from_id.is_some() {
+        let primary_index = checked_sub!(usize::from(self.primary_item_id), 1)?;
+        let primary_item = self
+            .items
+            .get_mut(primary_index)
+            .ok_or(AvifError::InvalidArgument)?;
+        if primary_item.dimg_from_id.is_some() {
             // The internal API only allows one dimg value per item.
             return AvifError::not_implemented();
         }
-        self.items[primary_index].dimg_from_id = Some(sato_item_id);
-        let bit_depth_extension_item_index = bit_depth_extension_item_id as usize - 1;
-        self.items[bit_depth_extension_item_index].dimg_from_id = Some(sato_item_id);
-        self.items[bit_depth_extension_item_index].is_sato_least_significant_input = true;
+        primary_item.dimg_from_id = Some(sato_item_id);
+        let bit_depth_extension_item_index =
+            checked_sub!(usize::from(bit_depth_extension_item_id), 1)?;
+        let bit_depth_extension_item = self
+            .items
+            .get_mut(bit_depth_extension_item_index)
+            .ok_or(AvifError::InvalidArgument)?;
+        bit_depth_extension_item.dimg_from_id = Some(sato_item_id);
+        bit_depth_extension_item.is_sato_least_significant_input = true;
 
         if self.alpha_present {
             let bit_depth_extension_alpha_item_id =
                 self.add_items(grid, Category::Alpha, /*hidden=*/ true)?;
             let bit_depth_extension_alpha_item_index =
-                bit_depth_extension_alpha_item_id as usize - 1;
-            self.items[bit_depth_extension_alpha_item_index].iref_type = Some("auxl".into());
-            self.items[bit_depth_extension_alpha_item_index].iref_to_id =
-                Some(bit_depth_extension_item_id);
-            self.items[bit_depth_extension_alpha_item_index].is_sato_least_significant_input = true;
+                checked_sub!(usize::from(bit_depth_extension_alpha_item_id), 1)?;
+            let bit_depth_extension_alpha_item = self
+                .items
+                .get_mut(bit_depth_extension_alpha_item_index)
+                .ok_or(AvifError::InvalidArgument)?;
+            bit_depth_extension_alpha_item.iref_type = Some("auxl".into());
+            bit_depth_extension_alpha_item.iref_to_id = Some(bit_depth_extension_item_id);
+            bit_depth_extension_alpha_item.is_sato_least_significant_input = true;
             if self.image_metadata.alpha_premultiplied {
-                self.items[bit_depth_extension_item_index].iref_type = Some("prem".into());
-                self.items[bit_depth_extension_item_index].iref_to_id =
-                    Some(bit_depth_extension_alpha_item_id);
+                let bit_depth_extension_item = self
+                    .items
+                    .get_mut(bit_depth_extension_item_index)
+                    .ok_or(AvifError::InvalidArgument)?;
+                bit_depth_extension_item.iref_type = Some("prem".into());
+                bit_depth_extension_item.iref_to_id = Some(bit_depth_extension_alpha_item_id);
             }
         }
         Ok(())
@@ -421,6 +436,7 @@ impl Encoder {
             is_lossless,
             &item.samples,
         )?;
+        let sample = item.samples.first().ok_or(AvifError::InvalidArgument)?;
         let config = DecoderConfig {
             operating_point: 0,
             all_layers: false,
@@ -429,14 +445,14 @@ impl Encoder {
             depth: num_bits,
             max_threads: self.settings.threads,
             image_size_limit: NonZero::new(DEFAULT_IMAGE_SIZE_LIMIT),
-            max_input_size: item.samples[0].sample_data().len(),
+            max_input_size: sample.sample_data()?.len(),
             codec_config,
             category,
             android_mediacodec_output_color_format: Default::default(),
         };
         decoder_codec.initialize(&config)?;
         decoder_codec.get_next_image(
-            item.samples[0].sample_data(),
+            sample.sample_data()?,
             0xff,
             &mut decoded_base_image,
             category,
@@ -543,7 +559,10 @@ impl Encoder {
         assert!(sign_exponent_msb_item_id < exponent_msb_mantissa_msb_item_id);
         assert!(exponent_msb_mantissa_msb_item_id < mantissa_lsb_item_id);
         {
-            let sign_exponent_msb_item = &mut self.items[sign_exponent_msb_item_id as usize - 1];
+            let sign_exponent_msb_item = self
+                .items
+                .get_mut(checked_sub!(usize::from(sign_exponent_msb_item_id), 1)?)
+                .ok_or(AvifError::InvalidArgument)?;
             if sign_exponent_msb_item.dimg_from_id.is_some() {
                 // The internal API only allows one dimg value per item.
                 return AvifError::not_implemented();
@@ -551,12 +570,21 @@ impl Encoder {
             sign_exponent_msb_item.dimg_from_id = Some(sato_item_id);
         }
         {
-            let mantissa_msb_item = &mut self.items[exponent_msb_mantissa_msb_item_id as usize - 1];
+            let mantissa_msb_item = self
+                .items
+                .get_mut(checked_sub!(
+                    usize::from(exponent_msb_mantissa_msb_item_id),
+                    1
+                )?)
+                .ok_or(AvifError::InvalidArgument)?;
             mantissa_msb_item.dimg_from_id = Some(sato_item_id);
             mantissa_msb_item.is_sato_least_significant_input = false;
         }
         {
-            let mantissa_lsb_item = &mut self.items[mantissa_lsb_item_id as usize - 1];
+            let mantissa_lsb_item = self
+                .items
+                .get_mut(checked_sub!(usize::from(mantissa_lsb_item_id), 1)?)
+                .ok_or(AvifError::InvalidArgument)?;
             mantissa_lsb_item.dimg_from_id = Some(sato_item_id);
             mantissa_lsb_item.is_sato_least_significant_input = true;
         }
@@ -618,17 +646,33 @@ impl Encoder {
                 return AvifError::invalid_argument();
             }
             for y in 0..height as u32 {
-                let sign_exponent_msb_row = sign_exponent_msb.row_mut(plane, y)?;
-                let exponent_lsb_mantissa_msb_row =
-                    exponent_lsb_mantissa_msb.row16_mut(plane, y)?;
-                let mantissa_lsb_row = mantissa_lsb.row16_mut(plane, y)?;
-                for x in 0..width {
-                    let f = float_plane[y as usize * width + x];
+                let row_start = checked_mul!(usize_from_u32(y)?, width)?;
+                let float_row = float_plane
+                    .get(row_start..checked_add!(row_start, width)?)
+                    .ok_or(AvifError::InvalidArgument)?;
+                let sign_exponent_msb_row = sign_exponent_msb
+                    .row_mut(plane, y)?
+                    .get_mut(..width)
+                    .ok_or(AvifError::InvalidArgument)?;
+                let exponent_lsb_mantissa_msb_row = exponent_lsb_mantissa_msb
+                    .row16_mut(plane, y)?
+                    .get_mut(..width)
+                    .ok_or(AvifError::InvalidArgument)?;
+                let mantissa_lsb_row = mantissa_lsb
+                    .row16_mut(plane, y)?
+                    .get_mut(..width)
+                    .ok_or(AvifError::InvalidArgument)?;
+                for (((&f, dst_se), dst_em), dst_ml) in float_row
+                    .iter()
+                    .zip(sign_exponent_msb_row.iter_mut())
+                    .zip(exponent_lsb_mantissa_msb_row.iter_mut())
+                    .zip(mantissa_lsb_row.iter_mut())
+                {
                     let f = if f.is_normal() || f.is_subnormal() { f } else { 0.0 };
                     let bits = f.to_bits();
-                    sign_exponent_msb_row[x] = (bits >> 24) as u8;
-                    exponent_lsb_mantissa_msb_row[x] = ((bits >> 12) & 0xFFF) as u16;
-                    mantissa_lsb_row[x] = (bits & 0xFFF) as u16;
+                    *dst_se = (bits >> 24) as u8;
+                    *dst_em = ((bits >> 12) & 0xFFF) as u16;
+                    *dst_ml = (bits & 0xFFF) as u16;
                 }
             }
         }

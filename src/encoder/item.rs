@@ -307,10 +307,14 @@ impl Item {
     }
 
     fn write_a1lx(&mut self, stream: &mut OStream) -> AvifResult<()> {
-        let layer_sizes: Vec<_> = self.samples[0..self.extra_layer_count as usize]
-            .iter()
-            .map(|x| x.sample_data().len())
-            .try_collect()?;
+        let mut layer_sizes = Vec::new();
+        for sample in self
+            .samples
+            .get(..usize_from_u32(self.extra_layer_count)?)
+            .ok_or(AvifError::InvalidArgument)?
+        {
+            layer_sizes.try_push(sample.sample_data()?.len())?;
+        }
         let has_large_size = layer_sizes.iter().any(|x| *x > 0xffff);
         stream.start_box("a1lx")?;
         // unsigned int(7) reserved = 0;
@@ -844,7 +848,7 @@ impl Item {
         stream.write_u32(u32_from_usize(self.samples.len())?)?;
         for sample in &self.samples {
             // unsigned int(32) entry_size;
-            stream.write_u32(u32_from_usize(sample.sample_data().len())?)?;
+            stream.write_u32(u32_from_usize(sample.sample_data()?.len())?)?;
         }
         stream.finish_box()
     }
