@@ -486,15 +486,23 @@ impl Encoder {
         let mut property_index_map = Vec::new();
         let mut last_written_property_index = 0usize;
         for i in 0..property_streams.len() {
-            let current_data = &property_streams[i].data;
-            match property_streams[0..i]
+            let current_data = &property_streams
+                .get(i)
+                .ok_or(AvifError::InvalidArgument)?
+                .data;
+            match property_streams
+                .get(..i)
+                .ok_or(AvifError::InvalidArgument)?
                 .iter()
                 .position(|x| x.data == *current_data)
             {
                 Some(property_index) => {
                     // A duplicate stream was already written. Simply store the index of that
                     // stream.
-                    property_index_map.try_push(property_index_map[property_index])?;
+                    let mapped_index = *property_index_map
+                        .get(property_index)
+                        .ok_or(AvifError::InvalidArgument)?;
+                    property_index_map.try_push(mapped_index)?;
                 }
                 None => {
                     // No duplicate streams were found. Write this stream and store its index.
