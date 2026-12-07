@@ -14,7 +14,7 @@ runs:
 
   - name: Setup Visual Studio shell
     if: runner.os == 'Windows'
-    uses: egor-tensin/vs-shell@24e4d5a36c1100eafc7fe807d0af53797acf1c7a # v2.2
+    uses: egor-tensin/vs-shell@8436ab7448c19f05faf80a13947ffba71bc39d9e # v2.2
 
   - name: Cache external dependencies
     id: cache-ext
