@@ -622,17 +622,33 @@ impl Encoder {
                 return AvifError::invalid_argument();
             }
             for y in 0..height as u32 {
-                let sign_exponent_msb_row = sign_exponent_msb.row_mut(plane, y)?;
-                let exponent_lsb_mantissa_msb_row =
-                    exponent_lsb_mantissa_msb.row16_mut(plane, y)?;
-                let mantissa_lsb_row = mantissa_lsb.row16_mut(plane, y)?;
-                for x in 0..width {
-                    let f = float_plane[y as usize * width + x];
+                let row_start = checked_mul!(usize_from_u32(y)?, width)?;
+                let float_row = float_plane
+                    .get(row_start..checked_add!(row_start, width)?)
+                    .ok_or(AvifError::InvalidArgument)?;
+                let sign_exponent_msb_row = sign_exponent_msb
+                    .row_mut(plane, y)?
+                    .get_mut(..width)
+                    .ok_or(AvifError::InvalidArgument)?;
+                let exponent_lsb_mantissa_msb_row = exponent_lsb_mantissa_msb
+                    .row16_mut(plane, y)?
+                    .get_mut(..width)
+                    .ok_or(AvifError::InvalidArgument)?;
+                let mantissa_lsb_row = mantissa_lsb
+                    .row16_mut(plane, y)?
+                    .get_mut(..width)
+                    .ok_or(AvifError::InvalidArgument)?;
+                for (((&f, dst_se), dst_em), dst_ml) in float_row
+                    .iter()
+                    .zip(sign_exponent_msb_row.iter_mut())
+                    .zip(exponent_lsb_mantissa_msb_row.iter_mut())
+                    .zip(mantissa_lsb_row.iter_mut())
+                {
                     let f = if f.is_normal() || f.is_subnormal() { f } else { 0.0 };
                     let bits = f.to_bits();
-                    sign_exponent_msb_row[x] = (bits >> 24) as u8;
-                    exponent_lsb_mantissa_msb_row[x] = ((bits >> 12) & 0xFFF) as u16;
-                    mantissa_lsb_row[x] = (bits & 0xFFF) as u16;
+                    *dst_se = (bits >> 24) as u8;
+                    *dst_em = ((bits >> 12) & 0xFFF) as u16;
+                    *dst_ml = (bits & 0xFFF) as u16;
                 }
             }
         }
