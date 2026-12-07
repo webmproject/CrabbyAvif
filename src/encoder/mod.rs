@@ -768,7 +768,7 @@ impl Encoder {
                     return AvifError::invalid_argument();
                 }
                 // Keep the sign+exponent_msb cells as the primary item (cell_images).
-                &images[..cell_count]
+                images.get(..cell_count).ok_or(AvifError::InvalidArgument)?
             }
             _ => images,
         };
@@ -947,16 +947,28 @@ impl Encoder {
                         (false, false) => {
                             // image already points to the sign bit and exponent most significant
                             // bits.
-                            assert!(std::ptr::eq(image, images[item.cell_index]));
+                            assert!(std::ptr::eq(
+                                image,
+                                *images
+                                    .get(item.cell_index)
+                                    .ok_or(AvifError::InvalidArgument)?
+                            ));
                         }
                         (true, false) => {
                             // Least significant bit of the exponent and most significant bits of
                             // the mantissa.
-                            image = images[cell_images.len() + item.cell_index];
+                            image = *images
+                                .get(checked_add!(cell_images.len(), item.cell_index)?)
+                                .ok_or(AvifError::InvalidArgument)?;
                         }
                         (true, true) => {
                             // Least significant bits of the mantissa.
-                            image = images[cell_images.len() * 2 + item.cell_index];
+                            image = *images
+                                .get(checked_add!(
+                                    checked_mul!(cell_images.len(), 2)?,
+                                    item.cell_index
+                                )?)
+                                .ok_or(AvifError::InvalidArgument)?;
                         }
                         _ => unreachable!(),
                     }
