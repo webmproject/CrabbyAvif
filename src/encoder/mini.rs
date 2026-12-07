@@ -134,7 +134,10 @@ pub fn is_mini_compatible(enc: &Encoder) -> bool {
             assert!(color_item.is_none());
             color_item = Some(item);
             // main_item_data_size_minus1
-            if item.samples.len() != 1 || item.samples[0].sample_data().len() > (1 << 28) {
+            let [sample] = item.samples.as_slice() else {
+                return false;
+            };
+            if sample.sample_data().map_or(true, |d| d.len() > (1 << 28)) {
                 return false;
             }
             if !is_matching_codec_config(&item.codec_configuration) {
@@ -144,7 +147,10 @@ pub fn is_mini_compatible(enc: &Encoder) -> bool {
         }
         if item.category == Category::Alpha && item.iref_to_id == Some(enc.primary_item_id) {
             // alpha_item_data_size
-            if item.samples.len() != 1 || item.samples[0].sample_data().len() >= (1 << 28) {
+            let [sample] = item.samples.as_slice() else {
+                return false;
+            };
+            if sample.sample_data().map_or(true, |d| d.len() >= (1 << 28)) {
                 return false;
             }
             if !is_matching_codec_config(&item.codec_configuration) {
@@ -154,7 +160,10 @@ pub fn is_mini_compatible(enc: &Encoder) -> bool {
         }
         if item.category == Category::Gainmap {
             // gainmap_item_data_size
-            if item.samples.len() != 1 || item.samples[0].sample_data().len() >= (1 << 28) {
+            let [sample] = item.samples.as_slice() else {
+                return false;
+            };
+            if sample.sample_data().map_or(true, |d| d.len() >= (1 << 28)) {
                 return false;
             }
             if !is_matching_codec_config(&item.codec_configuration) {
@@ -233,13 +242,13 @@ impl Encoder {
             .samples
             .first()
             .ok_or(AvifError::UnknownError("color item has no sample".into()))?
-            .sample_data();
+            .sample_data()?;
         let alpha_data = match alpha_item {
             Some(item) => Some(
                 item.samples
                     .first()
                     .ok_or(AvifError::UnknownError("alpha item has no sample".into()))?
-                    .sample_data(),
+                    .sample_data()?,
             ),
             None => None,
         };
@@ -248,7 +257,7 @@ impl Encoder {
                 item.samples
                     .first()
                     .ok_or(AvifError::UnknownError("gainmap item has no sample".into()))?
-                    .sample_data(),
+                    .sample_data()?,
             ),
             None => None,
         };
