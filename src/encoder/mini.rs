@@ -185,12 +185,9 @@ pub fn is_mini_compatible(enc: &Encoder) -> bool {
                 enc.image_metadata.exif.len() + 4
             );
             // Unknown endianness. It does not matter when comparing to 0.
-            let exif_tiff_header_offset = [
-                item.metadata_payload[0],
-                item.metadata_payload[1],
-                item.metadata_payload[2],
-                item.metadata_payload[3],
-            ];
+            let Some(exif_tiff_header_offset) = item.metadata_payload.get(..4) else {
+                return false;
+            };
             if exif_tiff_header_offset.iter().any(|byte| *byte != 0) {
                 return false;
             }
