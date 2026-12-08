@@ -583,35 +583,6 @@ impl<const LITTLE_ENDIAN: bool> OStreamImpl<LITTLE_ENDIAN> {
         Ok(())
     }
 
-    // Searches through existing data for the given slice starting at offset |start_offset| and
-    // writes it to the stream if it does not exist already. Returns the offset in which the slice
-    // was found or written to.
-    pub(crate) fn write_slice_dedupe(
-        &mut self,
-        start_offset: usize,
-        data: &[u8],
-    ) -> AvifResult<usize> {
-        let Some(search_slice) = self.data.get(start_offset..) else {
-            return AvifError::no_content();
-        };
-        if data.is_empty() {
-            return Ok(start_offset);
-        }
-        Ok(
-            match search_slice
-                .windows(data.len())
-                .position(|window| window == data)
-            {
-                Some(position) => start_offset + position,
-                None => {
-                    let offset = self.offset();
-                    self.write_slice(data)?;
-                    offset
-                }
-            },
-        )
-    }
-
     pub(crate) fn write_slice(&mut self, data: &[u8]) -> AvifResult<()> {
         assert_eq!(self.num_bits, 0);
         self.try_reserve(data.len())?;
@@ -931,39 +902,6 @@ mod tests {
             stream.data[stream.data.len() - 4..],
             ufraction.1.to_be_bytes()
         );
-    }
-
-    #[cfg(feature = "encoder")]
-    #[test]
-    fn write_slice_dedupe() {
-        let mut stream = OStream::default();
-
-        assert!(stream.write_slice(&[1, 2, 3, 4, 5, 6]).is_ok());
-        assert_eq!(stream.offset(), 6);
-
-        // Duplicate slice should return an existing offset.
-        assert_eq!(stream.write_slice_dedupe(0, &[3, 4, 5]), Ok(2));
-        assert_eq!(stream.offset(), 6);
-
-        // Non-duplicate slice should extend the stream and return the new offset.
-        assert_eq!(stream.write_slice_dedupe(0, &[10, 11, 12]), Ok(6));
-        assert_eq!(stream.offset(), 9);
-
-        // Duplicate slice should return an existing offset.
-        assert_eq!(stream.write_slice_dedupe(0, &[10, 11, 12]), Ok(6));
-        assert_eq!(stream.offset(), 9);
-
-        // Duplicate slice but outside the start offset should extend the stream and return the new
-        // offset.
-        assert_eq!(stream.write_slice_dedupe(4, &[3, 4, 5]), Ok(9));
-        assert_eq!(stream.offset(), 12);
-
-        // Empty slice should not panic and return start_offset.
-        assert_eq!(stream.write_slice_dedupe(0, &[]), Ok(0));
-        assert_eq!(stream.offset(), 12);
-
-        // Start offset out of bounds should return error.
-        assert!(stream.write_slice_dedupe(100, &[1, 2, 3]).is_err());
     }
 
     #[cfg(feature = "encoder")]

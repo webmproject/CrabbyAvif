@@ -18,6 +18,7 @@ use crate::gainmap::GainMapMetadata;
 use crate::internal_utils::stream::OStream;
 use crate::internal_utils::*;
 use crate::*;
+use std::collections::hash_map::Entry;
 
 pub(crate) const UNITY_MATRIX: [u8; 9 * 4] = [
     0x00, 0x01, 0x00, 0x00, //
@@ -126,6 +127,32 @@ pub(crate) fn write_tmap(metadata: &GainMapMetadata) -> AvifResult<Vec<u8>> {
         stream.write_fraction(metadata.alternate_offset[i])?;
     }
     Ok(stream.data)
+}
+
+// Writes |data| to |stream| unless an identical whole chunk was already written to mdat,
+// returning its offset. Empty slices return |mdat_start_offset| (matching libavif). Reserves
+// space before writing so OOM cannot leave partial bytes.
+fn write_chunk_dedupe<'a>(
+    stream: &mut OStream,
+    mdat_start_offset: usize,
+    written_chunks: &mut crate::HashMap<&'a [u8], usize>,
+    data: &'a [u8],
+) -> AvifResult<usize> {
+    if data.is_empty() {
+        return Ok(mdat_start_offset);
+    }
+    written_chunks
+        .try_reserve(1)
+        .map_err(AvifError::map_out_of_memory)?;
+    match written_chunks.entry(data) {
+        Entry::Occupied(entry) => Ok(*entry.get()),
+        Entry::Vacant(entry) => {
+            let offset = stream.offset();
+            stream.write_slice(data)?;
+            entry.insert(offset);
+            Ok(offset)
+        }
+    }
 }
 
 impl Encoder {
@@ -704,13 +731,11 @@ impl Encoder {
         // Decoder::parse() before it returns AVIF_RESULT_OK, unless ignore_xmp and ignore_exif are
         // enabled.
         let mdat_start_offset = stream.offset();
+        let mut written_chunks: crate::HashMap<&[u8], usize> = crate::HashMap::default();
         for pass in 0..=2 {
             for item in &self.items {
-                if pass == 0
-                    && item.item_type != "mime"
-                    && item.item_type != "Exif"
-                    && item.item_type != "tmap"
-                {
+                let is_metadata = matches!(item.item_type.as_str(), "mime" | "Exif" | "tmap");
+                if (pass == 0) != is_metadata {
                     continue;
                 }
                 if pass == 1 && !matches!(item.category, Category::Alpha | Category::Gainmap) {
@@ -728,25 +753,33 @@ impl Encoder {
                     continue;
                 }
 
-                let mut chunk_offset = stream.offset();
-                if !item.samples.is_empty() {
-                    if item.samples.len() > 1 {
-                        // If there is more than 1 sample, then we do not de-duplicate the chunks.
-                        for sample in &item.samples {
+                let chunk_offset = match item.samples.as_slice() {
+                    [sample] => write_chunk_dedupe(
+                        stream,
+                        mdat_start_offset,
+                        &mut written_chunks,
+                        sample.sample_data()?,
+                    )?,
+                    samples @ [_, _, ..] => {
+                        // If there is more than 1 sample, then we do not de-duplicate the
+                        // chunks, and later chunks will not reuse bytes inside them.
+                        let offset = stream.offset();
+                        for sample in samples {
                             stream.write_slice(sample.sample_data()?)?;
                         }
-                    } else {
-                        let sample = item.samples.first().ok_or(AvifError::InvalidArgument)?;
-                        chunk_offset =
-                            stream.write_slice_dedupe(mdat_start_offset, sample.sample_data()?)?;
+                        offset
                     }
-                } else if !item.metadata_payload.is_empty() {
-                    chunk_offset =
-                        stream.write_slice_dedupe(mdat_start_offset, &item.metadata_payload)?;
-                } else {
-                    // Empty item, ignore it.
-                    continue;
-                }
+                    [] if !item.metadata_payload.is_empty() => write_chunk_dedupe(
+                        stream,
+                        mdat_start_offset,
+                        &mut written_chunks,
+                        &item.metadata_payload,
+                    )?,
+                    [] => {
+                        // Empty item, ignore it.
+                        continue;
+                    }
+                };
                 for mdat_offset_location in &item.mdat_offset_locations {
                     stream.write_u32_at_offset(
                         u32_from_usize(chunk_offset)?,
@@ -908,5 +941,282 @@ mod tests {
         };
         let mut stream = OStream::default();
         assert!(write_grid(&mut stream, &grid).is_err());
+    }
+
+    #[test]
+    fn write_chunk_dedupe_whole_chunks() -> AvifResult<()> {
+        let mut stream = OStream::default();
+        stream.write_u32(0)?; // Prefix before mdat.
+        let mdat_start = stream.offset();
+        let mut written_chunks: crate::HashMap<&[u8], usize> = crate::HashMap::default();
+
+        let chunk_a = [1, 2, 3, 4, 5, 6];
+        let chunk_sub = [3, 4, 5];
+        let chunk_b = [10, 11, 12];
+
+        assert_eq!(
+            write_chunk_dedupe(&mut stream, mdat_start, &mut written_chunks, &chunk_a),
+            Ok(4)
+        );
+        assert_eq!(stream.offset(), 10);
+
+        // Identical chunk reuses existing offset without extending stream.
+        assert_eq!(
+            write_chunk_dedupe(&mut stream, mdat_start, &mut written_chunks, &chunk_a),
+            Ok(4)
+        );
+        assert_eq!(stream.offset(), 10);
+
+        // Substring of a prior chunk is written as a distinct whole chunk.
+        assert_eq!(
+            write_chunk_dedupe(&mut stream, mdat_start, &mut written_chunks, &chunk_sub),
+            Ok(10)
+        );
+        assert_eq!(stream.offset(), 13);
+
+        // Repeated substring chunk now deduplicates to its own chunk offset.
+        assert_eq!(
+            write_chunk_dedupe(&mut stream, mdat_start, &mut written_chunks, &chunk_sub),
+            Ok(10)
+        );
+        assert_eq!(stream.offset(), 13);
+
+        // Non-duplicate chunk extends stream.
+        assert_eq!(
+            write_chunk_dedupe(&mut stream, mdat_start, &mut written_chunks, &chunk_b),
+            Ok(13)
+        );
+        assert_eq!(stream.offset(), 16);
+
+        // Empty slice returns mdat_start without extending stream.
+        assert_eq!(
+            write_chunk_dedupe(&mut stream, mdat_start, &mut written_chunks, &[]),
+            Ok(mdat_start)
+        );
+        assert_eq!(stream.offset(), 16);
+        Ok(())
+    }
+
+    #[test]
+    fn write_mdat_deduplicates_chunks() -> AvifResult<()> {
+        let mut encoder = Encoder::default();
+        let mut stream = OStream::default();
+
+        let mut push_item = |mut item: Item,
+                             expected: Vec<u8>,
+                             expectations: &mut Vec<(usize, Vec<u8>)>|
+         -> AvifResult<usize> {
+            let loc = stream.offset();
+            stream.write_u32(0)?;
+            item.mdat_offset_locations.push(loc);
+            encoder.items.push(item);
+            expectations.push((loc, expected));
+            Ok(expectations.len() - 1)
+        };
+
+        let mut expectations = Vec::new();
+        // Exif and tmap are written once in Pass 0 and skipped in Pass 1 and Pass 2 even when
+        // tagged with Category::Color.
+        let exif_payload = b"ExifPayloadData".to_vec();
+        let exif_idx = push_item(
+            Item {
+                id: 1,
+                item_type: "Exif".into(),
+                metadata_payload: exif_payload.clone(),
+                ..Default::default()
+            },
+            exif_payload.clone(),
+            &mut expectations,
+        )?;
+
+        let tmap_payload = b"TmapPayloadData".to_vec();
+        let tmap_idx = push_item(
+            Item {
+                id: 2,
+                item_type: "tmap".into(),
+                category: Category::Color,
+                metadata_payload: tmap_payload.clone(),
+                ..Default::default()
+            },
+            tmap_payload.clone(),
+            &mut expectations,
+        )?;
+
+        // Identical grid payloads across Alpha (Pass 1) and Color (Pass 2) deduplicate.
+        let grid_payload = vec![0, 0, 11, 15, 0x1f, 0xe0, 0x18, 0x00];
+        let grid_alpha_idx = push_item(
+            Item {
+                id: 3,
+                item_type: "grid".into(),
+                category: Category::Alpha,
+                metadata_payload: grid_payload.clone(),
+                ..Default::default()
+            },
+            grid_payload.clone(),
+            &mut expectations,
+        )?;
+        let grid_color_idx = push_item(
+            Item {
+                id: 4,
+                item_type: "grid".into(),
+                category: Category::Color,
+                metadata_payload: grid_payload.clone(),
+                ..Default::default()
+            },
+            grid_payload.clone(),
+            &mut expectations,
+        )?;
+
+        // Multi-sample items write contiguously and must not populate the dedupe map for later
+        // single-sample chunks even when sample 0 matches |alpha_payload|.
+        let alpha_payload = vec![0xAA; 256];
+        let multi_tail = vec![0xBB; 64];
+        let mut multi_expected = alpha_payload.clone();
+        multi_expected.extend_from_slice(&multi_tail);
+        let multi_idx = push_item(
+            Item {
+                id: 5,
+                item_type: "av01".into(),
+                category: Category::Alpha,
+                samples: vec![
+                    Sample::create(alpha_payload.clone(), 0..alpha_payload.len(), true),
+                    Sample::create(multi_tail.clone(), 0..multi_tail.len(), false),
+                ],
+                ..Default::default()
+            },
+            multi_expected.clone(),
+            &mut expectations,
+        )?;
+
+        // Empty single-sample item returns mdat_start_offset without writing payload bytes.
+        let empty_sample_idx = push_item(
+            Item {
+                id: 7,
+                item_type: "av01".into(),
+                category: Category::Alpha,
+                samples: vec![Sample::create(Vec::new(), 0..0, true)],
+                ..Default::default()
+            },
+            Vec::new(),
+            &mut expectations,
+        )?;
+
+        // Two identical alpha samples deduplicate in Pass 1 (not reusing |multi_idx|).
+        let alpha1_idx = push_item(
+            Item {
+                id: 8,
+                item_type: "av01".into(),
+                category: Category::Alpha,
+                samples: vec![Sample::create(
+                    alpha_payload.clone(),
+                    0..alpha_payload.len(),
+                    true,
+                )],
+                ..Default::default()
+            },
+            alpha_payload.clone(),
+            &mut expectations,
+        )?;
+        let alpha2_idx = push_item(
+            Item {
+                id: 9,
+                item_type: "av01".into(),
+                category: Category::Alpha,
+                samples: vec![Sample::create(
+                    alpha_payload.clone(),
+                    0..alpha_payload.len(),
+                    true,
+                )],
+                ..Default::default()
+            },
+            alpha_payload.clone(),
+            &mut expectations,
+        )?;
+
+        // 192 color cells: 190 unique 4 KiB payloads + 2 duplicates of cell 0.
+        let mut cell0_payload = vec![0x12u8; 4096];
+        cell0_payload[0..4].copy_from_slice(&0u32.to_be_bytes());
+        let mut unique_color_bytes = 0usize;
+        let mut cell_indices = Vec::with_capacity(192);
+        for idx in 0u32..192 {
+            let payload = if idx == 0 || idx == 95 || idx == 191 {
+                if idx == 0 {
+                    unique_color_bytes += cell0_payload.len();
+                }
+                cell0_payload.clone()
+            } else {
+                let mut data = vec![0x12u8; 4096];
+                data[0..4].copy_from_slice(&idx.to_be_bytes());
+                data[4092..4096].copy_from_slice(&idx.to_le_bytes());
+                unique_color_bytes += data.len();
+                data
+            };
+            let cell_idx = push_item(
+                Item {
+                    id: (10 + idx) as u16,
+                    item_type: "av01".into(),
+                    category: Category::Color,
+                    samples: vec![Sample::create(payload.clone(), 0..payload.len(), true)],
+                    ..Default::default()
+                },
+                payload,
+                &mut expectations,
+            )?;
+            cell_indices.push(cell_idx);
+        }
+
+        // Empty [] item keeps its initial mdat_offset_location value (0).
+        let empty_item_loc = stream.offset();
+        stream.write_u32(0)?;
+        encoder.items.push(Item {
+            id: 6,
+            item_type: "av01".into(),
+            category: Category::Alpha,
+            mdat_offset_locations: vec![empty_item_loc],
+            ..Default::default()
+        });
+
+        let mdat_box_start = stream.offset();
+        encoder.write_mdat(&mut stream)?;
+
+        // Verify total mdat size equals header (8 bytes) + unique payloads only.
+        let expected_unique_bytes = exif_payload.len()
+            + tmap_payload.len()
+            + grid_payload.len()
+            + multi_expected.len()
+            + alpha_payload.len()
+            + unique_color_bytes;
+        assert_eq!(stream.offset() - mdat_box_start, 8 + expected_unique_bytes);
+        assert_eq!(
+            u32::from_be_bytes(
+                stream.data[empty_item_loc..empty_item_loc + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            0
+        );
+
+        // Verify every patched offset points to exact payload bytes.
+        let mut offsets = Vec::with_capacity(expectations.len());
+        for (loc, expected) in &expectations {
+            let offset =
+                u32::from_be_bytes(stream.data[*loc..*loc + 4].try_into().unwrap()) as usize;
+            assert_eq!(
+                &stream.data[offset..offset + expected.len()],
+                expected.as_slice()
+            );
+            offsets.push(offset);
+        }
+
+        assert_eq!(offsets[empty_sample_idx], mdat_box_start + 8);
+        assert!(offsets[exif_idx] < offsets[tmap_idx]);
+        assert!(offsets[tmap_idx] < offsets[grid_alpha_idx]);
+        assert_eq!(offsets[grid_alpha_idx], offsets[grid_color_idx]);
+        assert_ne!(offsets[multi_idx], offsets[alpha1_idx]);
+        assert_eq!(offsets[alpha1_idx], offsets[alpha2_idx]);
+        assert_eq!(offsets[cell_indices[0]], offsets[cell_indices[95]]);
+        assert_eq!(offsets[cell_indices[0]], offsets[cell_indices[191]]);
+        assert_ne!(offsets[cell_indices[0]], offsets[cell_indices[1]]);
+        Ok(())
     }
 }
