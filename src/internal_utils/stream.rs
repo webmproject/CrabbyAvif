@@ -96,11 +96,6 @@ impl IStream<'_> {
             .try_to_vec()
     }
 
-    fn get_vec(&mut self, num_bytes: usize) -> AvifResult<Vec<u8>> {
-        assert_eq!(self.num_bits, 0);
-        self.get_slice(num_bytes)?.try_to_vec()
-    }
-
     pub(crate) fn read_u8(&mut self) -> AvifResult<u8> {
         assert_eq!(self.num_bits, 0);
         self.check(1)?;
@@ -188,9 +183,14 @@ impl IStream<'_> {
         Ok(UFraction(self.read_u32()?, self.read_u32()?))
     }
 
-    // Reads size characters of a non-null-terminated string.
-    pub(crate) fn read_string(&mut self, num_bytes: usize) -> AvifResult<String> {
-        Ok(String::from_utf8(self.get_vec(num_bytes)?).unwrap_or("".into()))
+    /// Reads a 4-byte ISOBMFF FourCC code inline without heap allocation.
+    pub(crate) fn read_fourcc(&mut self) -> AvifResult<FourCC> {
+        assert_eq!(self.num_bits, 0);
+        let bytes: [u8; 4] = self
+            .get_slice(4)?
+            .try_into()
+            .map_err(|_| AvifError::BmffParseFailed("".into()))?;
+        Ok(FourCC(bytes))
     }
 
     // Reads an xx-byte unsigner integer.
@@ -209,8 +209,7 @@ impl IStream<'_> {
         Ok(u64::from_be_bytes(out))
     }
 
-    // Reads a null-terminated string.
-    pub(crate) fn read_c_string(&mut self) -> AvifResult<String> {
+    fn c_string_slice(&mut self) -> AvifResult<&[u8]> {
         assert_eq!(self.num_bits, 0);
         self.check(1)?;
         let tail = self
@@ -225,7 +224,19 @@ impl IStream<'_> {
             .get(..null_position)
             .ok_or(AvifError::BmffParseFailed("".into()))?;
         self.offset += null_position + 1;
-        Ok(String::from_utf8(str_slice.try_to_vec()?).unwrap_or("".into()))
+        Ok(str_slice)
+    }
+
+    // Reads a null-terminated string.
+    pub(crate) fn read_c_string(&mut self) -> AvifResult<String> {
+        let str_slice = self.c_string_slice()?.try_to_vec()?;
+        Ok(String::from_utf8(str_slice).unwrap_or("".into()))
+    }
+
+    /// Validates and advances past a null-terminated string without allocating.
+    pub(crate) fn skip_c_string(&mut self) -> AvifResult<()> {
+        self.c_string_slice()?;
+        Ok(())
     }
 
     pub(crate) fn read_version_and_flags(&mut self) -> AvifResult<(u8, u32)> {
@@ -722,16 +733,64 @@ mod tests {
     }
 
     #[test]
-    fn read_string() {
+    fn read_c_string() {
         let bytes = "abcd\0e".as_bytes();
-        assert_eq!(IStream::create(bytes).read_string(4), Ok("abcd".into()));
-        assert_eq!(IStream::create(bytes).read_string(5), Ok("abcd\0".into()));
-        assert_eq!(IStream::create(bytes).read_string(6), Ok("abcd\0e".into()));
+        assert_eq!(IStream::create(bytes).read_c_string(), Ok("abcd".into()));
+    }
+
+    #[test]
+    fn read_fourcc_and_skip_c_string() {
+        // Non-empty C-string followed by another FourCC, then an empty C-string.
+        let data = b"ftyphello\0avif\0tail";
+        let mut s = IStream::create(data);
+        assert_eq!(s.read_fourcc(), Ok(FourCC(*b"ftyp")));
+        assert_eq!(s.offset, 4);
+        assert_eq!(s.skip_c_string(), Ok(()));
+        assert_eq!(s.offset, 10);
+        assert_eq!(s.read_fourcc(), Ok(FourCC(*b"avif")));
+        assert_eq!(s.offset, 14);
+        assert_eq!(s.skip_c_string(), Ok(()));
+        assert_eq!(s.offset, 15);
+        // Unterminated trailing bytes leave offset unchanged on error.
         assert!(matches!(
-            IStream::create(bytes).read_string(8),
+            s.skip_c_string(),
             Err(AvifError::BmffParseFailed(_))
         ));
-        assert_eq!(IStream::create(bytes).read_c_string(), Ok("abcd".into()));
+        assert_eq!(s.offset, 15);
+
+        // Non-UTF-8 bytes in a skipped C-string are accepted if NUL-terminated.
+        let mut non_utf8 = IStream::create(b"\xff\xfe\x80\0");
+        assert_eq!(non_utf8.skip_c_string(), Ok(()));
+        assert_eq!(non_utf8.offset, 4);
+
+        // Empty stream fails for both read_fourcc and skip_c_string without advancing offset.
+        let mut empty = IStream::create(b"");
+        assert!(matches!(
+            empty.read_fourcc(),
+            Err(AvifError::BmffParseFailed(_))
+        ));
+        assert_eq!(empty.offset, 0);
+        assert!(matches!(
+            empty.skip_c_string(),
+            Err(AvifError::BmffParseFailed(_))
+        ));
+        assert_eq!(empty.offset, 0);
+
+        // Truncated FourCC fails without advancing offset.
+        for len in 0..4 {
+            let mut truncated = IStream::create(&b"av1"[..len]);
+            assert!(matches!(
+                truncated.read_fourcc(),
+                Err(AvifError::BmffParseFailed(_))
+            ));
+            assert_eq!(truncated.offset, 0);
+        }
+
+        // Non-ASCII and control bytes are preserved verbatim by read_fourcc.
+        let raw = [0x00, 0x1f, 0x80, 0xff];
+        let mut raw_stream = IStream::create(&raw);
+        assert_eq!(raw_stream.read_fourcc(), Ok(FourCC(raw)));
+        assert_eq!(raw_stream.offset, 4);
     }
 
     #[test]

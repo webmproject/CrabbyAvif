@@ -38,7 +38,7 @@ pub enum BoxSize {
 #[derive(Debug)]
 struct BoxHeader {
     size: BoxSize,
-    box_type: String,
+    box_type: FourCC,
 }
 
 impl BoxHeader {
@@ -52,24 +52,24 @@ impl BoxHeader {
 
 #[derive(Debug, Default)]
 pub struct FileTypeBox {
-    pub major_brand: String,
-    pub minor_version: String,
-    pub compatible_brands: Vec<String>,
+    pub major_brand: FourCC,
+    pub minor_version: FourCC,
+    pub compatible_brands: Vec<FourCC>,
 }
 
 impl FileTypeBox {
-    fn has_brand(&self, brand: &str) -> bool {
+    fn has_brand(&self, brand: &[u8; 4]) -> bool {
         // As of 2024, section 4.3.1 of ISO/IEC 14496-12 does not explictly say that the file is
         // compliant with the specification defining the major brand, but "the major_brand should be
         // repeated in the compatible_brands". Later versions of the specification may explicitly
         // consider the major brand as one of the compatible brands, even if not repeated.
-        if self.major_brand.as_str() == brand {
+        if self.major_brand == brand {
             return true;
         }
-        self.compatible_brands.iter().any(|x| x.as_str() == brand)
+        self.compatible_brands.iter().any(|x| x == brand)
     }
 
-    fn has_brand_any(&self, brands: &[&str]) -> bool {
+    fn has_brand_any(&self, brands: &[&[u8; 4]]) -> bool {
         brands.iter().any(|brand| self.has_brand(brand))
     }
 
@@ -81,68 +81,68 @@ impl FileTypeBox {
         // "avio" also exists but does not identify the file as AVIF on its own. See
         // https://aomediacodec.github.io/av1-avif/v1.1.0.html#image-and-image-collection-brand
         self.has_brand_any(&[
-            "avif",
-            "avis",
+            b"avif",
+            b"avis",
             #[cfg(feature = "avm")]
-            "av2f",
+            b"av2f",
             #[cfg(feature = "avm")]
-            "av2s",
+            b"av2s",
             #[cfg(feature = "heic")]
-            "heic",
+            b"heic",
             #[cfg(feature = "heic")]
-            "heix",
+            b"heix",
             #[cfg(feature = "heic")]
-            "mif1",
+            b"mif1",
             #[cfg(feature = "heic")]
-            "msf1",
+            b"msf1",
             #[cfg(feature = "jpegxl")]
-            "hxlI",
+            b"hxlI",
             #[cfg(feature = "jpegxl")]
-            "hxlS",
+            b"hxlS",
         ])
     }
 
     pub(crate) fn needs_meta(&self) -> bool {
         self.has_brand_any(&[
-            "avif",
+            b"avif",
             #[cfg(feature = "avm")]
-            "av2f",
+            b"av2f",
             #[cfg(feature = "heic")]
-            "heic",
+            b"heic",
             #[cfg(feature = "heic")]
-            "heix",
+            b"heix",
             #[cfg(feature = "heic")]
-            "mif1",
+            b"mif1",
             #[cfg(feature = "jpegxl")]
-            "hxlI",
+            b"hxlI",
         ])
     }
 
     pub(crate) fn needs_moov(&self) -> bool {
         self.has_brand_any(&[
-            "avis",
+            b"avis",
             #[cfg(feature = "avm")]
-            "av2s",
+            b"av2s",
             #[cfg(feature = "heic")]
-            "hevc",
+            b"hevc",
             #[cfg(feature = "heic")]
-            "msf1",
+            b"msf1",
             #[cfg(feature = "jpegxl")]
-            "hxlS",
+            b"hxlS",
         ])
     }
 
     pub(crate) fn needs_mini(&self) -> bool {
-        match (self.major_brand.as_str(), self.minor_version.as_str()) {
-            ("mif3", "avif") => true,
+        match (&self.major_brand.0, &self.minor_version.0) {
+            (b"mif3", b"avif") => true,
             #[cfg(feature = "avm")]
-            ("mif3", "av2f") => true,
+            (b"mif3", b"av2f") => true,
             _ => false,
         }
     }
 
     pub(crate) fn has_tmap(&self) -> bool {
-        self.has_brand("tmap")
+        self.has_brand(b"tmap")
     }
 }
 
@@ -523,7 +523,7 @@ pub enum ItemProperty {
     LayerSelector(u16),
     AV1LayeredImageIndexing([usize; 3]),
     ContentLightLevelInformation(ContentLightLevelInformation),
-    Unknown(String),
+    Unknown(FourCC),
     Unused, // Such as a FreeBox 'free'.
 }
 
@@ -548,7 +548,7 @@ impl TryClone for ItemProperty {
             Self::ContentLightLevelInformation(value) => {
                 Self::ContentLightLevelInformation(ContentLightLevelInformation { ..*value })
             }
-            Self::Unknown(value) => Self::Unknown(value.try_clone()?),
+            Self::Unknown(value) => Self::Unknown(*value),
             Self::Unused => Self::Unused,
         })
     }
@@ -568,8 +568,7 @@ pub struct ItemPropertyAssociation {
 pub struct ItemInfo {
     pub item_id: u32,
     pub item_protection_index: u16,
-    pub item_type: String,
-    pub item_name: String,
+    pub item_type: FourCC,
     pub content_type: String,
 }
 
@@ -585,13 +584,13 @@ pub struct ItemReference {
     // (except for dimg where it is in the opposite direction).
     pub from_item_id: u32,
     pub to_item_id: u32,
-    pub reference_type: String,
+    pub reference_type: FourCC,
     pub index: u32, // 0-based index of the reference within the iref type.
 }
 
 #[derive(Debug)]
 pub struct EntityGroup {
-    pub grouping_type: String,
+    pub grouping_type: FourCC,
     pub entity_ids: Vec<u32>,
 }
 
@@ -619,12 +618,12 @@ fn parse_header(stream: &mut IStream, top_level: bool) -> AvifResult<BoxHeader> 
     // unsigned int(32) size;
     let mut size = stream.read_u32()? as u64;
     // unsigned int(32) type = boxtype;
-    let box_type = stream.read_string(4)?;
+    let box_type = stream.read_fourcc()?;
     if size == 1 {
         // unsigned int(64) largesize;
         size = stream.read_u64()?;
     }
-    if box_type == "uuid" {
+    if box_type == b"uuid" {
         // unsigned int(8) usertype[16] = extended_type;
         stream.skip(16)?;
     }
@@ -656,11 +655,11 @@ fn parse_header(stream: &mut IStream, top_level: bool) -> AvifResult<BoxHeader> 
 fn parse_truncated_ftyp(stream: &mut IStream) -> AvifResult<FileTypeBox> {
     // Section 4.3.2 of ISO/IEC 14496-12.
     // unsigned int(32) major_brand;
-    let major_brand = match stream.read_string(4) {
+    let major_brand = match stream.read_fourcc() {
         Ok(major_brand) => major_brand,
         Err(_) => return Ok(FileTypeBox::default()),
     };
-    let minor_version = match stream.read_string(4) {
+    let minor_version = match stream.read_fourcc() {
         Ok(minor_version) => minor_version,
         Err(_) => {
             return Ok(FileTypeBox {
@@ -669,10 +668,10 @@ fn parse_truncated_ftyp(stream: &mut IStream) -> AvifResult<FileTypeBox> {
             })
         }
     };
-    let mut compatible_brands: Vec<String> = Vec::new();
+    let mut compatible_brands: Vec<FourCC> = Vec::new();
     // unsigned int(32) compatible_brands[];  // to end of the box
     while stream.has_bytes_left().unwrap_or_default() {
-        match stream.read_string(4) {
+        match stream.read_fourcc() {
             Ok(brand) => compatible_brands.try_push(brand)?,
             Err(_) => break,
         }
@@ -687,19 +686,19 @@ fn parse_truncated_ftyp(stream: &mut IStream) -> AvifResult<FileTypeBox> {
 fn parse_ftyp(stream: &mut IStream) -> AvifResult<FileTypeBox> {
     // Section 4.3.2 of ISO/IEC 14496-12.
     // unsigned int(32) major_brand;
-    let major_brand = stream.read_string(4)?;
+    let major_brand = stream.read_fourcc()?;
     // unsigned int(4) minor_version;
-    let minor_version = stream.read_string(4)?;
+    let minor_version = stream.read_fourcc()?;
     if stream.bytes_left()? % 4 != 0 {
         return AvifError::bmff_parse_failed(format!(
             "Box[ftyp] contains a compatible brands section that isn't divisible by 4 {}",
             stream.bytes_left()?
         ));
     }
-    let mut compatible_brands: Vec<String> = create_vec_exact(stream.bytes_left()? / 4)?;
+    let mut compatible_brands: Vec<FourCC> = create_vec_exact(stream.bytes_left()? / 4)?;
     // unsigned int(32) compatible_brands[];  // to end of the box
     while stream.has_bytes_left()? {
-        compatible_brands.try_push(stream.read_string(4)?)?;
+        compatible_brands.try_push(stream.read_fourcc()?)?;
     }
     Ok(FileTypeBox {
         major_brand,
@@ -708,7 +707,7 @@ fn parse_ftyp(stream: &mut IStream) -> AvifResult<FileTypeBox> {
     })
 }
 
-fn parse_hdlr(stream: &mut IStream) -> AvifResult<String> {
+fn parse_hdlr(stream: &mut IStream) -> AvifResult<FourCC> {
     // Section 8.4.3.2 of ISO/IEC 14496-12.
     let (_version, _flags) = stream.read_and_enforce_version_and_flags(0)?;
     // unsigned int(32) pre_defined = 0;
@@ -719,7 +718,7 @@ fn parse_hdlr(stream: &mut IStream) -> AvifResult<String> {
         );
     }
     // unsigned int(32) handler_type;
-    let handler_type = stream.read_string(4)?;
+    let handler_type = stream.read_fourcc()?;
     // const unsigned int(32)[3] reserved = 0;
     if stream.read_u32()? != 0 || stream.read_u32()? != 0 || stream.read_u32()? != 0 {
         return AvifError::bmff_parse_failed("Box[hdlr] contains invalid reserved bits");
@@ -728,7 +727,7 @@ fn parse_hdlr(stream: &mut IStream) -> AvifResult<String> {
     // Verify that a valid string is here, but don't bother to store it:
     //   name gives a human-readable name for the track type (for debugging and inspection
     //   purposes).
-    stream.read_c_string()?;
+    stream.skip_c_string()?;
     Ok(handler_type)
 }
 
@@ -927,7 +926,7 @@ fn parse_pixi(stream: &mut IStream) -> AvifResult<ItemProperty> {
                 });
             }
             if channel_label_flag {
-                stream.read_c_string()?; // utf8string channel_label;
+                stream.skip_c_string()?; // utf8string channel_label;
             }
         }
     }
@@ -1191,8 +1190,8 @@ fn parse_colr(stream: &mut IStream) -> AvifResult<ItemProperty> {
     // Section 12.1.5.2 of ISO/IEC 14496-12.
 
     // unsigned int(32) colour_type;
-    let color_type = stream.read_string(4)?;
-    if color_type == "rICC" || color_type == "prof" {
+    let color_type = stream.read_fourcc()?;
+    if color_type == b"rICC" || color_type == b"prof" {
         if stream.bytes_left()? == 0 {
             // Section 12.1.5.3 of ISO/IEC 14496-12:
             //   ICC_profile: an ICC profile as defined in ISO 15076-1 or ICC.1 is supplied.
@@ -1208,7 +1207,7 @@ fn parse_colr(stream: &mut IStream) -> AvifResult<ItemProperty> {
             stream.get_slice(stream.bytes_left()?)?.try_to_vec()?,
         )));
     }
-    if color_type == "nclx" {
+    if color_type == b"nclx" {
         let mut nclx = Nclx {
             // unsigned int(16) colour_primaries;
             color_primaries: stream.read_u16()?.into(),
@@ -1362,28 +1361,28 @@ fn parse_ipco(stream: &mut IStream, is_track: bool) -> AvifResult<Vec<ItemProper
     while stream.has_bytes_left()? {
         let header = parse_header(stream, /*top_level=*/ false)?;
         let mut sub_stream = stream.sub_stream(&header.size)?;
-        match header.box_type.as_str() {
-            "ispe" => properties.try_push(parse_ispe(&mut sub_stream)?)?,
-            "pixi" => properties.try_push(parse_pixi(&mut sub_stream)?)?,
-            "alpi" => properties.try_push(parse_alpi(&mut sub_stream)?)?,
-            "av1C" => properties.try_push(parse_av1C(&mut sub_stream)?)?,
+        match &header.box_type.0 {
+            b"ispe" => properties.try_push(parse_ispe(&mut sub_stream)?)?,
+            b"pixi" => properties.try_push(parse_pixi(&mut sub_stream)?)?,
+            b"alpi" => properties.try_push(parse_alpi(&mut sub_stream)?)?,
+            b"av1C" => properties.try_push(parse_av1C(&mut sub_stream)?)?,
             #[cfg(feature = "avm")]
-            "av2C" => properties.try_push(parse_av2C(&mut sub_stream)?)?,
-            "colr" => properties.try_push(parse_colr(&mut sub_stream)?)?,
-            "pasp" => properties.try_push(parse_pasp(&mut sub_stream)?)?,
-            "auxC" if !is_track => properties.try_push(parse_auxC(&mut sub_stream)?)?,
-            "auxi" if is_track => properties.try_push(parse_auxC(&mut sub_stream)?)?,
-            "clap" => properties.try_push(parse_clap(&mut sub_stream)?)?,
-            "irot" => properties.try_push(parse_irot(&mut sub_stream)?)?,
-            "imir" => properties.try_push(parse_imir(&mut sub_stream)?)?,
-            "a1op" => properties.try_push(parse_a1op(&mut sub_stream)?)?,
-            "lsel" => properties.try_push(parse_lsel(&mut sub_stream)?)?,
-            "a1lx" => properties.try_push(parse_a1lx(&mut sub_stream)?)?,
-            "clli" => properties.try_push(parse_clli(&mut sub_stream)?)?,
+            b"av2C" => properties.try_push(parse_av2C(&mut sub_stream)?)?,
+            b"colr" => properties.try_push(parse_colr(&mut sub_stream)?)?,
+            b"pasp" => properties.try_push(parse_pasp(&mut sub_stream)?)?,
+            b"auxC" if !is_track => properties.try_push(parse_auxC(&mut sub_stream)?)?,
+            b"auxi" if is_track => properties.try_push(parse_auxC(&mut sub_stream)?)?,
+            b"clap" => properties.try_push(parse_clap(&mut sub_stream)?)?,
+            b"irot" => properties.try_push(parse_irot(&mut sub_stream)?)?,
+            b"imir" => properties.try_push(parse_imir(&mut sub_stream)?)?,
+            b"a1op" => properties.try_push(parse_a1op(&mut sub_stream)?)?,
+            b"lsel" => properties.try_push(parse_lsel(&mut sub_stream)?)?,
+            b"a1lx" => properties.try_push(parse_a1lx(&mut sub_stream)?)?,
+            b"clli" => properties.try_push(parse_clli(&mut sub_stream)?)?,
             #[cfg(feature = "heic")]
-            "hvcC" => properties.try_push(parse_hvcC(&mut sub_stream)?)?,
+            b"hvcC" => properties.try_push(parse_hvcC(&mut sub_stream)?)?,
             #[cfg(feature = "jpegxl")]
-            "hxlC" => properties.try_push(parse_hxlC(&mut sub_stream)?)?,
+            b"hxlC" => properties.try_push(parse_hxlC(&mut sub_stream)?)?,
             _ => properties.try_push(ItemProperty::Unknown(header.box_type))?,
         }
     }
@@ -1461,7 +1460,7 @@ fn parse_ipma(stream: &mut IStream, ipma: &mut Vec<ItemPropertyAssociation>) -> 
 fn parse_iprp(stream: &mut IStream) -> AvifResult<ItemPropertyBox> {
     // Section 8.11.14.2 of ISO/IEC 14496-12.
     let header = parse_header(stream, /*top_level=*/ false)?;
-    if header.box_type != "ipco" {
+    if header.box_type != b"ipco" {
         return AvifError::bmff_parse_failed("First box in iprp is not ipco");
     }
     let mut iprp = ItemPropertyBox::default();
@@ -1473,7 +1472,7 @@ fn parse_iprp(stream: &mut IStream) -> AvifResult<ItemPropertyBox> {
     // Parse ipma boxes.
     while stream.has_bytes_left()? {
         let header = parse_header(stream, /*top_level=*/ false)?;
-        if header.box_type != "ipma" {
+        if header.box_type != b"ipma" {
             return AvifError::bmff_parse_failed("Found non ipma box in iprp");
         }
         let mut sub_stream = stream.sub_stream(&header.size)?;
@@ -1515,12 +1514,12 @@ fn parse_infe(stream: &mut IStream) -> AvifResult<ItemInfo> {
     // unsigned int(16) item_protection_index;
     entry.item_protection_index = stream.read_u16()?;
     // unsigned int(32) item_type;
-    entry.item_type = stream.read_string(4)?;
+    entry.item_type = stream.read_fourcc()?;
 
     // utf8string item_name;
-    entry.item_name = stream.read_c_string()?;
+    stream.skip_c_string()?;
 
-    if entry.item_type == "mime" {
+    if entry.item_type == b"mime" {
         // utf8string content_type;
         entry.content_type = stream.read_c_string()?;
         // utf8string content_encoding; //optional
@@ -1544,7 +1543,7 @@ fn parse_iinf(stream: &mut IStream) -> AvifResult<Vec<ItemInfo>> {
     let mut iinf: Vec<ItemInfo> = create_vec_exact(usize_from_u32(entry_count)?)?;
     for _i in 0..entry_count {
         let header = parse_header(stream, /*top_level=*/ false)?;
-        if header.box_type != "infe" {
+        if header.box_type != b"infe" {
             return AvifError::bmff_parse_failed("Found non infe box in iinf");
         }
         let mut sub_stream = stream.sub_stream(&header.size)?;
@@ -1590,7 +1589,7 @@ fn parse_iref(stream: &mut IStream) -> AvifResult<Vec<ItemReference>> {
             iref.try_push(ItemReference {
                 from_item_id,
                 to_item_id,
-                reference_type: header.box_type.try_clone()?,
+                reference_type: header.box_type,
                 index: index as u32,
             })?;
         }
@@ -1626,7 +1625,7 @@ fn parse_grpl(stream: &mut IStream) -> AvifResult<Vec<EntityGroup>> {
             entity_ids.try_push(entity_id)?;
         }
         grpl.try_push(EntityGroup {
-            grouping_type: header.box_type.try_clone()?,
+            grouping_type: header.box_type,
             entity_ids,
         })?;
     }
@@ -1641,11 +1640,11 @@ fn parse_meta(stream: &mut IStream) -> AvifResult<MetaBox> {
     // Parse the first hdlr box.
     {
         let header = parse_header(stream, /*top_level=*/ false)?;
-        if header.box_type != "hdlr" {
+        if header.box_type != b"hdlr" {
             return AvifError::bmff_parse_failed("first box in meta is not hdlr");
         }
         let handler_type = parse_hdlr(&mut stream.sub_stream(&header.size)?)?;
-        if handler_type != "pict" {
+        if handler_type != b"pict" {
             // Section 6.2 of ISO/IEC 23008-12:
             //   The handler type for the MetaBox shall be 'pict'.
             // https://aomediacodec.github.io/av1-avif/v1.1.0.html#image-sequences does not apply
@@ -1655,31 +1654,38 @@ fn parse_meta(stream: &mut IStream) -> AvifResult<MetaBox> {
         }
     }
 
-    let mut boxes_seen: HashSet<String> = HashSet::with_hasher(NonRandomHasherState);
-    boxes_seen.insert(String::from("hdlr"));
+    let mut boxes_seen: u8 = 1 << 0; // hdlr already seen above.
     while stream.has_bytes_left()? {
         let header = parse_header(stream, /*top_level=*/ false)?;
-        match header.box_type.as_str() {
-            "hdlr" | "iloc" | "pitm" | "iprp" | "iinf" | "iref" | "idat" | "grpl" => {
-                if boxes_seen.contains(&header.box_type) {
-                    return AvifError::bmff_parse_failed(format!(
-                        "duplicate {} box in meta.",
-                        header.box_type
-                    ));
-                }
-                boxes_seen.insert(header.box_type.try_clone()?);
+        let seen_bit = match &header.box_type.0 {
+            b"hdlr" => Some(1 << 0),
+            b"iloc" => Some(1 << 1),
+            b"pitm" => Some(1 << 2),
+            b"iprp" => Some(1 << 3),
+            b"iinf" => Some(1 << 4),
+            b"iref" => Some(1 << 5),
+            b"idat" => Some(1 << 6),
+            b"grpl" => Some(1 << 7),
+            _ => None,
+        };
+        if let Some(bit) = seen_bit {
+            if boxes_seen & bit != 0 {
+                return AvifError::bmff_parse_failed(format!(
+                    "duplicate {} box in meta.",
+                    header.box_type
+                ));
             }
-            _ => {}
+            boxes_seen |= bit;
         }
         let mut sub_stream = stream.sub_stream(&header.size)?;
-        match header.box_type.as_str() {
-            "iloc" => meta.iloc = parse_iloc(&mut sub_stream)?,
-            "pitm" => meta.primary_item_id = parse_pitm(&mut sub_stream)?,
-            "iprp" => meta.iprp = parse_iprp(&mut sub_stream)?,
-            "iinf" => meta.iinf = parse_iinf(&mut sub_stream)?,
-            "iref" => meta.iref = parse_iref(&mut sub_stream)?,
-            "idat" => meta.idat = parse_idat(&mut sub_stream)?,
-            "grpl" => meta.grpl = parse_grpl(&mut sub_stream)?,
+        match &header.box_type.0 {
+            b"iloc" => meta.iloc = parse_iloc(&mut sub_stream)?,
+            b"pitm" => meta.primary_item_id = parse_pitm(&mut sub_stream)?,
+            b"iprp" => meta.iprp = parse_iprp(&mut sub_stream)?,
+            b"iinf" => meta.iinf = parse_iinf(&mut sub_stream)?,
+            b"iref" => meta.iref = parse_iref(&mut sub_stream)?,
+            b"idat" => meta.idat = parse_idat(&mut sub_stream)?,
+            b"grpl" => meta.grpl = parse_grpl(&mut sub_stream)?,
             _ => {}
         }
     }
@@ -1889,7 +1895,7 @@ fn parse_stts(stream: &mut IStream, sample_table: &mut SampleTable) -> AvifResul
     Ok(())
 }
 
-fn parse_sample_entry(stream: &mut IStream, format: String) -> AvifResult<SampleDescription> {
+fn parse_sample_entry(stream: &mut IStream, format: FourCC) -> AvifResult<SampleDescription> {
     // Section 8.5.2.2 of ISO/IEC 14496-12.
     let mut sample_entry = SampleDescription {
         format,
@@ -2005,46 +2011,55 @@ fn parse_stbl(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
     if track.sample_table.is_some() {
         return AvifError::bmff_parse_failed("duplicate stbl for track.");
     }
+    const STCO_BIT: u8 = 1 << 0;
+    const CO64_BIT: u8 = 1 << 1;
     let mut sample_table = SampleTable::default();
-    let mut boxes_seen: HashSet<String> = HashSet::with_hasher(NonRandomHasherState);
+    let mut boxes_seen: u8 = 0;
     while stream.has_bytes_left()? {
         let header = parse_header(stream, /*top_level=*/ false)?;
-        if boxes_seen.contains(&header.box_type) {
-            return AvifError::bmff_parse_failed(format!(
-                "duplicate box in stbl: {}",
-                header.box_type
-            ));
+        let seen_bit = match &header.box_type.0 {
+            b"stco" => Some(STCO_BIT),
+            b"co64" => Some(CO64_BIT),
+            b"stsc" => Some(1 << 2),
+            b"stsz" => Some(1 << 3),
+            b"stss" => Some(1 << 4),
+            b"stts" => Some(1 << 5),
+            b"stsd" => Some(1 << 6),
+            _ => None,
+        };
+        if let Some(bit) = seen_bit {
+            if boxes_seen & bit != 0 {
+                return AvifError::bmff_parse_failed(format!(
+                    "duplicate box in stbl: {}",
+                    header.box_type
+                ));
+            }
+            boxes_seen |= bit;
         }
-        let mut skipped_box = false;
         let mut sub_stream = stream.sub_stream(&header.size)?;
-        match header.box_type.as_str() {
-            "stco" => {
-                if boxes_seen.contains("co64") {
+        match &header.box_type.0 {
+            b"stco" => {
+                if boxes_seen & CO64_BIT != 0 {
                     return AvifError::bmff_parse_failed(
                         "exactly one of co64 or stco is allowed in stbl",
                     );
                 }
                 parse_stco(&mut sub_stream, &mut sample_table, false)?;
             }
-            "co64" => {
-                if boxes_seen.contains("stco") {
+            b"co64" => {
+                if boxes_seen & STCO_BIT != 0 {
                     return AvifError::bmff_parse_failed(
                         "exactly one of co64 or stco is allowed in stbl",
                     );
                 }
                 parse_stco(&mut sub_stream, &mut sample_table, true)?;
             }
-            "stsc" => parse_stsc(&mut sub_stream, &mut sample_table)?,
-            "stsz" => parse_stsz(&mut sub_stream, &mut sample_table)?,
-            "stss" => parse_stss(&mut sub_stream, &mut sample_table)?,
-            "stts" => parse_stts(&mut sub_stream, &mut sample_table)?,
-            "stsd" => parse_stsd(&mut sub_stream, &mut sample_table)?,
-            _ => skipped_box = true,
-        }
-        // For boxes that are skipped, we do not need to validate if they occur exactly once or
-        // not.
-        if !skipped_box {
-            boxes_seen.insert(header.box_type.try_clone()?);
+            b"stsc" => parse_stsc(&mut sub_stream, &mut sample_table)?,
+            b"stsz" => parse_stsz(&mut sub_stream, &mut sample_table)?,
+            b"stss" => parse_stss(&mut sub_stream, &mut sample_table)?,
+            b"stts" => parse_stts(&mut sub_stream, &mut sample_table)?,
+            b"stsd" => parse_stsd(&mut sub_stream, &mut sample_table)?,
+            _ => {}
         }
     }
     track.sample_table = Some(sample_table);
@@ -2056,7 +2071,7 @@ fn parse_minf(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
     while stream.has_bytes_left()? {
         let header = parse_header(stream, /*top_level=*/ false)?;
         let mut sub_stream = stream.sub_stream(&header.size)?;
-        if header.box_type == "stbl" {
+        if header.box_type == b"stbl" {
             parse_stbl(&mut sub_stream, track)?;
         }
     }
@@ -2068,10 +2083,10 @@ fn parse_mdia(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
     while stream.has_bytes_left()? {
         let header = parse_header(stream, /*top_level=*/ false)?;
         let mut sub_stream = stream.sub_stream(&header.size)?;
-        match header.box_type.as_str() {
-            "mdhd" => parse_mdhd(&mut sub_stream, track)?,
-            "minf" => parse_minf(&mut sub_stream, track)?,
-            "hdlr" => track.handler_type = parse_hdlr(&mut sub_stream)?,
+        match &header.box_type.0 {
+            b"mdhd" => parse_mdhd(&mut sub_stream, track)?,
+            b"minf" => parse_minf(&mut sub_stream, track)?,
+            b"hdlr" => track.handler_type = parse_hdlr(&mut sub_stream)?,
             _ => {}
         }
     }
@@ -2086,8 +2101,8 @@ fn parse_tref(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
         // aligned(8) class TrackReferenceTypeBox (reference_type) extends Box(reference_type)
         let header = parse_header(stream, /*top_level=*/ false)?;
         let mut sub_stream = stream.sub_stream(&header.size)?;
-        match header.box_type.as_str() {
-            "auxl" => {
+        match &header.box_type.0 {
+            b"auxl" => {
                 // unsigned int(32) track_IDs[];
                 // The number of track_IDs follows from the box size. A box holds at least one,
                 // and trailing bytes that do not make up a whole track_ID are skipped. Section
@@ -2101,7 +2116,7 @@ fn parse_tref(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
                     }
                 }
             }
-            "prem" => {
+            b"prem" => {
                 // unsigned int(32) track_IDs[];
                 // ISO/IEC 14496-12 does not limit the number of track_IDs, but the decoder pairs a
                 // color track with at most one alpha track, so a second target, in this box or in
@@ -2181,7 +2196,7 @@ fn parse_edts(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
     while stream.has_bytes_left()? {
         let header = parse_header(stream, /*top_level=*/ false)?;
         let mut sub_stream = stream.sub_stream(&header.size)?;
-        if header.box_type == "elst" {
+        if header.box_type == b"elst" {
             parse_elst(&mut sub_stream, track)?;
         }
     }
@@ -2199,18 +2214,18 @@ fn parse_trak(stream: &mut IStream) -> AvifResult<Track> {
     while stream.has_bytes_left()? {
         let header = parse_header(stream, /*top_level=*/ false)?;
         let mut sub_stream = stream.sub_stream(&header.size)?;
-        match header.box_type.as_str() {
-            "tkhd" => {
+        match &header.box_type.0 {
+            b"tkhd" => {
                 if tkhd_seen {
                     return AvifError::bmff_parse_failed("trak box contains multiple tkhd boxes");
                 }
                 parse_tkhd(&mut sub_stream, &mut track)?;
                 tkhd_seen = true;
             }
-            "mdia" => parse_mdia(&mut sub_stream, &mut track)?,
-            "tref" => parse_tref(&mut sub_stream, &mut track)?,
-            "edts" => parse_edts(&mut sub_stream, &mut track)?,
-            "meta" => track.meta = Some(parse_meta(&mut sub_stream)?),
+            b"mdia" => parse_mdia(&mut sub_stream, &mut track)?,
+            b"tref" => parse_tref(&mut sub_stream, &mut track)?,
+            b"edts" => parse_edts(&mut sub_stream, &mut track)?,
+            b"meta" => track.meta = Some(parse_meta(&mut sub_stream)?),
             _ => {}
         }
     }
@@ -2226,7 +2241,7 @@ fn parse_moov(stream: &mut IStream) -> AvifResult<Vec<Track>> {
     while stream.has_bytes_left()? {
         let header = parse_header(stream, /*top_level=*/ false)?;
         let mut sub_stream = stream.sub_stream(&header.size)?;
-        if header.box_type == "trak" {
+        if header.box_type == b"trak" {
             let track = parse_trak(&mut sub_stream)?;
             if track.is_video_handler() && (track.width == 0 || track.height == 0) {
                 return AvifError::bmff_parse_failed("invalid track dimensions");
@@ -2261,9 +2276,9 @@ pub(crate) fn parse(io: &mut GenericIO, strictness: &Strictness) -> AvifResult<A
             .ok_or(AvifError::BmffParseFailed("invalid parse offset".into()))?;
 
         // Read the rest of the box if necessary.
-        match header.box_type.as_str() {
-            "ftyp" | "meta" | "moov" | "mini" => {
-                if ftyp.is_none() && header.box_type != "ftyp" {
+        match &header.box_type.0 {
+            b"ftyp" | b"meta" | b"moov" | b"mini" => {
+                if ftyp.is_none() && header.box_type != b"ftyp" {
                     // Section 6.3.4 of ISO/IEC 14496-12:
                     //   The FileTypeBox shall occur before any variable-length box. Only a
                     //   fixed-size box such as a file signature, if required, may precede it.
@@ -2277,33 +2292,38 @@ pub(crate) fn parse(io: &mut GenericIO, strictness: &Strictness) -> AvifResult<A
                     BoxSize::FixedSize(size) => io.read_exact(parse_offset, size)?,
                 };
                 let mut box_stream = IStream::create(box_data);
-                match header.box_type.as_str() {
-                    "ftyp" => {
+                match &header.box_type.0 {
+                    b"ftyp" => {
                         ftyp = Some(parse_ftyp(&mut box_stream)?);
                         if !ftyp.unwrap_ref().is_supported() {
                             return AvifError::invalid_ftyp();
                         }
                     }
-                    "meta" => meta = Some(parse_meta(&mut box_stream)?),
-                    "moov" => tracks = Some(parse_moov(&mut box_stream)?),
-                    "mini" => {
+                    b"meta" => meta = Some(parse_meta(&mut box_stream)?),
+                    b"moov" => tracks = Some(parse_moov(&mut box_stream)?),
+                    b"mini" => {
                         seen_mini = true;
                         // The MinimizedImageBox is mapped to a virtually
                         // reconstructed MetaBox.
                         let offset = parse_offset as usize;
                         meta = Some(parser::mini::parse_mini(
-                            &ftyp.unwrap_ref().major_brand,
-                            &ftyp.unwrap_ref().minor_version,
+                            ftyp.unwrap_ref().major_brand,
+                            ftyp.unwrap_ref().minor_version,
                             &mut box_stream,
                             offset,
                         )?);
-                        if meta.unwrap_ref().iinf.iter().any(|i| i.item_type == "tmap") {
+                        if meta
+                            .unwrap_ref()
+                            .iinf
+                            .iter()
+                            .any(|i| i.item_type == b"tmap")
+                        {
                             // Decoder::parse() requires the 'tmap' brand to
                             // be registered for the tone mapping derived
                             // image item to be parsed.
                             ftyp.unwrap_mut()
                                 .compatible_brands
-                                .try_push("tmap".into())?;
+                                .try_push(FourCC(*b"tmap"))?;
                         }
                     }
                     _ => {} // Not reached.
@@ -2366,7 +2386,7 @@ pub(crate) fn parse(io: &mut GenericIO, strictness: &Strictness) -> AvifResult<A
 pub(crate) fn peek_compatible_file_type(data: &[u8]) -> AvifResult<bool> {
     let mut stream = IStream::create(data);
     let header = parse_header(&mut stream, /*top_level=*/ true)?;
-    if header.box_type != "ftyp" {
+    if header.box_type != b"ftyp" {
         // Section 6.3.4 of ISO/IEC 14496-12:
         //   The FileTypeBox shall occur before any variable-length box.
         //   Only a fixed-size box such as a file signature, if required, may precede it.
@@ -2624,5 +2644,184 @@ mod tests {
             assert_eq!(ipma.capacity(), 0);
         }
         Ok(())
+    }
+
+    fn make_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(8 + payload.len()).unwrap();
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(box_type);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn make_full_box(box_type: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+        let mut full_payload = Vec::with_capacity(4 + payload.len());
+        let vf = ((version as u32) << 24) | (flags & 0x00ff_ffff);
+        full_payload.extend_from_slice(&vf.to_be_bytes());
+        full_payload.extend_from_slice(payload);
+        make_box(box_type, &full_payload)
+    }
+
+    fn valid_pict_hdlr_box() -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_be_bytes()); // pre_defined
+        payload.extend_from_slice(b"pict"); // handler_type
+        payload.extend_from_slice(&[0u8; 12]); // reserved
+        payload.push(0); // name (empty C-string)
+        make_full_box(b"hdlr", 0, 0, &payload)
+    }
+
+    #[test]
+    fn parse_meta_duplicate_boxes() -> AvifResult<()> {
+        let child_boxes: [(&str, Vec<u8>); 8] = [
+            ("hdlr", valid_pict_hdlr_box()),
+            ("iloc", make_full_box(b"iloc", 0, 0, &[0, 0, 0, 0])),
+            ("pitm", make_full_box(b"pitm", 0, 0, &[0, 1])),
+            ("iprp", make_box(b"iprp", &make_box(b"ipco", &[]))),
+            ("iinf", make_full_box(b"iinf", 0, 0, &[0, 0])),
+            ("iref", make_full_box(b"iref", 0, 0, &[])),
+            ("idat", make_box(b"idat", &[0])),
+            ("grpl", make_box(b"grpl", &[])),
+        ];
+
+        // A meta box containing one of each tracked box (except hdlr once) and repeated unknown
+        // boxes must succeed.
+        let mut valid_meta = vec![0, 0, 0, 0]; // version + flags for meta
+        valid_meta.extend_from_slice(&child_boxes[0].1);
+        valid_meta.extend_from_slice(&make_box(b"free", &[]));
+        valid_meta.extend_from_slice(&make_box(b"free", &[]));
+        for (_, box_bytes) in &child_boxes[1..] {
+            valid_meta.extend_from_slice(box_bytes);
+        }
+        mp4box::parse_meta(&mut IStream::create(&valid_meta))?;
+
+        // Duplicating any of the 8 tracked boxes must fail.
+        for (name, dup_box) in &child_boxes {
+            let mut dup_meta = vec![0, 0, 0, 0];
+            dup_meta.extend_from_slice(&child_boxes[0].1);
+            if *name != "hdlr" {
+                dup_meta.extend_from_slice(dup_box);
+            }
+            dup_meta.extend_from_slice(dup_box);
+            let res = mp4box::parse_meta(&mut IStream::create(&dup_meta));
+            assert!(
+                matches!(res, Err(AvifError::BmffParseFailed(_))),
+                "expected duplicate {name} to fail, got {res:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_stbl_duplicate_boxes() -> AvifResult<()> {
+        use crate::decoder::track::Track;
+
+        let stco = make_full_box(b"stco", 0, 0, &[0, 0, 0, 0]);
+        let co64 = make_full_box(b"co64", 0, 0, &[0, 0, 0, 0]);
+        let stsc = make_full_box(b"stsc", 0, 0, &[0, 0, 0, 0]);
+        let stsz = make_full_box(b"stsz", 0, 0, &[0; 8]);
+        let stss = make_full_box(b"stss", 0, 0, &[0, 0, 0, 0]);
+        let stts = make_full_box(b"stts", 0, 0, &[0, 0, 0, 0]);
+        let stsd = make_full_box(b"stsd", 0, 0, &[0, 0, 0, 0]);
+
+        // All non-conflicting stbl boxes + repeated unknown boxes must succeed.
+        let mut valid_stbl = Vec::new();
+        valid_stbl.extend_from_slice(&make_box(b"free", &[]));
+        valid_stbl.extend_from_slice(&make_box(b"free", &[]));
+        for b in [&stco, &stsc, &stsz, &stss, &stts, &stsd] {
+            valid_stbl.extend_from_slice(b);
+        }
+        let mut track = Track::default();
+        mp4box::parse_stbl(&mut IStream::create(&valid_stbl), &mut track)?;
+        assert!(track.sample_table.is_some());
+
+        // Duplicating any of the 7 tracked boxes must fail.
+        for (name, b) in [
+            ("stco", &stco),
+            ("co64", &co64),
+            ("stsc", &stsc),
+            ("stsz", &stsz),
+            ("stss", &stss),
+            ("stts", &stts),
+            ("stsd", &stsd),
+        ] {
+            let mut dup = Vec::new();
+            dup.extend_from_slice(b);
+            dup.extend_from_slice(b);
+            let res = mp4box::parse_stbl(&mut IStream::create(&dup), &mut Track::default());
+            assert!(
+                matches!(res, Err(AvifError::BmffParseFailed(_))),
+                "expected duplicate {name} to fail, got {res:?}"
+            );
+        }
+
+        // stco and co64 are mutually exclusive in both orders.
+        for (order, first, second) in [
+            ("stco then co64", &stco, &co64),
+            ("co64 then stco", &co64, &stco),
+        ] {
+            let mut mixed = Vec::new();
+            mixed.extend_from_slice(first);
+            mixed.extend_from_slice(second);
+            let res = mp4box::parse_stbl(&mut IStream::create(&mixed), &mut Track::default());
+            assert!(
+                matches!(res, Err(AvifError::BmffParseFailed(_))),
+                "expected {order} to fail, got {res:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn skip_c_string_rejects_unterminated_strings_in_boxes() {
+        // hdlr missing NUL terminator (both empty and non-empty name).
+        for trailing in [&[][..], b"pict_name"] {
+            let mut hdlr = Vec::new();
+            hdlr.extend_from_slice(&[0u8; 4]); // version + flags
+            hdlr.extend_from_slice(&0u32.to_be_bytes()); // pre_defined
+            hdlr.extend_from_slice(b"pict"); // handler_type
+            hdlr.extend_from_slice(&[0u8; 12]); // reserved
+            hdlr.extend_from_slice(trailing);
+            assert!(matches!(
+                mp4box::parse_hdlr(&mut IStream::create(&hdlr)),
+                Err(AvifError::BmffParseFailed(_))
+            ));
+        }
+
+        // infe v2 missing NUL terminator on item_name.
+        for trailing in [&[][..], b"item"] {
+            let mut infe = Vec::new();
+            infe.extend_from_slice(&[2, 0, 0, 0]); // version=2, flags=0
+            infe.extend_from_slice(&1u16.to_be_bytes()); // item_id=1
+            infe.extend_from_slice(&0u16.to_be_bytes()); // item_protection_index
+            infe.extend_from_slice(b"av01"); // item_type
+            infe.extend_from_slice(trailing);
+            assert!(matches!(
+                mp4box::parse_infe(&mut IStream::create(&infe)),
+                Err(AvifError::BmffParseFailed(_))
+            ));
+        }
+
+        // pixi with flags=1, channel_label_flag=1, and valid vs unterminated channel_label.
+        let pixi_prefix = [
+            0, 0, 0, 1, // version=0, flags=1
+            1, // num_channels=1
+            8, // bits_per_channel=8
+            // channel_idc(3b)=0, reserved(1b)=0, format(2b)=0, subsampling(1b)=0, label(1b)=1
+            0x01,
+        ];
+        let mut valid_pixi = pixi_prefix.to_vec();
+        valid_pixi.extend_from_slice(b"Y\0");
+        assert!(mp4box::parse_pixi(&mut IStream::create(&valid_pixi)).is_ok());
+
+        for trailing in [&[][..], b"Y"] {
+            let mut bad_pixi = pixi_prefix.to_vec();
+            bad_pixi.extend_from_slice(trailing);
+            assert!(matches!(
+                mp4box::parse_pixi(&mut IStream::create(&bad_pixi)),
+                Err(AvifError::BmffParseFailed(_))
+            ));
+        }
     }
 }

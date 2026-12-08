@@ -24,8 +24,8 @@ use crate::*;
 
 // Parses a MinimizedImageBox and returns a virtually reconstructed MetaBox.
 pub(crate) fn parse_mini(
-    major_brand: &str,
-    minor_version: &str,
+    major_brand: FourCC,
+    minor_version: FourCC,
     stream: &mut IStream,
     offset: usize,
 ) -> AvifResult<MetaBox> {
@@ -158,7 +158,7 @@ pub(crate) fn parse_mini(
             }
         }
     } else {
-        if major_brand != "mif3" {
+        if major_brand != b"mif3" {
             // Section O.3.1 of ISO/IEC 23008-12 4th edition Image file format
             // (https://www.mpeg.org/wp-content/uploads/mpeg_meetings/154_SantaEularia/w26186.zip):
             //   When MinimizedImageBox is present in a file, the 'mif3' brand or a derived brand
@@ -172,10 +172,10 @@ pub(crate) fn parse_mini(
                 "MinimizedImageBox found but major_brand is {major_brand} instead of mif3"
             ));
         }
-        match minor_version {
-            "avif" => CompressionFormat::Avif,
+        match &minor_version.0 {
+            b"avif" => CompressionFormat::Avif,
             #[cfg(feature = "avm")]
-            "av2f" => CompressionFormat::Avif2,
+            b"av2f" => CompressionFormat::Avif2,
             _ => {
                 return AvifError::bmff_parse_failed(format!(
                     "Unsupported 'ftyp' minor_version {minor_version} with 'mini' explicit_codec_types_flag=0"
@@ -623,7 +623,7 @@ pub(crate) fn parse_mini(
     meta.primary_item_id = color_item_id;
     meta.iinf.try_push(ItemInfo {
         item_id: color_item_id,
-        item_type: format.infe_type().to_string(),
+        item_type: format.infe_type(),
         ..Default::default()
     })?;
     meta.iprp.associations.try_push(ItemPropertyAssociation {
@@ -673,20 +673,20 @@ pub(crate) fn parse_mini(
     if has_alpha_item {
         meta.iinf.try_push(ItemInfo {
             item_id: alpha_item_id,
-            item_type: format.infe_type().to_string(),
+            item_type: format.infe_type(),
             ..Default::default()
         })?;
         meta.iref.try_push(ItemReference {
             from_item_id: alpha_item_id,
             to_item_id: color_item_id,
-            reference_type: "auxl".into(),
+            reference_type: FourCC(*b"auxl"),
             index: meta.iref.len() as u32,
         })?;
         if alpha_is_premultiplied {
             meta.iref.try_push(ItemReference {
                 from_item_id: color_item_id,
                 to_item_id: alpha_item_id,
-                reference_type: "prem".into(),
+                reference_type: FourCC(*b"prem"),
                 index: meta.iref.len() as u32,
             })?;
         }
@@ -719,18 +719,18 @@ pub(crate) fn parse_mini(
     if has_gainmap {
         meta.iinf.try_push(ItemInfo {
             item_id: tmap_item_id,
-            item_type: "tmap".into(),
+            item_type: FourCC(*b"tmap"),
             ..Default::default()
         })?;
         meta.iref.try_push(ItemReference {
             from_item_id: tmap_item_id,
             to_item_id: color_item_id,
-            reference_type: "dimg".into(),
+            reference_type: FourCC(*b"dimg"),
             index: meta.iref.len() as u32,
         })?;
         meta.grpl.try_push(EntityGroup {
             // id: _alternative_group_id
-            grouping_type: "altr".into(),
+            grouping_type: FourCC(*b"altr"),
             entity_ids: try_vec_exact![tmap_item_id, color_item_id]?,
         })?;
 
@@ -752,13 +752,13 @@ pub(crate) fn parse_mini(
     if gainmap_item_data_size != 0 {
         meta.iinf.try_push(ItemInfo {
             item_id: gainmap_item_id,
-            item_type: format.infe_type().to_string(),
+            item_type: format.infe_type(),
             ..Default::default()
         })?;
         meta.iref.try_push(ItemReference {
             from_item_id: tmap_item_id,
             to_item_id: gainmap_item_id,
-            reference_type: "dimg".into(),
+            reference_type: FourCC(*b"dimg"),
             index: meta.iref.len() as u32,
         })?;
 
@@ -853,13 +853,13 @@ pub(crate) fn parse_mini(
     if has_exif {
         meta.iinf.try_push(ItemInfo {
             item_id: exif_item_id,
-            item_type: "Exif".into(),
+            item_type: FourCC(*b"Exif"),
             ..Default::default()
         })?;
         meta.iref.try_push(ItemReference {
             from_item_id: exif_item_id,
             to_item_id: color_item_id,
-            reference_type: "cdsc".into(),
+            reference_type: FourCC(*b"cdsc"),
             index: meta.iref.len() as u32,
         })?;
 
@@ -889,14 +889,14 @@ pub(crate) fn parse_mini(
     if has_xmp {
         meta.iinf.try_push(ItemInfo {
             item_id: xmp_item_id,
-            item_type: "mime".into(),
+            item_type: FourCC(*b"mime"),
             content_type: "application/rdf+xml".into(),
             ..Default::default()
         })?;
         meta.iref.try_push(ItemReference {
             from_item_id: xmp_item_id,
             to_item_id: color_item_id,
-            reference_type: "cdsc".into(),
+            reference_type: FourCC(*b"cdsc"),
             index: meta.iref.len() as u32,
         })?;
 
@@ -1141,11 +1141,11 @@ impl CompressionFormat {
         }
     }
 
-    fn infe_type(self) -> &'static str {
+    fn infe_type(self) -> FourCC {
         match self {
-            CompressionFormat::Avif => "av01",
+            CompressionFormat::Avif => FourCC(*b"av01"),
             #[cfg(feature = "avm")]
-            CompressionFormat::Avif2 => "av02",
+            CompressionFormat::Avif2 => FourCC(*b"av02"),
             CompressionFormat::Heic => unreachable!(),
             #[cfg(feature = "jpegxl")]
             CompressionFormat::JpegXl => unreachable!(),

@@ -817,7 +817,7 @@ impl Decoder {
         };
         let alpha_item = Item {
             id: alpha_item_id,
-            item_type: String::from("grid"),
+            item_type: b"grid".into(),
             width: color_item.width,
             height: color_item.height,
             source_item_ids: alpha_item_indices,
@@ -1301,7 +1301,7 @@ impl Decoder {
         let altr_group = meta
             .grpl
             .iter()
-            .find(|g| g.grouping_type == "altr" && g.entity_ids.contains(&item_id));
+            .find(|g| g.grouping_type == b"altr" && g.entity_ids.contains(&item_id));
         let single_item_id = [item_id];
         let item_ids: &[u32] = match altr_group {
             Some(altr_group) => &altr_group.entity_ids,
@@ -1953,7 +1953,7 @@ impl Decoder {
                     .strictness
                     .essential_transformative_properties(),
             )?;
-            if avif_boxes.ftyp.has_tmap() && !self.items.values().any(|x| x.item_type == "tmap") {
+            if avif_boxes.ftyp.has_tmap() && !self.items.values().any(|x| x.item_type == b"tmap") {
                 return AvifError::bmff_parse_failed("tmap was required but not found");
             }
             for item in self.items.values_mut() {
@@ -1966,9 +1966,9 @@ impl Decoder {
 
             self.source = match self.settings.source {
                 // Decide the source based on the major brand.
-                Source::Auto => match avif_boxes.ftyp.major_brand.as_str() {
-                    "avis" => Source::Tracks,
-                    "avif" => Source::PrimaryItem,
+                Source::Auto => match &avif_boxes.ftyp.major_brand.0 {
+                    b"avis" => Source::Tracks,
+                    b"avif" => Source::PrimaryItem,
                     _ => {
                         if self.tracks.is_empty() {
                             Source::PrimaryItem
@@ -4424,7 +4424,7 @@ mod tests {
             1,
             Item {
                 id: 1,
-                item_type: "av01".into(),
+                item_type: b"av01".into(),
                 width: 100,
                 height: 50,
                 properties: vec![ItemProperty::ImageRotation(1)],
@@ -4435,7 +4435,7 @@ mod tests {
             2,
             Item {
                 id: 2,
-                item_type: "iden".into(),
+                item_type: b"iden".into(),
                 width: 50,
                 height: 100,
                 source_item_ids: vec![1],
@@ -4447,7 +4447,7 @@ mod tests {
             3,
             Item {
                 id: 3,
-                item_type: "iden".into(),
+                item_type: b"iden".into(),
                 width: 100,
                 height: 50,
                 source_item_ids: vec![2],

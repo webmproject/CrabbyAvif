@@ -26,7 +26,7 @@ use std::num::NonZero;
 #[derive(Debug, Default)]
 pub struct Item {
     pub id: u32,
-    pub item_type: String,
+    pub item_type: FourCC,
     pub size: usize,
     pub width: u32,
     pub height: u32,
@@ -390,36 +390,36 @@ impl Item {
     }
 
     pub(crate) fn is_image_codec_item(&self) -> bool {
-        [
-            "av01",
+        match &self.item_type.0 {
+            b"av01" => true,
             #[cfg(feature = "avm")]
-            "av02",
+            b"av02" => true,
             #[cfg(feature = "heic")]
-            "hvc1",
+            b"hvc1" => true,
             #[cfg(feature = "jpegxl")]
-            "hxlI",
-        ]
-        .contains(&self.item_type.as_str())
+            b"hxlI" => true,
+            _ => false,
+        }
     }
 
     pub(crate) fn is_grid_item(&self) -> bool {
-        self.item_type == "grid"
+        self.item_type == b"grid"
     }
 
     pub(crate) fn is_overlay_item(&self) -> bool {
-        self.item_type == "iovl"
+        self.item_type == b"iovl"
     }
 
     pub(crate) fn is_tone_mapped_item(&self) -> bool {
-        self.item_type == "tmap"
+        self.item_type == b"tmap"
     }
 
     pub(crate) fn is_sample_transform_item(&self) -> bool {
-        self.item_type == "sato"
+        self.item_type == b"sato"
     }
 
     pub(crate) fn is_identity_item(&self) -> bool {
-        self.item_type == "iden"
+        self.item_type == b"iden"
     }
 
     pub(crate) fn is_derived_image_item(&self) -> bool {
@@ -444,19 +444,19 @@ impl Item {
             || !self.is_image_item()
     }
 
-    fn is_metadata(&self, item_type: &str, color_id: Option<u32>) -> bool {
+    fn is_metadata(&self, item_type: &[u8; 4], color_id: Option<u32>) -> bool {
         self.size != 0
             && !self.has_unsupported_essential_property
             && (color_id.is_none() || self.desc_for_id.contains(&color_id.unwrap()))
-            && self.item_type == *item_type
+            && self.item_type == item_type
     }
 
     pub(crate) fn is_exif(&self, color_id: Option<u32>) -> bool {
-        self.is_metadata("Exif", color_id)
+        self.is_metadata(b"Exif", color_id)
     }
 
     pub(crate) fn is_xmp(&self, color_id: Option<u32>) -> bool {
-        self.is_metadata("mime", color_id) && self.content_type == "application/rdf+xml"
+        self.is_metadata(b"mime", color_id) && self.content_type == "application/rdf+xml"
     }
 
     pub(crate) fn max_extent(&self, sample: &DecodeSample) -> AvifResult<Extent> {
@@ -771,7 +771,7 @@ pub(crate) fn construct_items(
             iinf.item_id,
             Item {
                 id: iinf.item_id,
-                item_type: iinf.item_type.try_clone()?,
+                item_type: iinf.item_type,
                 content_type: iinf.content_type.try_clone()?,
                 ..Item::default()
             },
@@ -881,12 +881,12 @@ pub(crate) fn construct_items(
     for reference in &meta.iref {
         insert_item_if_not_exists(reference.from_item_id, &mut items);
         let item = items.get_mut(&reference.from_item_id).unwrap();
-        match reference.reference_type.as_str() {
-            "thmb" => item.thumbnail_for_id.try_push(reference.to_item_id)?,
-            "auxl" => item.aux_for_id.try_push(reference.to_item_id)?,
-            "cdsc" => item.desc_for_id.try_push(reference.to_item_id)?,
-            "prem" => item.prem_by_id.try_push(reference.to_item_id)?,
-            "dimg" => {
+        match &reference.reference_type.0 {
+            b"thmb" => item.thumbnail_for_id.try_push(reference.to_item_id)?,
+            b"auxl" => item.aux_for_id.try_push(reference.to_item_id)?,
+            b"cdsc" => item.desc_for_id.try_push(reference.to_item_id)?,
+            b"prem" => item.prem_by_id.try_push(reference.to_item_id)?,
+            b"dimg" => {
                 // derived images refer in the opposite direction.
                 insert_item_if_not_exists(reference.to_item_id, &mut items);
                 let item = items.get_mut(&reference.from_item_id).unwrap();

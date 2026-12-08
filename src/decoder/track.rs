@@ -34,7 +34,7 @@ pub struct Track {
     pub sample_table: Option<SampleTable>,
     pub elst_seen: bool,
     pub meta: Option<MetaBox>,
-    pub handler_type: String,
+    pub handler_type: FourCC,
 }
 
 impl Track {
@@ -55,7 +55,7 @@ impl Track {
     }
     pub(crate) fn is_video_handler(&self) -> bool {
         // Handler types known to be associated with video content.
-        self.handler_type == "pict" || self.handler_type == "vide" || self.handler_type == "auxv"
+        self.handler_type == b"pict" || self.handler_type == b"vide" || self.handler_type == b"auxv"
     }
     pub(crate) fn is_aux(&self, primary_track_id: u32) -> bool {
         self.is_video_handler()
@@ -155,22 +155,22 @@ pub struct SampleToChunk {
 
 #[derive(Debug, Default)]
 pub struct SampleDescription {
-    pub format: String,
+    pub format: FourCC,
     pub properties: Vec<ItemProperty>,
 }
 
 impl SampleDescription {
     pub(crate) fn is_supported_format(&self) -> bool {
-        [
-            "av01",
+        match &self.format.0 {
+            b"av01" => true,
             #[cfg(feature = "avm")]
-            "av02",
+            b"av02" => true,
             #[cfg(feature = "heic")]
-            "hvc1",
+            b"hvc1" => true,
             #[cfg(feature = "jpegxl")]
-            "hxlS",
-        ]
-        .contains(&self.format.as_str())
+            b"hxlS" => true,
+            _ => false,
+        }
     }
 }
 

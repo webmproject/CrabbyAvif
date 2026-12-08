@@ -56,6 +56,53 @@ use crate::*;
 use std::num::NonZero;
 use std::ops::Range;
 
+/// Fixed 4-byte ISOBMFF FourCC code stored inline without heap allocation.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct FourCC(pub [u8; 4]);
+
+impl From<[u8; 4]> for FourCC {
+    fn from(bytes: [u8; 4]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<&[u8; 4]> for FourCC {
+    fn from(bytes: &[u8; 4]) -> Self {
+        Self(*bytes)
+    }
+}
+
+impl PartialEq<[u8; 4]> for FourCC {
+    fn eq(&self, other: &[u8; 4]) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<&[u8; 4]> for FourCC {
+    fn eq(&self, other: &&[u8; 4]) -> bool {
+        self.0 == **other
+    }
+}
+
+impl std::fmt::Display for FourCC {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        for &byte in &self.0 {
+            let ch = if byte.is_ascii() && !byte.is_ascii_control() { byte as char } else { '?' };
+            f.write_char(ch)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for FourCC {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("FourCC")
+            .field(&format_args!("\"{self}\""))
+            .finish()
+    }
+}
+
 macro_rules! conversion_function {
     ($func:ident, $to: ident, $from:ty) => {
         pub(crate) fn $func(value: $from) -> AvifResult<$to> {
@@ -693,5 +740,31 @@ mod tests {
             Err(AvifError::OutOfMemory)
         );
         Ok(())
+    }
+
+    #[test]
+    fn fourcc() {
+        let from_array = FourCC::from(*b"avif");
+        let from_ref = FourCC::from(b"avif");
+        assert_eq!(from_array, from_ref);
+        assert_eq!(from_array, *b"avif");
+        assert_eq!(from_array, b"avif");
+        assert_ne!(from_array, *b"avis");
+        assert_ne!(from_array, b"avis");
+        assert_eq!(FourCC::default(), *b"\0\0\0\0");
+
+        assert_eq!(format!("{from_array}"), "avif");
+        assert_eq!(format!("{from_array:?}"), "FourCC(\"avif\")");
+
+        let space = FourCC(*b"uri ");
+        assert_eq!(format!("{space}"), "uri ");
+        assert_eq!(format!("{space:?}"), "FourCC(\"uri \")");
+
+        let non_printable = FourCC([0x00, 0x1f, 0x7f, 0x80]);
+        assert_eq!(format!("{non_printable}"), "????");
+        assert_eq!(format!("{non_printable:?}"), "FourCC(\"????\")");
+
+        let high_byte = FourCC([b'a', 0xff, b'b', 0x0a]);
+        assert_eq!(format!("{high_byte}"), "a?b?");
     }
 }
