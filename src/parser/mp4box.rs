@@ -29,6 +29,8 @@ use crate::utils::clap::CleanAperture;
 use crate::utils::pixels::ChannelIdc;
 use crate::*;
 
+use std::sync::Arc;
+
 #[derive(Debug, PartialEq)]
 pub enum BoxSize {
     FixedSize(usize), // In bytes, header exclusive.
@@ -196,14 +198,15 @@ pub struct PlanePixelInformation {
 
 #[derive(Debug, Default)]
 pub struct PixelInformation {
-    pub planes: Vec<PlanePixelInformation>,
+    pub planes: Arc<Vec<PlanePixelInformation>>,
 }
 
 impl TryClone for PixelInformation {
     fn try_clone(&self) -> AvifResult<Self> {
-        Ok(PixelInformation {
-            planes: self.planes.try_clone()?,
-        })
+        // Cloning Arc only increments an atomic refcount and avoids per-tile Vec clones.
+        #[allow(clippy::disallowed_methods)]
+        let planes = Arc::clone(&self.planes);
+        Ok(PixelInformation { planes })
     }
 }
 
@@ -267,7 +270,7 @@ pub struct Av1CodecConfiguration {
     pub chroma_subsampling_x: u8,
     pub chroma_subsampling_y: u8,
     pub chroma_sample_position: ChromaSamplePosition,
-    pub raw_data: Vec<u8>,
+    pub raw_data: Option<Arc<Vec<u8>>>,
 }
 
 #[cfg(feature = "avm")]
@@ -336,10 +339,10 @@ impl Av1CodecConfiguration {
 
 impl TryClone for Av1CodecConfiguration {
     fn try_clone(&self) -> AvifResult<Self> {
-        Ok(Av1CodecConfiguration {
-            raw_data: self.raw_data.try_clone()?,
-            ..*self
-        })
+        // Cloning Arc only increments an atomic refcount and does not copy raw_data bytes.
+        #[allow(clippy::disallowed_methods)]
+        let raw_data = self.raw_data.as_ref().map(Arc::clone);
+        Ok(Av1CodecConfiguration { raw_data, ..*self })
     }
 }
 
@@ -410,7 +413,10 @@ impl CodecConfiguration {
     #[cfg(feature = "android_mediacodec")]
     pub(crate) fn raw_data(&self) -> AvifResult<Vec<u8>> {
         match self {
-            Self::Av1(config) => config.raw_data.try_clone(),
+            Self::Av1(config) => match &config.raw_data {
+                Some(raw_data) => raw_data.as_ref().try_clone(),
+                None => Ok(Vec::new()),
+            },
             #[cfg(feature = "avm")]
             Self::Av2(config) => unreachable!(),
             Self::Hevc(config) => {
@@ -469,7 +475,7 @@ impl CodecConfiguration {
 
 #[derive(Debug)]
 pub enum ColorInformation {
-    Icc(Vec<u8>),
+    Icc(Arc<Vec<u8>>),
     Nclx(Nclx),
     Unknown,
 }
@@ -477,7 +483,12 @@ pub enum ColorInformation {
 impl TryClone for ColorInformation {
     fn try_clone(&self) -> AvifResult<Self> {
         Ok(match self {
-            Self::Icc(value) => Self::Icc(value.try_clone()?),
+            Self::Icc(value) => {
+                // Cloning Arc only increments an atomic refcount and shares the ICC profile bytes.
+                #[allow(clippy::disallowed_methods)]
+                let icc = Arc::clone(value);
+                Self::Icc(icc)
+            }
             Self::Nclx(value) => Self::Nclx(*value),
             Self::Unknown => Self::Unknown,
         })
@@ -515,7 +526,7 @@ pub enum ItemProperty {
     CodecConfiguration(CodecConfiguration),
     ColorInformation(ColorInformation),
     PixelAspectRatio(PixelAspectRatio),
-    AuxiliaryType(String),
+    AuxiliaryType(Arc<String>),
     CleanAperture(CleanAperture),
     ImageRotation(u8),
     ImageMirror(u8),
@@ -538,7 +549,12 @@ impl TryClone for ItemProperty {
             Self::CodecConfiguration(value) => Self::CodecConfiguration(value.try_clone()?),
             Self::ColorInformation(value) => Self::ColorInformation(value.try_clone()?),
             Self::PixelAspectRatio(value) => Self::PixelAspectRatio(PixelAspectRatio { ..*value }),
-            Self::AuxiliaryType(value) => Self::AuxiliaryType(value.try_clone()?),
+            Self::AuxiliaryType(value) => {
+                // Cloning Arc only increments an atomic refcount and avoids string copies.
+                #[allow(clippy::disallowed_methods)]
+                let aux_type = Arc::clone(value);
+                Self::AuxiliaryType(aux_type)
+            }
             Self::CleanAperture(value) => Self::CleanAperture(CleanAperture { ..*value }),
             Self::ImageRotation(value) => Self::ImageRotation(*value),
             Self::ImageMirror(value) => Self::ImageMirror(*value),
@@ -776,6 +792,19 @@ fn parse_iloc(stream: &mut IStream) -> AvifResult<ItemLocationBox> {
         // unsigned int(32) item_count;
         stream.read_u32()?
     };
+    let min_item_bytes = (if version < 2 { 2 } else { 4 })
+        + (if version == 1 || version == 2 { 2 } else { 0 })
+        + 2
+        + usize::from(iloc.base_offset_size)
+        + 2;
+    let item_count_usize = usize_from_u32(item_count)?;
+    if item_count_usize > stream.bytes_left()? / min_item_bytes {
+        return AvifError::bmff_parse_failed("invalid iloc item count");
+    }
+    iloc.items.try_reserve_vec_exact(item_count_usize)?;
+    let min_extent_bytes = usize::from(iloc.index_size)
+        + usize::from(iloc.offset_size)
+        + usize::from(iloc.length_size);
     for _i in 0..item_count {
         let mut entry = ItemLocationEntry {
             item_id: if version < 2 {
@@ -814,6 +843,13 @@ fn parse_iloc(stream: &mut IStream) -> AvifResult<ItemLocationBox> {
         entry.base_offset = stream.read_uxx(iloc.base_offset_size)?;
         // unsigned int(16) extent_count;
         entry.extent_count = stream.read_u16()?;
+        let extent_count_usize = usize::from(entry.extent_count);
+        if let Some(max_extents) = stream.bytes_left()?.checked_div(min_extent_bytes) {
+            if extent_count_usize > max_extents {
+                return AvifError::bmff_parse_failed("invalid iloc extent count");
+            }
+            entry.extents.try_reserve_vec_exact(extent_count_usize)?;
+        }
         for _j in 0..entry.extent_count {
             // unsigned int(index_size*8) item_reference_index;
             stream.skip(iloc.index_size as usize)?; // Only used for construction_method 2.
@@ -865,23 +901,20 @@ fn parse_pixi(stream: &mut IStream) -> AvifResult<ItemProperty> {
             "Invalid plane count {num_channels} in pixi box"
         ));
     }
-    let mut pixi = PixelInformation {
-        planes: create_vec_exact(num_channels)?,
-    };
+    let mut planes = create_vec_exact(num_channels)?;
     for _ in 0..num_channels {
-        pixi.planes.try_push(PlanePixelInformation {
+        planes.try_push(PlanePixelInformation {
             depth: stream.read_u8()?, // unsigned int (8) bits_per_channel;
             ..Default::default()
         })?;
-        if pixi.planes.last().unwrap().depth != pixi.planes.first().unwrap().depth {
+        if planes.last().unwrap().depth != planes.first().unwrap().depth {
             return AvifError::unsupported_depth();
         }
     }
     if px_flags & 1 != 0 {
         // See ISO/IEC 23008-12 DAM 2.
         for i in 0..num_channels {
-            let plane = pixi
-                .planes
+            let plane = planes
                 .get_mut(i)
                 .ok_or_else(|| AvifError::BmffParseFailed("Invalid plane index in pixi".into()))?;
             plane.channel_idc = Some(ChannelIdc::from(stream.read_bits(3)?)); // unsigned int(3) channel_idc;
@@ -930,10 +963,12 @@ fn parse_pixi(stream: &mut IStream) -> AvifResult<ItemProperty> {
             }
         }
     }
-    if !Image::is_supported_depth(pixi.planes.last().unwrap().depth) {
+    if !Image::is_supported_depth(planes.last().unwrap().depth) {
         return AvifError::unsupported_depth();
     }
-    Ok(ItemProperty::PixelInformation(pixi))
+    Ok(ItemProperty::PixelInformation(PixelInformation {
+        planes: Arc::new(planes),
+    }))
 }
 
 fn parse_alpi(stream: &mut IStream) -> AvifResult<ItemProperty> {
@@ -1002,7 +1037,7 @@ impl Av1CodecConfiguration {
             chroma_subsampling_x: stream.read_bits(1)? as u8,
             chroma_subsampling_y: stream.read_bits(1)? as u8,
             chroma_sample_position: stream.read_bits(2)?.into(),
-            raw_data,
+            raw_data: Some(Arc::new(raw_data)),
         };
 
         // unsigned int(3) reserved = 0;
@@ -1204,7 +1239,7 @@ fn parse_colr(stream: &mut IStream) -> AvifResult<ItemProperty> {
         }
         // ICC_profile; // restricted ("rICC") or unrestricted ("prof") ICC profile
         return Ok(ItemProperty::ColorInformation(ColorInformation::Icc(
-            stream.get_slice(stream.bytes_left()?)?.try_to_vec()?,
+            Arc::new(stream.get_slice(stream.bytes_left()?)?.try_to_vec()?),
         )));
     }
     if color_type == b"nclx" {
@@ -1247,7 +1282,7 @@ fn parse_auxC(stream: &mut IStream) -> AvifResult<ItemProperty> {
     let auxiliary_type = stream.read_c_string()?;
     // template unsigned int(8) aux_subtype[];
     // until the end of the box, the semantics depend on the aux_type value
-    Ok(ItemProperty::AuxiliaryType(auxiliary_type))
+    Ok(ItemProperty::AuxiliaryType(Arc::new(auxiliary_type)))
 }
 
 fn parse_clap(stream: &mut IStream) -> AvifResult<ItemProperty> {
@@ -1575,6 +1610,12 @@ fn parse_iref(stream: &mut IStream) -> AvifResult<Vec<ItemReference>> {
         }
         // unsigned int(16) reference_count;
         let reference_count = sub_stream.read_u16()?;
+        let to_item_bytes = if version == 0 { 2 } else { 4 };
+        let ref_count_usize = usize::from(reference_count);
+        if ref_count_usize > sub_stream.bytes_left()? / to_item_bytes {
+            return AvifError::bmff_parse_failed("invalid iref reference count");
+        }
+        iref.try_reserve_vec(ref_count_usize)?;
         for index in 0..reference_count {
             let to_item_id: u32 = if version == 0 {
                 // unsigned int(16) to_item_ID;
@@ -2823,5 +2864,168 @@ mod tests {
                 Err(AvifError::BmffParseFailed(_))
             ));
         }
+    }
+
+    #[test]
+    fn parse_iloc_inflated_counts() -> AvifResult<()> {
+        // Inflated item_count across versions 0, 1, 2 with minimal trailing bytes.
+        for (version, item_count) in [
+            (0u8, u32::from(u16::MAX)),
+            (1, u32::from(u16::MAX)),
+            (2, u32::MAX),
+        ] {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&[version, 0, 0, 0]);
+            // offset_size=4, length_size=4, base_offset_size=0, index_size=0
+            payload.extend_from_slice(&[0x44, 0x00]);
+            if version < 2 {
+                payload.extend_from_slice(&(item_count as u16).to_be_bytes());
+            } else {
+                payload.extend_from_slice(&item_count.to_be_bytes());
+            }
+            payload.extend_from_slice(&[0, 0, 0, 1]);
+            let res = mp4box::parse_iloc(&mut IStream::create(&payload));
+            assert!(
+                matches!(res, Err(AvifError::BmffParseFailed(_))),
+                "version={version} item_count={item_count}: {res:?}"
+            );
+        }
+
+        // Inflated extent_count with min_extent_bytes > 0 (offset_size=4, length_size=4).
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&[0u8, 0, 0, 0]); // version=0, flags=0
+        payload.extend_from_slice(&[0x44, 0x00]); // offset_size=4, length_size=4
+        payload.extend_from_slice(&1u16.to_be_bytes()); // item_count=1
+        payload.extend_from_slice(&1u16.to_be_bytes()); // item_ID=1
+        payload.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index=0
+        payload.extend_from_slice(&u16::MAX.to_be_bytes()); // extent_count=65535
+        payload.extend_from_slice(&[0u8; 4]); // truncated extent
+        assert!(matches!(
+            mp4box::parse_iloc(&mut IStream::create(&payload)),
+            Err(AvifError::BmffParseFailed(_))
+        ));
+
+        // min_extent_bytes == 0 (all sizes 0) must not divide by zero.
+        let mut zero_sizes = Vec::new();
+        zero_sizes.extend_from_slice(&[0u8, 0, 0, 0]);
+        zero_sizes.extend_from_slice(&[0x00, 0x00]);
+        zero_sizes.extend_from_slice(&1u16.to_be_bytes());
+        zero_sizes.extend_from_slice(&1u16.to_be_bytes());
+        zero_sizes.extend_from_slice(&0u16.to_be_bytes());
+        zero_sizes.extend_from_slice(&3u16.to_be_bytes());
+        let iloc = mp4box::parse_iloc(&mut IStream::create(&zero_sizes))?;
+        assert_eq!(iloc.items.len(), 1);
+        assert_eq!(iloc.items[0].extents.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_iref_inflated_counts_and_multiple_subboxes() -> AvifResult<()> {
+        for version in [0u8, 1u8] {
+            let mut sub_payload = Vec::new();
+            if version == 0 {
+                sub_payload.extend_from_slice(&1u16.to_be_bytes()); // from_item_id
+            } else {
+                sub_payload.extend_from_slice(&1u32.to_be_bytes()); // from_item_id
+            }
+            sub_payload.extend_from_slice(&u16::MAX.to_be_bytes()); // reference_count
+            sub_payload.extend_from_slice(&[0, 2, 0]); // pass first v0 ID or truncate v1 ID
+
+            let mut iref_payload = vec![version, 0, 0, 0];
+            iref_payload.extend_from_slice(&make_box(b"dimg", &sub_payload));
+            assert!(matches!(
+                mp4box::parse_iref(&mut IStream::create(&iref_payload)),
+                Err(AvifError::BmffParseFailed(_))
+            ));
+        }
+
+        // Multiple iref sub-boxes succeed and preserve ordering/indices.
+        let mut iref_payload = vec![0u8, 0, 0, 0];
+        for (box_type, from_id, to_ids) in [
+            (b"dimg", 1u16, &[2u16, 3u16][..]),
+            (b"thmb", 4u16, &[1u16][..]),
+            (b"auxl", 5u16, &[1u16][..]),
+        ] {
+            let mut sub = Vec::new();
+            sub.extend_from_slice(&from_id.to_be_bytes());
+            sub.extend_from_slice(&(to_ids.len() as u16).to_be_bytes());
+            for to_id in to_ids {
+                sub.extend_from_slice(&to_id.to_be_bytes());
+            }
+            iref_payload.extend_from_slice(&make_box(box_type, &sub));
+        }
+        let refs = mp4box::parse_iref(&mut IStream::create(&iref_payload))?;
+        assert_eq!(refs.len(), 4);
+        assert_eq!(refs[0].from_item_id, 1);
+        assert_eq!(refs[0].to_item_id, 2);
+        assert_eq!(refs[1].to_item_id, 3);
+        assert_eq!(refs[1].index, 1);
+        assert_eq!(refs[2].reference_type, b"thmb");
+        assert_eq!(refs[3].reference_type, b"auxl");
+        Ok(())
+    }
+
+    #[test]
+    fn item_property_try_clone_shares_arc_buffers() -> AvifResult<()> {
+        use mp4box::*;
+        use std::sync::Arc;
+
+        let pixi = ItemProperty::PixelInformation(PixelInformation {
+            planes: Arc::new(try_vec_exact![PlanePixelInformation {
+                depth: 8,
+                ..Default::default()
+            }]?),
+        });
+        let av1c =
+            ItemProperty::CodecConfiguration(CodecConfiguration::Av1(Av1CodecConfiguration {
+                raw_data: Some(Arc::new(try_vec_exact![0x81, 0x00, 0x00, 0x00]?)),
+                ..Default::default()
+            }));
+        let icc = ItemProperty::ColorInformation(ColorInformation::Icc(Arc::new(try_vec_exact![
+            1, 2, 3, 4
+        ]?)));
+        let auxc = ItemProperty::AuxiliaryType(Arc::new(
+            "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha".into(),
+        ));
+
+        let pixi_clone = pixi.try_clone()?;
+        let av1c_clone = av1c.try_clone()?;
+        let icc_clone = icc.try_clone()?;
+        let auxc_clone = auxc.try_clone()?;
+
+        match (&pixi, &pixi_clone) {
+            (ItemProperty::PixelInformation(a), ItemProperty::PixelInformation(b)) => {
+                assert!(Arc::ptr_eq(&a.planes, &b.planes));
+            }
+            _ => unreachable!(),
+        }
+        match (&av1c, &av1c_clone) {
+            (
+                ItemProperty::CodecConfiguration(CodecConfiguration::Av1(a)),
+                ItemProperty::CodecConfiguration(CodecConfiguration::Av1(b)),
+            ) => {
+                assert!(Arc::ptr_eq(
+                    a.raw_data.as_ref().unwrap(),
+                    b.raw_data.as_ref().unwrap()
+                ));
+            }
+            _ => unreachable!(),
+        }
+        match (&icc, &icc_clone) {
+            (
+                ItemProperty::ColorInformation(ColorInformation::Icc(a)),
+                ItemProperty::ColorInformation(ColorInformation::Icc(b)),
+            ) => {
+                assert!(Arc::ptr_eq(a, b));
+            }
+            _ => unreachable!(),
+        }
+        match (&auxc, &auxc_clone) {
+            (ItemProperty::AuxiliaryType(a), ItemProperty::AuxiliaryType(b)) => {
+                assert!(Arc::ptr_eq(a, b));
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
     }
 }

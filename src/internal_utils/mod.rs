@@ -186,8 +186,10 @@ pub(crate) fn find_nclx(properties: &[ItemProperty]) -> AvifResult<Option<&Nclx>
 }
 
 // Returns the colr icc property. Returns an error if there are multiple ones.
-pub(crate) fn find_icc(properties: &[ItemProperty]) -> AvifResult<Option<&Vec<u8>>> {
-    let mut single_icc: Option<&Vec<u8>> = None;
+pub(crate) fn find_icc_shared(
+    properties: &[ItemProperty],
+) -> AvifResult<Option<&std::sync::Arc<Vec<u8>>>> {
+    let mut single_icc: Option<&std::sync::Arc<Vec<u8>>> = None;
     for property in properties {
         if let ItemProperty::ColorInformation(ColorInformation::Icc(icc)) = property {
             if single_icc.is_some() {
@@ -197,6 +199,11 @@ pub(crate) fn find_icc(properties: &[ItemProperty]) -> AvifResult<Option<&Vec<u8
         }
     }
     Ok(single_icc)
+}
+
+// Returns the colr icc property. Returns an error if there are multiple ones.
+pub(crate) fn find_icc(properties: &[ItemProperty]) -> AvifResult<Option<&Vec<u8>>> {
+    Ok(find_icc_shared(properties)?.map(std::sync::Arc::as_ref))
 }
 
 pub(crate) fn check_limits(

@@ -233,7 +233,7 @@ impl Tile {
                 spatial_id: lsel as u8,
                 sync: true,
             };
-            tile.input.samples.try_push(sample)?;
+            tile.input.samples = try_vec_exact![sample]?;
         } else if item.progressive && allow_progressive {
             // Progressive image. Decode all layers and expose them all to the
             // user.
@@ -245,6 +245,7 @@ impl Tile {
                 }
             }
             tile.input.all_layers = true;
+            tile.input.samples.try_reserve_vec_exact(layer_count)?;
             let mut offset = 0;
             for (i, layer_size) in layer_sizes.iter().take(layer_count).enumerate() {
                 let sample = DecodeSample {
@@ -271,7 +272,7 @@ impl Tile {
                 spatial_id: 0xff,
                 sync: true,
             };
-            tile.input.samples.try_push(sample)?;
+            tile.input.samples = try_vec_exact![sample]?;
         }
         Ok(tile)
     }

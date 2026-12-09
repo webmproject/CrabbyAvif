@@ -987,22 +987,40 @@ impl Decoder {
                     "dimg items were found but image is not a derived image.",
                 );
             }
-            let mut progressive = true;
-            for derived_item_id in item.source_item_ids.try_clone()? {
-                let derived_item = self
+            let source_item_ids = std::mem::take(
+                &mut self
                     .items
-                    .get_mut(&derived_item_id)
-                    .ok_or(AvifError::InvalidImageGrid("missing derived item".into()))?;
-                let mut tile = Tile::create_from_item(
-                    derived_item,
-                    allow_progressive,
-                    self.settings.image_count_limit,
-                    self.io.unwrap_ref().size_hint(),
-                )?;
-                tile.input.decoding_item = decoding_item;
-                tiles.try_push(tile)?;
-                progressive = progressive && derived_item.progressive;
+                    .get_mut(&item_id)
+                    .ok_or(AvifError::MissingImageItem)?
+                    .source_item_ids,
+            );
+            let fill_res: AvifResult<bool> = (|| {
+                tiles.try_reserve_vec_exact(source_item_ids.len())?;
+                let mut progressive = true;
+                for &derived_item_id in &source_item_ids {
+                    if derived_item_id == item_id {
+                        return AvifError::invalid_image_grid("self-referential derived item");
+                    }
+                    let derived_item = self
+                        .items
+                        .get_mut(&derived_item_id)
+                        .ok_or(AvifError::InvalidImageGrid("missing derived item".into()))?;
+                    let mut tile = Tile::create_from_item(
+                        derived_item,
+                        allow_progressive,
+                        self.settings.image_count_limit,
+                        self.io.unwrap_ref().size_hint(),
+                    )?;
+                    tile.input.decoding_item = decoding_item;
+                    tiles.try_push(tile)?;
+                    progressive = progressive && derived_item.progressive;
+                }
+                Ok(progressive)
+            })();
+            if let Some(parent_item) = self.items.get_mut(&item_id) {
+                parent_item.source_item_ids = source_item_ids;
             }
+            let progressive = fill_res?;
 
             if decoding_item == DecodingItem::COLOR && progressive {
                 // Propagate the progressive status to the top-level item.
@@ -1096,7 +1114,12 @@ impl Decoder {
         };
         // See https://aomediacodec.github.io/av1-isobmff/v1.2.0.html#av1codecconfigurationbox-syntax.
         // configOBUs start after the first 4 bytes of the av1C box payload.
-        if let Some(config_obus) = av1_config.raw_data.get(4..).filter(|x| !x.is_empty()) {
+        if let Some(config_obus) = av1_config
+            .raw_data
+            .as_deref()
+            .and_then(|data| data.get(4..))
+            .filter(|x| !x.is_empty())
+        {
             if let Ok(sequence_header) = Av1SequenceHeader::parse_from_obus(config_obus) {
                 return sequence_header.has_multiple_layers();
             }
@@ -1163,7 +1186,7 @@ impl Decoder {
             return Ok(());
         }
         let mut first_codec_config: Option<CodecConfiguration> = None;
-        let mut first_icc: Option<Vec<u8>> = None;
+        let mut first_icc: Option<std::sync::Arc<Vec<u8>>> = None;
         let mut first_nclx: Option<Nclx> = None;
         for dimg_item_id in source_item_ids {
             let dimg_item = self
@@ -1185,8 +1208,13 @@ impl Decoder {
                     );
                 }
                 if first_icc.is_none() {
-                    first_icc = match find_icc(&dimg_item.properties)? {
-                        Some(icc) => Some(icc.try_clone()?),
+                    first_icc = match find_icc_shared(&dimg_item.properties)? {
+                        Some(icc) => {
+                            // Cloning Arc only increments an atomic refcount to share the ICC
+                            // profile across derived items.
+                            #[allow(clippy::disallowed_methods)]
+                            Some(std::sync::Arc::clone(icc))
+                        }
                         None => None,
                     };
                 }
@@ -2422,8 +2450,10 @@ impl Decoder {
             .get_mut(&sample.item_id)
             .ok_or(AvifError::BmffParseFailed("".into()))?;
         if item.extents.len() == 1 {
-            if !item.idat.is_empty() {
-                item.data_buffer = Some(item.idat.try_clone()?);
+            if item.data_buffer.is_none() {
+                if let Some(idat) = item.idat.as_ref().filter(|idat| !idat.is_empty()) {
+                    item.data_buffer = Some(idat.as_ref().try_clone()?);
+                }
             }
             return Ok(());
         }
@@ -2446,14 +2476,14 @@ impl Decoder {
                 checked_decr!(bytes_to_skip, extent.size);
                 continue;
             }
-            if item.idat.is_empty() {
-                let io = self.io.unwrap_mut();
-                data.try_extend_from_slice(io.read_exact(extent.offset, extent.size)?)?;
-            } else {
+            if let Some(idat) = item.idat.as_ref().filter(|idat| !idat.is_empty()) {
                 let offset = usize_from_u64(extent.offset)?;
                 let end_offset = checked_add!(offset, extent.size)?;
                 let range = offset..end_offset;
-                data.try_extend_from_slice(item.idat.get(range).ok_or(AvifError::NoContent)?)?;
+                data.try_extend_from_slice(idat.get(range).ok_or(AvifError::NoContent)?)?;
+            } else {
+                let io = self.io.unwrap_mut();
+                data.try_extend_from_slice(io.read_exact(extent.offset, extent.size)?)?;
             }
             if max_num_bytes.is_some_and(|max_num_bytes| data.len() >= max_num_bytes) {
                 return Ok(()); // There are enough merged extents to satisfy max_num_bytes.
@@ -4478,5 +4508,86 @@ mod tests {
         let item_1_props = &decoder.items.get(&1).unwrap().properties;
         assert_eq!(item_1_props.len(), 1);
         assert_eq!(find_property!(item_1_props, ImageRotation), Some(&1));
+    }
+
+    #[test]
+    fn generate_tiles_restores_source_item_ids_on_error() {
+        let mut decoder = Decoder::default();
+        decoder.set_io_vec(Vec::new());
+        decoder.tile_info[DecodingItem::COLOR.usize()].grid = Grid {
+            rows: 1,
+            columns: 2,
+            width: 64,
+            height: 32,
+        };
+
+        // Self-referential derived item fails and restores source_item_ids.
+        decoder.items.insert(
+            1,
+            Item {
+                id: 1,
+                item_type: b"grid".into(),
+                source_item_ids: vec![1],
+                ..Item::default()
+            },
+        );
+        let res = decoder.generate_tiles(1, DecodingItem::COLOR);
+        assert!(matches!(res, Err(AvifError::InvalidImageGrid(_))));
+        assert_eq!(decoder.items.get(&1).unwrap().source_item_ids, vec![1]);
+
+        // Mid-loop missing derived item also restores source_item_ids.
+        decoder.items.insert(
+            2,
+            Item {
+                id: 2,
+                item_type: b"av01".into(),
+                size: 16,
+                properties: vec![ItemProperty::CodecConfiguration(CodecConfiguration::Av1(
+                    Av1CodecConfiguration::default(),
+                ))],
+                ..Item::default()
+            },
+        );
+        decoder.items.get_mut(&1).unwrap().source_item_ids = vec![2, 99];
+        let res = decoder.generate_tiles(1, DecodingItem::COLOR);
+        assert!(matches!(res, Err(AvifError::InvalidImageGrid(_))));
+        assert_eq!(decoder.items.get(&1).unwrap().source_item_ids, vec![2, 99]);
+    }
+
+    #[test]
+    fn populate_source_item_ids_shares_icc_arc() -> AvifResult<()> {
+        let icc = std::sync::Arc::new(vec![1u8, 2, 3, 4]);
+        let mut decoder = Decoder::default();
+        decoder.items.insert(
+            1,
+            Item {
+                id: 1,
+                item_type: b"grid".into(),
+                source_item_ids: vec![2],
+                ..Item::default()
+            },
+        );
+        decoder.items.insert(
+            2,
+            Item {
+                id: 2,
+                item_type: b"av01".into(),
+                size: 16,
+                properties: vec![
+                    ItemProperty::CodecConfiguration(CodecConfiguration::Av1(
+                        Av1CodecConfiguration::default(),
+                    )),
+                    ItemProperty::ColorInformation(ColorInformation::Icc(
+                        #[allow(clippy::disallowed_methods)]
+                        std::sync::Arc::clone(&icc),
+                    )),
+                ],
+                ..Item::default()
+            },
+        );
+        decoder.populate_source_item_ids(1)?;
+        let adopted_icc = find_icc_shared(&decoder.items.get(&1).unwrap().properties)?.unwrap();
+        assert!(std::sync::Arc::ptr_eq(&icc, adopted_icc));
+        Ok(())
     }
 }

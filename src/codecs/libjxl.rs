@@ -989,7 +989,7 @@ fn libjxl_enc_dec_test() -> Result<(), AvifError> {
         height: image.height,
         properties: try_vec_exact![
             ItemProperty::PixelInformation(PixelInformation {
-                planes: try_vec_exact![
+                planes: std::sync::Arc::new(try_vec_exact![
                     PlanePixelInformation {
                         depth: image.depth,
                         channel_idc: Some(ChannelIdc::FirstColorChannel),
@@ -1008,7 +1008,7 @@ fn libjxl_enc_dec_test() -> Result<(), AvifError> {
                         subsampling_type: Some(image.yuv_format),
                         subsampling_location: None,
                     },
-                ]?,
+                ]?),
             }),
             ItemProperty::ColorInformation(ColorInformation::Nclx(Nclx {
                 color_primaries: image.color_primaries,

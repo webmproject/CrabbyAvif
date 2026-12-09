@@ -19,6 +19,8 @@ use crate::parser::mp4box::*;
 use crate::utils::pixels::ChannelIdc;
 use crate::*;
 
+use std::sync::Arc;
+
 // Implementation for ISO/IEC 23008-12 3rd edition AMD 2 Low-overhead image file format.
 // See drafts at https://www.mpeg.org/standards/MPEG-H/12/.
 
@@ -440,7 +442,7 @@ pub(crate) fn parse_mini(
                 .get(remaining_bytes_offset..(remaining_bytes_offset + icc_data_size as usize))
                 .ok_or_else(|| AvifError::BmffParseFailed("Unexpected mini size".into()))?;
             remaining_bytes_offset += icc_data_size as usize;
-            ItemProperty::ColorInformation(ColorInformation::Icc(icc.into()))
+            ItemProperty::ColorInformation(ColorInformation::Icc(Arc::new(icc.try_to_vec()?)))
         } else {
             ItemProperty::Unused
         },
@@ -456,14 +458,16 @@ pub(crate) fn parse_mini(
         },
         // entry 7
         if alpha_item_data_size != 0 {
-            ItemProperty::AuxiliaryType("urn:mpeg:mpegB:cicp:systems:auxiliary:alpha".into())
+            ItemProperty::AuxiliaryType(Arc::new(
+                "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha".into(),
+            ))
         } else {
             ItemProperty::Unused
         },
         // entry 8
         if alpha_item_data_size != 0 {
             ItemProperty::PixelInformation(PixelInformation {
-                planes: try_vec_exact![PlanePixelInformation {
+                planes: Arc::new(try_vec_exact![PlanePixelInformation {
                     depth: bit_depth as u8,
                     channel_idc: Some(ChannelIdc::Alpha),
                     // Note that alpha's av1C is_monochrome may be false.
@@ -473,7 +477,7 @@ pub(crate) fn parse_mini(
                     // entry as "subsampling_type set to 0", meaning 4:4:4.
                     subsampling_type: Some(PixelFormat::Yuv444),
                     subsampling_location: Some(ChromaSamplePosition::Colocated),
-                }]?,
+                }]?),
             })
         } else {
             ItemProperty::Unused
@@ -585,7 +589,7 @@ pub(crate) fn parse_mini(
                 .get(remaining_bytes_offset..(remaining_bytes_offset + tmap_icc_data_size as usize))
                 .ok_or_else(|| AvifError::BmffParseFailed("Unexpected mini size".into()))?;
             remaining_bytes_offset += tmap_icc_data_size as usize;
-            ItemProperty::ColorInformation(ColorInformation::Icc(tmap_icc.into()))
+            ItemProperty::ColorInformation(ColorInformation::Icc(Arc::new(tmap_icc.try_to_vec()?)))
         } else {
             ItemProperty::Unused
         },
@@ -1066,14 +1070,12 @@ fn create_extended_pixi(
     chroma_is_vertically_centered: bool,
     has_alpha: bool,
 ) -> Result<PixelInformation, AvifError> {
-    let mut pixi = PixelInformation {
-        planes: try_vec_exact![PlanePixelInformation {
-            depth: bit_depth as u8,
-            channel_idc: Some(ChannelIdc::FirstColorChannel),
-            subsampling_type: Some(PixelFormat::Yuv444),
-            subsampling_location: Some(ChromaSamplePosition::Colocated),
-        }]?,
-    };
+    let mut planes = try_vec_exact![PlanePixelInformation {
+        depth: bit_depth as u8,
+        channel_idc: Some(ChannelIdc::FirstColorChannel),
+        subsampling_type: Some(PixelFormat::Yuv444),
+        subsampling_location: Some(ChromaSamplePosition::Colocated),
+    }]?;
     let pixel_format = chroma_subsampling_to_pixel_format(chroma_subsampling);
     match pixel_format {
         PixelFormat::Yuv400 => {}
@@ -1083,13 +1085,13 @@ fn create_extended_pixi(
                 chroma_is_horizontally_centered,
                 chroma_is_vertically_centered,
             )?;
-            pixi.planes.try_push(PlanePixelInformation {
+            planes.try_push(PlanePixelInformation {
                 depth: bit_depth as u8,
                 channel_idc: Some(ChannelIdc::SecondColorChannel),
                 subsampling_type: Some(pixel_format),
                 subsampling_location: Some(subsampling_location),
             })?;
-            pixi.planes.try_push(PlanePixelInformation {
+            planes.try_push(PlanePixelInformation {
                 depth: bit_depth as u8,
                 channel_idc: Some(ChannelIdc::ThirdColorChannel),
                 subsampling_type: Some(pixel_format),
@@ -1099,14 +1101,16 @@ fn create_extended_pixi(
         _ => unreachable!(),
     }
     if has_alpha {
-        pixi.planes.try_push(PlanePixelInformation {
+        planes.try_push(PlanePixelInformation {
             depth: bit_depth as u8,
             channel_idc: Some(ChannelIdc::Alpha),
             subsampling_type: Some(PixelFormat::Yuv444),
             subsampling_location: Some(ChromaSamplePosition::Colocated),
         })?;
     }
-    Ok(pixi)
+    Ok(PixelInformation {
+        planes: Arc::new(planes),
+    })
 }
 
 fn check_subsampling(

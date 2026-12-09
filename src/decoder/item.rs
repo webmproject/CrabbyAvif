@@ -22,6 +22,7 @@ use crate::*;
 
 use std::collections::BTreeMap;
 use std::num::NonZero;
+use std::sync::Arc;
 
 #[derive(Debug, Default)]
 pub struct Item {
@@ -42,7 +43,7 @@ pub struct Item {
     pub prem_by_id: Vec<u32>,
     pub has_unsupported_essential_property: bool,
     pub progressive: bool,
-    pub idat: Vec<u8>,
+    pub idat: Option<Arc<Vec<u8>>>,
     // Item ids of source items of a derived image item, in the same order as
     // they appear in the `dimg` box. E.g. item ids for the cells of a grid
     // item, or for the layers of an overlay item.
@@ -61,11 +62,10 @@ impl Item {
     }
 
     pub(crate) fn stream<'a>(&'a mut self, io: &'a mut GenericIO) -> AvifResult<IStream<'a>> {
-        if !self.idat.is_empty() {
+        if let Some(idat) = self.idat.as_ref().filter(|idat| !idat.is_empty()) {
             match self.extents.as_slice() {
                 [] => return AvifError::unknown_error("no extent"),
                 [extent] => {
-                    let idat = self.idat.as_slice();
                     let offset = usize_from_u64(extent.offset)?;
                     let range = offset..checked_add!(offset, self.size)?;
                     return Ok(IStream::create(
@@ -305,7 +305,7 @@ impl Item {
         }
         match self.pixi() {
             Some(pixi) => {
-                for plane in &pixi.planes {
+                for plane in pixi.planes.iter() {
                     if let Some(codec_config_depth) = codec_config.depth() {
                         // Check that the depth in pixi matches the codec config.
                         // For derived image items, the codec config comes from the first source
@@ -460,7 +460,7 @@ impl Item {
     }
 
     pub(crate) fn max_extent(&self, sample: &DecodeSample) -> AvifResult<Extent> {
-        if !self.idat.is_empty() {
+        if self.idat.as_ref().is_some_and(|idat| !idat.is_empty()) {
             return Ok(Extent::default());
         }
         if sample.size == 0 {
@@ -747,17 +747,11 @@ pub(crate) fn pixel_format_from_properties(
 
 pub type Items = BTreeMap<u32, Item>;
 
-fn insert_item_if_not_exists(id: u32, items: &mut Items) {
-    if items.contains_key(&id) {
-        return;
-    }
-    items.insert(
+fn get_or_insert_item(id: u32, items: &mut Items) -> &mut Item {
+    items.entry(id).or_insert_with(|| Item {
         id,
-        Item {
-            id,
-            ..Item::default()
-        },
-    );
+        ..Item::default()
+    })
 }
 
 pub(crate) fn construct_items(
@@ -777,9 +771,9 @@ pub(crate) fn construct_items(
             },
         );
     }
+    let mut shared_idat: Option<Arc<Vec<u8>>> = None;
     for iloc in &meta.iloc.items {
-        insert_item_if_not_exists(iloc.item_id, &mut items);
-        let item = items.get_mut(&iloc.item_id).unwrap();
+        let item = get_or_insert_item(iloc.item_id, &mut items);
 
         if !item.extents.is_empty() && multiple_iloc_entries_for_same_item_disallowed {
             return AvifError::bmff_parse_failed("item already has extents");
@@ -787,26 +781,35 @@ pub(crate) fn construct_items(
 
         if iloc.construction_method == 1 {
             if item.extents.is_empty() {
-                item.idat = meta.idat.try_clone()?;
-            } else {
+                if !meta.idat.is_empty() {
+                    if shared_idat.is_none() {
+                        shared_idat = Some(Arc::new(meta.idat.try_clone()?));
+                    }
+                    // Cloning Arc only increments an atomic refcount across idat items.
+                    #[allow(clippy::disallowed_methods)]
+                    let idat_ref = shared_idat.as_ref().map(Arc::clone);
+                    item.idat = idat_ref;
+                }
+            } else if item.idat.is_none() {
                 // This is not the first iloc entry for this item. Make sure that the earlier
                 // entry's extent is also from idat.
-                if item.idat.is_empty() {
-                    return AvifError::bmff_parse_failed(
-                        "multiple iloc entries with different construction_method is not supported",
-                    );
-                }
-            }
-        } else if !item.extents.is_empty() {
-            // This is not the first iloc entry for this item. Make sure that the earlier entry's
-            // extent is also not from idat.
-            if !item.idat.is_empty() {
                 return AvifError::bmff_parse_failed(
                     "multiple iloc entries with different construction_method is not supported",
                 );
             }
+        } else if !item.extents.is_empty() && item.idat.is_some() {
+            // This is not the first iloc entry for this item. Make sure that the earlier entry's
+            // extent is also not from idat.
+            return AvifError::bmff_parse_failed(
+                "multiple iloc entries with different construction_method is not supported",
+            );
         }
 
+        if item.extents.is_empty() {
+            item.extents.try_reserve_vec_exact(iloc.extents.len())?;
+        } else {
+            item.extents.try_reserve_vec(iloc.extents.len())?;
+        }
         for extent in &iloc.extents {
             item.extents.try_push(Extent {
                 offset: checked_add!(iloc.base_offset, extent.offset)?,
@@ -820,13 +823,13 @@ pub(crate) fn construct_items(
         if association.associations.is_empty() {
             continue;
         }
-        if ipma_seen.contains(&association.item_id) {
+        if !ipma_seen.insert(association.item_id) {
             return AvifError::bmff_parse_failed("item has duplicate ipma entry");
         }
-        ipma_seen.insert(association.item_id);
 
-        insert_item_if_not_exists(association.item_id, &mut items);
-        let item = items.get_mut(&association.item_id).unwrap();
+        let item = get_or_insert_item(association.item_id, &mut items);
+        item.properties
+            .try_reserve_vec_exact(association.associations.len())?;
         for (property_index_ref, essential_ref) in &association.associations {
             let property_index: usize = *property_index_ref as usize;
             let essential = *essential_ref;
@@ -879,17 +882,23 @@ pub(crate) fn construct_items(
     }
 
     for reference in &meta.iref {
-        insert_item_if_not_exists(reference.from_item_id, &mut items);
-        let item = items.get_mut(&reference.from_item_id).unwrap();
         match &reference.reference_type.0 {
-            b"thmb" => item.thumbnail_for_id.try_push(reference.to_item_id)?,
-            b"auxl" => item.aux_for_id.try_push(reference.to_item_id)?,
-            b"cdsc" => item.desc_for_id.try_push(reference.to_item_id)?,
-            b"prem" => item.prem_by_id.try_push(reference.to_item_id)?,
+            b"thmb" => get_or_insert_item(reference.from_item_id, &mut items)
+                .thumbnail_for_id
+                .try_push(reference.to_item_id)?,
+            b"auxl" => get_or_insert_item(reference.from_item_id, &mut items)
+                .aux_for_id
+                .try_push(reference.to_item_id)?,
+            b"cdsc" => get_or_insert_item(reference.from_item_id, &mut items)
+                .desc_for_id
+                .try_push(reference.to_item_id)?,
+            b"prem" => get_or_insert_item(reference.from_item_id, &mut items)
+                .prem_by_id
+                .try_push(reference.to_item_id)?,
             b"dimg" => {
                 // derived images refer in the opposite direction.
-                insert_item_if_not_exists(reference.to_item_id, &mut items);
-                let item = items.get_mut(&reference.from_item_id).unwrap();
+                get_or_insert_item(reference.to_item_id, &mut items);
+                let item = get_or_insert_item(reference.from_item_id, &mut items);
                 // Section 8.11.12.1 of ISO/IEC 14496-12:
                 //   The items linked to are then represented by an array of to_item_IDs;
                 //   within a given array, a given value shall occur at most once.
@@ -996,5 +1005,123 @@ mod tests {
         assert_eq!(find_property!(&properties, ImageRotation), Some(&3));
         assert_eq!(find_property!(&properties, ImageMirror), Some(&0));
         assert!(find_property!(&properties, CleanAperture).is_none());
+    }
+
+    #[test]
+    fn construct_items_shares_idat_and_validates_construction_methods() -> AvifResult<()> {
+        let mut meta = MetaBox {
+            idat: vec![1, 2, 3, 4],
+            ..Default::default()
+        };
+        meta.iloc.items = vec![
+            ItemLocationEntry {
+                item_id: 1,
+                construction_method: 1,
+                extents: vec![Extent { offset: 0, size: 2 }],
+                ..Default::default()
+            },
+            ItemLocationEntry {
+                item_id: 2,
+                construction_method: 1,
+                extents: vec![Extent { offset: 2, size: 2 }],
+                ..Default::default()
+            },
+        ];
+        let items = construct_items(&meta, true, true)?;
+        let idat1 = items[&1].idat.as_ref().unwrap();
+        let idat2 = items[&2].idat.as_ref().unwrap();
+        assert!(Arc::ptr_eq(idat1, idat2));
+
+        // Multiple cm=1 entries for the same item succeed when allowed.
+        meta.iloc.items[1].item_id = 1;
+        let items = construct_items(&meta, false, true)?;
+        assert_eq!(items[&1].extents.len(), 2);
+        assert!(items[&1].idat.is_some());
+
+        // Mixed cm=1 then cm=0 and cm=0 then cm=1 both fail.
+        for (first_cm, second_cm) in [(1, 0), (0, 1)] {
+            meta.iloc.items[0].construction_method = first_cm;
+            meta.iloc.items[1].construction_method = second_cm;
+            assert!(matches!(
+                construct_items(&meta, false, true),
+                Err(AvifError::BmffParseFailed(_))
+            ));
+        }
+
+        // Empty idat with cm=1 leaves idat as None and rejects a second cm=1 entry.
+        meta.idat.clear();
+        meta.iloc.items = vec![ItemLocationEntry {
+            item_id: 1,
+            construction_method: 1,
+            extents: vec![Extent { offset: 0, size: 2 }],
+            ..Default::default()
+        }];
+        let items = construct_items(&meta, false, true)?;
+        assert!(items[&1].idat.is_none());
+
+        meta.iloc.items.push(ItemLocationEntry {
+            item_id: 1,
+            construction_method: 1,
+            extents: vec![Extent { offset: 2, size: 2 }],
+            ..Default::default()
+        });
+        assert!(matches!(
+            construct_items(&meta, false, true),
+            Err(AvifError::BmffParseFailed(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn construct_items_rejects_duplicate_ipma() {
+        let mut meta = MetaBox::default();
+        meta.iprp.properties = vec![ItemProperty::ImageRotation(1)];
+        meta.iprp.associations = vec![
+            ItemPropertyAssociation {
+                item_id: 1,
+                associations: vec![(1, false)],
+            },
+            ItemPropertyAssociation {
+                item_id: 1,
+                associations: vec![(1, false)],
+            },
+        ];
+        assert!(matches!(
+            construct_items(&meta, true, true),
+            Err(AvifError::BmffParseFailed(_))
+        ));
+    }
+
+    #[test]
+    fn construct_items_skips_unknown_iref_placeholders() -> AvifResult<()> {
+        let meta = MetaBox {
+            iref: vec![
+                ItemReference {
+                    from_item_id: 10,
+                    to_item_id: 1,
+                    reference_type: b"unkn".into(),
+                    index: 0,
+                },
+                ItemReference {
+                    from_item_id: 2,
+                    to_item_id: 1,
+                    reference_type: b"thmb".into(),
+                    index: 0,
+                },
+                ItemReference {
+                    from_item_id: 3,
+                    to_item_id: 4,
+                    reference_type: b"dimg".into(),
+                    index: 0,
+                },
+            ],
+            ..Default::default()
+        };
+        let items = construct_items(&meta, true, true)?;
+        assert!(!items.contains_key(&10));
+        assert_eq!(items[&2].thumbnail_for_id, vec![1]);
+        assert_eq!(items[&3].source_item_ids, vec![4]);
+        assert!(items.contains_key(&4));
+        Ok(())
     }
 }
