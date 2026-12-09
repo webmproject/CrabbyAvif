@@ -348,15 +348,24 @@ impl Encoder {
     }
 
     pub(crate) fn write_iref(&self, stream: &mut OStream) -> AvifResult<()> {
+        let mut dimg_by_from_id: crate::HashMap<u16, Vec<u16>> = crate::HashMap::default();
+        for dimg_item in &self.items {
+            if let Some(from_id) = dimg_item.dimg_from_id {
+                if let Some(to_ids) = dimg_by_from_id.get_mut(&from_id) {
+                    to_ids.try_push(dimg_item.id)?;
+                } else {
+                    let mut to_ids = Vec::new();
+                    to_ids.try_push(dimg_item.id)?;
+                    dimg_by_from_id
+                        .try_reserve(1)
+                        .map_err(AvifError::map_out_of_memory)?;
+                    dimg_by_from_id.insert(from_id, to_ids);
+                }
+            }
+        }
         let mut box_started = false;
         for item in &self.items {
-            let dimg_item_ids: Vec<_> = self
-                .items
-                .iter()
-                .filter(|dimg_item| dimg_item.dimg_from_id.unwrap_or_default() == item.id)
-                .map(|dimg_item| dimg_item.id)
-                .try_collect()?;
-            if !dimg_item_ids.is_empty() {
+            if let Some(dimg_item_ids) = dimg_by_from_id.get(&item.id) {
                 if !box_started {
                     stream.start_full_box("iref", (0, 0))?;
                     box_started = true;
@@ -366,7 +375,7 @@ impl Encoder {
                 stream.write_u16(item.id)?;
                 // unsigned int(16) reference_count;
                 stream.write_u16(u16_from_usize(dimg_item_ids.len())?)?;
-                for dimg_item_id in dimg_item_ids {
+                for &dimg_item_id in dimg_item_ids {
                     // unsigned int(16) to_item_ID;
                     stream.write_u16(dimg_item_id)?;
                 }
@@ -434,109 +443,85 @@ impl Encoder {
         stream.start_box("ipco")?;
         #[allow(unused_mut)] // Warning when "satofloat" is disabled.
         let mut must_write_extended_pixi = self.settings.must_write_extended_pixi();
-        let mut property_streams = Vec::new();
-        for item in &mut self.items {
-            let mut tmp_metadata;
-            let item_metadata = if item.is_tmap() {
-                &self.alt_image_metadata
-            } else if item.category == Category::Gainmap {
-                &self.gainmap_image_metadata
-            } else {
-                match self.final_recipe.unwrap() {
-                    Recipe::Auto => unreachable!(),
-                    Recipe::None => &self.image_metadata,
-                    Recipe::BitDepthExtension8b8b => {
-                        if item.is_sato() {
-                            // Sample Transform derived image item.
-                            assert_eq!(self.image_metadata.depth, 16);
-                            &self.image_metadata
-                        } else {
-                            // Primary item (most significant bits) or hidden image item (least
-                            // significant bits).
-                            tmp_metadata = self.image_metadata.shallow_clone();
-                            tmp_metadata.depth = 8;
-                            &tmp_metadata
+        let codec_supports_native_alpha_channel =
+            self.settings.codec_supports_native_alpha_channel();
+        {
+            let mut ipco = IpcoWriter::new(stream);
+            for item in &mut self.items {
+                let mut tmp_metadata;
+                let (item_metadata, uses_shared_icc) = if item.is_tmap() {
+                    (&self.alt_image_metadata, false)
+                } else if item.category == Category::Gainmap {
+                    (&self.gainmap_image_metadata, false)
+                } else {
+                    match self.final_recipe.unwrap() {
+                        Recipe::Auto => unreachable!(),
+                        Recipe::None => (&self.image_metadata, true),
+                        Recipe::BitDepthExtension8b8b => {
+                            if item.is_sato() {
+                                // Sample Transform derived image item.
+                                assert_eq!(self.image_metadata.depth, 16);
+                                (&self.image_metadata, true)
+                            } else {
+                                // Primary item (most significant bits) or hidden image item (least
+                                // significant bits).
+                                tmp_metadata = self.image_metadata.shallow_clone();
+                                tmp_metadata.depth = 8;
+                                (&tmp_metadata, false)
+                            }
+                        }
+                        Recipe::BitDepthExtension12b4b
+                        | Recipe::BitDepthExtension12b8bOverlap4b => {
+                            if item.is_sato() {
+                                // Sample Transform derived image item.
+                                assert_eq!(self.image_metadata.depth, 16);
+                                (&self.image_metadata, true)
+                            } else if item.is_sato_least_significant_input {
+                                // Hidden image item (least significant bits).
+                                tmp_metadata = self.image_metadata.shallow_clone();
+                                tmp_metadata.depth = 8;
+                                (&tmp_metadata, false)
+                            } else {
+                                // Primary item (most significant bits).
+                                tmp_metadata = self.image_metadata.shallow_clone();
+                                tmp_metadata.depth = 12;
+                                (&tmp_metadata, false)
+                            }
+                        }
+                        #[cfg(feature = "satofloat")]
+                        Recipe::Float32b => {
+                            if item.is_sato() {
+                                // Sample Transform derived image item.
+                                tmp_metadata = self.image_metadata.try_deep_clone()?; // Keep ICC.
+                                tmp_metadata.depth = 32;
+                                must_write_extended_pixi = true; // To signal floating point format.
+                                (&tmp_metadata, false)
+                            } else if item.hidden_image {
+                                // Any of the two hidden image items (containing 1 lsb of exponent plus
+                                // 11 bits of mantissa, or 12 bits of mantissa).
+                                tmp_metadata = self.image_metadata.shallow_clone();
+                                tmp_metadata.depth = 12;
+                                (&tmp_metadata, false)
+                            } else {
+                                // Primary image item (containing the sign bit and 7 msb of exponent).
+                                // This should be signaled as signed 8-bit integer samples through the
+                                // extended 'pixi' property. However displaying 7 bits of exponent makes
+                                // little sense as a primary image item anyway, so keep them unsigned
+                                // and use a regular 'pixi' for maximum compatibility.
+                                assert_eq!(self.image_metadata.depth, 8);
+                                (&self.image_metadata, true)
+                            }
                         }
                     }
-                    Recipe::BitDepthExtension12b4b | Recipe::BitDepthExtension12b8bOverlap4b => {
-                        if item.is_sato() {
-                            // Sample Transform derived image item.
-                            assert_eq!(self.image_metadata.depth, 16);
-                            &self.image_metadata
-                        } else if item.is_sato_least_significant_input {
-                            // Hidden image item (least significant bits).
-                            tmp_metadata = self.image_metadata.shallow_clone();
-                            tmp_metadata.depth = 8;
-                            &tmp_metadata
-                        } else {
-                            // Primary item (most significant bits).
-                            tmp_metadata = self.image_metadata.shallow_clone();
-                            tmp_metadata.depth = 12;
-                            &tmp_metadata
-                        }
-                    }
-                    #[cfg(feature = "satofloat")]
-                    Recipe::Float32b => {
-                        if item.is_sato() {
-                            // Sample Transform derived image item.
-                            tmp_metadata = self.image_metadata.try_deep_clone()?; // Keep ICC.
-                            tmp_metadata.depth = 32;
-                            must_write_extended_pixi = true; // To signal floating point format.
-                            &tmp_metadata
-                        } else if item.hidden_image {
-                            // Any of the two hidden image items (containing 1 lsb of exponent plus
-                            // 11 bits of mantissa, or 12 bits of mantissa).
-                            tmp_metadata = self.image_metadata.shallow_clone();
-                            tmp_metadata.depth = 12;
-                            &tmp_metadata
-                        } else {
-                            // Primary image item (containing the sign bit and 7 msb of exponent).
-                            // This should be signaled as signed 8-bit integer samples through the
-                            // extended 'pixi' property. However displaying 7 bits of exponent makes
-                            // little sense as a primary image item anyway, so keep them unsigned
-                            // and use a regular 'pixi' for maximum compatibility.
-                            assert_eq!(self.image_metadata.depth, 8);
-                            &self.image_metadata
-                        }
-                    }
-                }
-            };
-            item.get_property_streams(
-                &self.image_metadata,
-                item_metadata,
-                &mut property_streams,
-                must_write_extended_pixi,
-                self.settings.codec_supports_native_alpha_channel(),
-            )?;
-        }
-        // Deduplicate the property streams.
-        let mut property_index_map = Vec::new();
-        let mut last_written_property_index = 0usize;
-        for i in 0..property_streams.len() {
-            let current_data = &property_streams
-                .get(i)
-                .ok_or(AvifError::InvalidArgument)?
-                .data;
-            match property_streams
-                .get(..i)
-                .ok_or(AvifError::InvalidArgument)?
-                .iter()
-                .position(|x| x.data == *current_data)
-            {
-                Some(property_index) => {
-                    // A duplicate stream was already written. Simply store the index of that
-                    // stream.
-                    let mapped_index = *property_index_map
-                        .get(property_index)
-                        .ok_or(AvifError::InvalidArgument)?;
-                    property_index_map.try_push(mapped_index)?;
-                }
-                None => {
-                    // No duplicate streams were found. Write this stream and store its index.
-                    stream.write_slice(current_data)?;
-                    last_written_property_index += 1;
-                    property_index_map.try_push(last_written_property_index)?;
-                }
+                };
+                item.write_properties(
+                    &self.image_metadata,
+                    item_metadata,
+                    uses_shared_icc,
+                    &mut ipco,
+                    must_write_extended_pixi,
+                    codec_supports_native_alpha_channel,
+                )?;
             }
         }
         stream.finish_box()?;
@@ -563,16 +548,11 @@ impl Encoder {
             for &(property_index, essential) in &item.associations {
                 // bit(1) essential;
                 stream.write_bool(essential)?;
-                // property_index_map is 0-indexed whereas the index stored in item.associations is
-                // 1-indexed.
-                let index = *property_index_map
-                    .get(checked_sub!(property_index, 1)?)
-                    .ok_or(AvifError::InvalidArgument)?;
-                if index >= (1 << 7) {
+                if property_index == 0 || property_index >= (1 << 7) {
                     return AvifError::invalid_argument();
                 }
                 // unsigned int(7) property_index;
-                stream.write_bits(index as u32, 7)?;
+                stream.write_bits(property_index as u32, 7)?;
             }
         }
         stream.finish_box()?;
@@ -1218,5 +1198,391 @@ mod tests {
         assert_eq!(offsets[cell_indices[0]], offsets[cell_indices[191]]);
         assert_ne!(offsets[cell_indices[0]], offsets[cell_indices[1]]);
         Ok(())
+    }
+
+    // Dummy encoder so item.codec.is_some() makes write_properties() emit av1C; trait methods
+    // are not called by write_iprp().
+    struct DummyEncoder;
+
+    impl crate::codecs::Encoder for DummyEncoder {
+        fn encode_image(
+            &mut self,
+            _image: &Image,
+            _category: Category,
+            _config: &EncoderConfig,
+            _output_samples: &mut Vec<Sample>,
+        ) -> AvifResult<()> {
+            Ok(())
+        }
+
+        fn finish(&mut self, _output_samples: &mut Vec<Sample>) -> AvifResult<()> {
+            Ok(())
+        }
+
+        fn get_codec_config(
+            &self,
+            _image: &Image,
+            _is_single_image: bool,
+            _is_lossless: bool,
+            _output_samples: &[Sample],
+        ) -> AvifResult<CodecConfiguration> {
+            Ok(CodecConfiguration::Av1(Av1CodecConfiguration::default()))
+        }
+    }
+
+    #[test]
+    fn write_iref_empty() -> AvifResult<()> {
+        let mut encoder = Encoder::default();
+        encoder.items.push(Item {
+            id: 1,
+            item_type: "av01".into(),
+            ..Default::default()
+        });
+        let mut stream = OStream::default();
+        encoder.write_iref(&mut stream)?;
+        assert!(stream.data.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn write_iref_grid_and_references() -> AvifResult<()> {
+        let mut encoder = Encoder::default();
+        // Item 1 acts as both a dimg parent of grid cells 2..=193 and an early child of item 196,
+        // matching real tmap/sato encodes where child items precede their parent item.
+        encoder.items.push(Item {
+            id: 1,
+            item_type: "grid".into(),
+            dimg_from_id: Some(196),
+            ..Default::default()
+        });
+        for id in 2u16..=193 {
+            encoder.items.push(Item {
+                id,
+                item_type: "av01".into(),
+                dimg_from_id: Some(1),
+                ..Default::default()
+            });
+        }
+        encoder.items.push(Item {
+            id: 194,
+            item_type: "av01".into(),
+            iref_type: Some("auxl".into()),
+            iref_to_id: Some(1),
+            ..Default::default()
+        });
+        encoder.items.push(Item {
+            id: 195,
+            item_type: "Exif".into(),
+            iref_type: Some("cdsc".into()),
+            iref_to_id: Some(1),
+            ..Default::default()
+        });
+        encoder.items.push(Item {
+            id: 196,
+            item_type: "tmap".into(),
+            ..Default::default()
+        });
+        encoder.items.push(Item {
+            id: 197,
+            item_type: "av01".into(),
+            dimg_from_id: Some(196),
+            ..Default::default()
+        });
+        encoder.items.push(Item {
+            id: 198,
+            item_type: "av01".into(),
+            dimg_from_id: Some(196),
+            ..Default::default()
+        });
+        encoder.alternative_item_ids = vec![196, 1];
+
+        let mut stream = OStream::default();
+        encoder.write_iref(&mut stream)?;
+
+        let mut reader = IStream::create(&stream.data);
+        let box_size = reader.read_u32()? as usize;
+        assert_eq!(box_size, stream.data.len());
+        assert_eq!(reader.read_fourcc()?, b"iref");
+        assert_eq!(reader.read_version_and_flags()?, (0, 0));
+
+        let mut parsed = Vec::new();
+        while reader.has_bytes_left()? {
+            let entry_size = reader.read_u32()? as usize;
+            let entry_type = reader.read_fourcc()?;
+            let from_id = reader.read_u16()?;
+            let ref_count = reader.read_u16()? as usize;
+            assert_eq!(entry_size, 8 + 4 + ref_count * 2);
+            let mut to_ids = Vec::with_capacity(ref_count);
+            for _ in 0..ref_count {
+                to_ids.push(reader.read_u16()?);
+            }
+            parsed.push((entry_type, from_id, to_ids));
+        }
+
+        assert_eq!(
+            parsed,
+            vec![
+                (FourCC(*b"dimg"), 1, (2u16..=193).collect()),
+                (FourCC(*b"auxl"), 194, vec![1]),
+                (FourCC(*b"cdsc"), 195, vec![196, 1]),
+                (FourCC(*b"dimg"), 196, vec![1, 197, 198]),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn write_iprp_deduplicates_properties() -> AvifResult<()> {
+        let mut encoder = Encoder {
+            final_recipe: Some(Recipe::None),
+            image_metadata: Image {
+                width: 512,
+                height: 512,
+                depth: 8,
+                yuv_format: PixelFormat::Yuv420,
+                icc: vec![1, 2, 3, 4],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        encoder.items.push(Item {
+            id: 1,
+            item_type: "grid".into(),
+            category: Category::Color,
+            grid: Some(Grid {
+                rows: 12,
+                columns: 16,
+                width: 8160,
+                height: 6144,
+            }),
+            ..Default::default()
+        });
+        for id in 2u16..=193 {
+            encoder.items.push(Item {
+                id,
+                item_type: "av01".into(),
+                category: Category::Color,
+                codec: Some(Box::new(DummyEncoder)),
+                codec_configuration: Some(
+                    CodecConfiguration::Av1(Av1CodecConfiguration::default()),
+                ),
+                ..Default::default()
+            });
+        }
+
+        let mut stream = OStream::default();
+        encoder.write_iprp(&mut stream)?;
+
+        let mut reader = IStream::create(&stream.data);
+        let iprp_size = reader.read_u32()? as usize;
+        assert_eq!(iprp_size, stream.data.len());
+        assert_eq!(reader.read_fourcc()?, b"iprp");
+
+        // Parse ipco and verify deduplicated property types, distinguishing payloads, and order.
+        let ipco_size = reader.read_u32()? as usize;
+        assert_eq!(reader.read_fourcc()?, b"ipco");
+        let mut ipco_reader = reader.sub_stream(&BoxSize::FixedSize(ipco_size - 8))?;
+        let mut ipco_entries = Vec::new();
+        while ipco_reader.has_bytes_left()? {
+            let prop_size = ipco_reader.read_u32()? as usize;
+            let prop_type = ipco_reader.read_fourcc()?;
+            let mut prop_reader = ipco_reader.sub_stream(&BoxSize::FixedSize(prop_size - 8))?;
+            let summary = match &prop_type.0 {
+                b"ispe" => {
+                    assert_eq!(prop_reader.read_version_and_flags()?, (0, 0));
+                    let w = prop_reader.read_u32()?;
+                    let h = prop_reader.read_u32()?;
+                    format!("ispe:{w}x{h}")
+                }
+                b"colr" => {
+                    let colour_type = prop_reader.read_fourcc()?;
+                    prop_reader.skip(prop_reader.bytes_left()?)?;
+                    format!("colr:{colour_type}")
+                }
+                _ => {
+                    prop_reader.skip(prop_reader.bytes_left()?)?;
+                    prop_type.to_string()
+                }
+            };
+            ipco_entries.push(summary);
+        }
+        assert_eq!(
+            ipco_entries,
+            vec![
+                "ispe:8160x6144",
+                "pixi",
+                "colr:prof",
+                "colr:nclx",
+                "ispe:512x512",
+                "av1C",
+            ]
+        );
+
+        // Parse ipma and verify all 193 items point to the deduplicated 1-based indices.
+        let ipma_size = reader.read_u32()? as usize;
+        assert_eq!(reader.read_fourcc()?, b"ipma");
+        let mut ipma_reader = reader.sub_stream(&BoxSize::FixedSize(ipma_size - 8))?;
+        assert_eq!(ipma_reader.read_version_and_flags()?, (0, 0));
+        assert_eq!(ipma_reader.read_u32()?, 193);
+
+        for expected_id in 1u16..=193 {
+            assert_eq!(ipma_reader.read_u16()?, expected_id);
+            let assoc_count = ipma_reader.read_u8()? as usize;
+            let mut assocs = Vec::with_capacity(assoc_count);
+            for _ in 0..assoc_count {
+                let byte = ipma_reader.read_u8()?;
+                assocs.push((byte & 0x7f, (byte & 0x80) != 0));
+            }
+            if expected_id == 1 {
+                assert_eq!(assocs, vec![(1, false), (2, false), (3, false), (4, false)]);
+            } else {
+                assert_eq!(
+                    assocs,
+                    vec![(5, false), (2, false), (6, true), (3, false), (4, false)]
+                );
+            }
+        }
+        assert!(!ipma_reader.has_bytes_left()?);
+        assert!(!reader.has_bytes_left()?);
+        Ok(())
+    }
+
+    #[test]
+    fn write_iprp_deduplicates_many_distinct_properties() -> AvifResult<()> {
+        let mut encoder = Encoder {
+            final_recipe: Some(Recipe::None),
+            image_metadata: Image {
+                width: 512,
+                height: 512,
+                depth: 8,
+                yuv_format: PixelFormat::Yuv420,
+                icc: vec![0x5a; 4096],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        encoder.items.push(Item {
+            id: 1,
+            item_type: "grid".into(),
+            category: Category::Color,
+            grid: Some(Grid {
+                rows: 12,
+                columns: 16,
+                width: 8160,
+                height: 6144,
+            }),
+            ..Default::default()
+        });
+        // 192 cells cycling across 100 distinct av1C configs exercises the hash-table transition
+        // past the linear-scan threshold (12) plus shared-ICC caching.
+        for c in 0u16..192 {
+            let k = c % 100;
+            let av1c = Av1CodecConfiguration {
+                seq_profile: ((k >> 5) & 7) as u8,
+                seq_level_idx0: (k & 31) as u8,
+                seq_tier0: ((k >> 8) & 1) as u8,
+                chroma_subsampling_x: 1,
+                chroma_subsampling_y: 1,
+                ..Default::default()
+            };
+            encoder.items.push(Item {
+                id: c + 2,
+                item_type: "av01".into(),
+                category: Category::Color,
+                codec: Some(Box::new(DummyEncoder)),
+                codec_configuration: Some(CodecConfiguration::Av1(av1c)),
+                ..Default::default()
+            });
+        }
+
+        let mut stream = OStream::default();
+        encoder.write_iprp(&mut stream)?;
+
+        let mut reader = IStream::create(&stream.data);
+        let iprp_size = reader.read_u32()? as usize;
+        assert_eq!(iprp_size, stream.data.len());
+        assert_eq!(reader.read_fourcc()?, b"iprp");
+
+        // ipco should contain 5 shared entries (grid ispe, pixi, colr:prof, colr:nclx, cell ispe)
+        // plus 100 distinct av1C entries = 105 unique entries total.
+        let ipco_size = reader.read_u32()? as usize;
+        assert_eq!(reader.read_fourcc()?, b"ipco");
+        let mut ipco_reader = reader.sub_stream(&BoxSize::FixedSize(ipco_size - 8))?;
+        let mut ipco_count = 0usize;
+        while ipco_reader.has_bytes_left()? {
+            let prop_size = ipco_reader.read_u32()? as usize;
+            let _prop_type = ipco_reader.read_fourcc()?;
+            ipco_reader.skip(prop_size - 8)?;
+            ipco_count += 1;
+        }
+        assert_eq!(ipco_count, 105);
+
+        let ipma_size = reader.read_u32()? as usize;
+        assert_eq!(reader.read_fourcc()?, b"ipma");
+        let mut ipma_reader = reader.sub_stream(&BoxSize::FixedSize(ipma_size - 8))?;
+        assert_eq!(ipma_reader.read_version_and_flags()?, (0, 0));
+        assert_eq!(ipma_reader.read_u32()?, 193);
+
+        for expected_id in 1u16..=193 {
+            assert_eq!(ipma_reader.read_u16()?, expected_id);
+            let assoc_count = ipma_reader.read_u8()? as usize;
+            let mut assocs = Vec::with_capacity(assoc_count);
+            for _ in 0..assoc_count {
+                let byte = ipma_reader.read_u8()?;
+                assocs.push((byte & 0x7f, (byte & 0x80) != 0));
+            }
+            if expected_id == 1 {
+                assert_eq!(assocs, vec![(1, false), (2, false), (3, false), (4, false)]);
+            } else {
+                let av1c_index = (6 + ((expected_id - 2) % 100)) as u8;
+                assert_eq!(
+                    assocs,
+                    vec![
+                        (5, false),
+                        (2, false),
+                        (av1c_index, true),
+                        (3, false),
+                        (4, false),
+                    ]
+                );
+            }
+        }
+        assert!(!ipma_reader.has_bytes_left()?);
+        assert!(!reader.has_bytes_left()?);
+        Ok(())
+    }
+
+    #[test_case(125 => Ok(()))]
+    #[test_case(126 => Err(AvifError::InvalidArgument))]
+    fn write_iprp_property_index_limit(grid_count: u16) -> AvifResult<()> {
+        let mut encoder = Encoder {
+            final_recipe: Some(Recipe::None),
+            image_metadata: Image {
+                width: 64,
+                height: 64,
+                depth: 8,
+                yuv_format: PixelFormat::Yuv420,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Each grid item emits a unique ispe (width = id), plus shared pixi and nclx properties,
+        // yielding `grid_count + 2` unique ipco entries (127 max for 7-bit ipma; 128 rejected).
+        for id in 1u16..=grid_count {
+            encoder.items.push(Item {
+                id,
+                item_type: "grid".into(),
+                category: Category::Color,
+                grid: Some(Grid {
+                    rows: 1,
+                    columns: 1,
+                    width: id as u32,
+                    height: 64,
+                }),
+                ..Default::default()
+            });
+        }
+        let mut stream = OStream::default();
+        encoder.write_iprp(&mut stream)
     }
 }

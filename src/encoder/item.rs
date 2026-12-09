@@ -17,6 +17,169 @@ use crate::internal_utils::stream::*;
 use crate::utils::clap::CleanAperture;
 use crate::utils::pixels::ChannelIdc;
 use crate::*;
+use std::hash::BuildHasher;
+
+const MAX_IPMA_PROPERTY_INDEX: usize = (1 << 7) - 1;
+const IPCO_LINEAR_SCAN_LIMIT: usize = 12;
+const IPCO_HASH_TABLE_SIZE: usize = 256;
+const IPCO_HASH_TABLE_MASK: usize = IPCO_HASH_TABLE_SIZE - 1;
+
+// Deduplicates `ipco` item properties in a single pass directly inside the output `OStream`.
+// Unique properties stay in place; duplicate properties rewind `stream` via `truncate()`.
+// Uses a stack-resident span array + lazy 256-slot open-addressed index table (load factor <= 0.5
+// given the 7-bit `ipma` cap of 127 unique properties) so no temporary `OStream`s or heap hash
+// maps are allocated.
+pub(crate) struct IpcoWriter<'a> {
+    stream: &'a mut OStream,
+    ranges: [(usize, usize); MAX_IPMA_PROPERTY_INDEX],
+    count: usize,
+    // 1-based index into `ranges` (0 = empty). Populated lazily once `count` exceeds
+    // `IPCO_LINEAR_SCAN_LIMIT`.
+    table: [u8; IPCO_HASH_TABLE_SIZE],
+    table_populated: bool,
+    // Cached 1-based property index for `&Encoder::image_metadata.icc` so multi-cell grids do not
+    // serialize and compare the shared ICC profile once per item.
+    shared_icc_index: Option<u8>,
+}
+
+impl<'a> IpcoWriter<'a> {
+    pub(crate) fn new(stream: &'a mut OStream) -> Self {
+        Self {
+            stream,
+            ranges: [(0, 0); MAX_IPMA_PROPERTY_INDEX],
+            count: 0,
+            table: [0; IPCO_HASH_TABLE_SIZE],
+            table_populated: false,
+            shared_icc_index: None,
+        }
+    }
+
+    #[inline]
+    fn hash_bytes(bytes: &[u8]) -> usize {
+        NonRandomHasherState.hash_one(bytes) as usize
+    }
+
+    fn populate_table(&mut self) -> AvifResult<()> {
+        for i in 0..self.count {
+            let &(start, end) = self.ranges.get(i).ok_or(AvifError::InvalidArgument)?;
+            let slice = self
+                .stream
+                .data
+                .get(start..end)
+                .ok_or(AvifError::InvalidArgument)?;
+            let mut slot = Self::hash_bytes(slice) & IPCO_HASH_TABLE_MASK;
+            let mut inserted = false;
+            for _ in 0..IPCO_HASH_TABLE_SIZE {
+                let cell = self.table.get_mut(slot).ok_or(AvifError::InvalidArgument)?;
+                if *cell == 0 {
+                    *cell = (i + 1) as u8;
+                    inserted = true;
+                    break;
+                }
+                slot = (slot + 1) & IPCO_HASH_TABLE_MASK;
+            }
+            if !inserted {
+                return AvifError::invalid_argument();
+            }
+        }
+        self.table_populated = true;
+        Ok(())
+    }
+
+    pub(crate) fn write_property<F>(&mut self, write_fn: F) -> AvifResult<u8>
+    where
+        F: FnOnce(&mut OStream) -> AvifResult<()>,
+    {
+        let start = self.stream.offset();
+        write_fn(self.stream)?;
+        let end = self.stream.offset();
+        let prop_len = checked_sub!(end, start)?;
+
+        if !self.table_populated {
+            let prop = self
+                .stream
+                .data
+                .get(start..end)
+                .ok_or(AvifError::InvalidArgument)?;
+            for i in 0..self.count {
+                let &(s, e) = self.ranges.get(i).ok_or(AvifError::InvalidArgument)?;
+                if checked_sub!(e, s)? == prop_len && self.stream.data.get(s..e) == Some(prop) {
+                    self.stream.truncate(start);
+                    return Ok((i + 1) as u8);
+                }
+            }
+            if self.count >= MAX_IPMA_PROPERTY_INDEX {
+                self.stream.truncate(start);
+                return AvifError::invalid_argument();
+            }
+            let range_slot = self
+                .ranges
+                .get_mut(self.count)
+                .ok_or(AvifError::InvalidArgument)?;
+            *range_slot = (start, end);
+            self.count += 1;
+            if self.count > IPCO_LINEAR_SCAN_LIMIT {
+                self.populate_table()?;
+            }
+            return Ok(self.count as u8);
+        }
+
+        let prop = self
+            .stream
+            .data
+            .get(start..end)
+            .ok_or(AvifError::InvalidArgument)?;
+        let mut slot = Self::hash_bytes(prop) & IPCO_HASH_TABLE_MASK;
+        for _ in 0..IPCO_HASH_TABLE_SIZE {
+            let entry = *self.table.get(slot).ok_or(AvifError::InvalidArgument)? as usize;
+            if entry == 0 {
+                if self.count >= MAX_IPMA_PROPERTY_INDEX {
+                    self.stream.truncate(start);
+                    return AvifError::invalid_argument();
+                }
+                let range_slot = self
+                    .ranges
+                    .get_mut(self.count)
+                    .ok_or(AvifError::InvalidArgument)?;
+                *range_slot = (start, end);
+                self.count += 1;
+                let cell = self.table.get_mut(slot).ok_or(AvifError::InvalidArgument)?;
+                *cell = self.count as u8;
+                return Ok(self.count as u8);
+            }
+            let &(s, e) = self
+                .ranges
+                .get(checked_sub!(entry, 1)?)
+                .ok_or(AvifError::InvalidArgument)?;
+            if checked_sub!(e, s)? == prop_len && self.stream.data.get(s..e) == Some(prop) {
+                self.stream.truncate(start);
+                return Ok(entry as u8);
+            }
+            slot = (slot + 1) & IPCO_HASH_TABLE_MASK;
+        }
+        self.stream.truncate(start);
+        AvifError::invalid_argument()
+    }
+
+    pub(crate) fn write_shared_icc<F>(
+        &mut self,
+        uses_shared_icc: bool,
+        write_fn: F,
+    ) -> AvifResult<u8>
+    where
+        F: FnOnce(&mut OStream) -> AvifResult<()>,
+    {
+        if uses_shared_icc {
+            if let Some(index) = self.shared_icc_index {
+                return Ok(index);
+            }
+            let index = self.write_property(write_fn)?;
+            self.shared_icc_index = Some(index);
+            return Ok(index);
+        }
+        self.write_property(write_fn)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Item {
@@ -39,8 +202,8 @@ pub(crate) struct Item {
     pub iref_type: Option<String>,
     pub grid: Option<Grid>,
     pub associations: Vec<(
-        usize, // 1-based property_index
-        bool,  // essential
+        u8,   // 1-based deduplicated ipco property_index (1..=127)
+        bool, // essential
     )>,
     pub extra_layer_count: u32,
     pub dimg_from_id: Option<u16>, // If some, then make an iref from dimg_from_id to this id.
@@ -424,32 +587,30 @@ impl Item {
 
     fn write_transformative_properties(
         &mut self,
-        streams: &mut Vec<OStream>,
+        ipco: &mut IpcoWriter<'_>,
         metadata: &Image,
     ) -> AvifResult<()> {
         if let Some(clap) = metadata.clap {
-            streams.try_push(OStream::default())?;
-            self.write_clap(streams.last_mut().unwrap(), &clap)?;
-            self.associations.try_push((streams.len(), true))?;
+            let index = ipco.write_property(|s| self.write_clap(s, &clap))?;
+            self.associations.try_push((index, true))?;
         }
         if let Some(angle) = metadata.irot_angle {
-            streams.try_push(OStream::default())?;
-            self.write_irot(streams.last_mut().unwrap(), angle)?;
-            self.associations.try_push((streams.len(), true))?;
+            let index = ipco.write_property(|s| self.write_irot(s, angle))?;
+            self.associations.try_push((index, true))?;
         }
         if let Some(axis) = metadata.imir_axis {
-            streams.try_push(OStream::default())?;
-            self.write_imir(streams.last_mut().unwrap(), axis)?;
-            self.associations.try_push((streams.len(), true))?;
+            let index = ipco.write_property(|s| self.write_imir(s, axis))?;
+            self.associations.try_push((index, true))?;
         }
         Ok(())
     }
 
-    pub(crate) fn get_property_streams(
+    pub(crate) fn write_properties(
         &mut self,
         image_metadata: &Image,
         item_metadata: &Image,
-        streams: &mut Vec<OStream>,
+        uses_shared_icc: bool,
+        ipco: &mut IpcoWriter<'_>,
         force_write_extended_pixi: bool,
         codec_supports_native_alpha_channel: bool,
     ) -> AvifResult<()> {
@@ -457,34 +618,32 @@ impl Item {
             return Ok(());
         }
 
-        streams.try_push(OStream::default())?;
-        self.write_ispe(streams.last_mut().unwrap(), item_metadata)?;
-        self.associations.try_push((streams.len(), false))?;
+        let index = ipco.write_property(|s| self.write_ispe(s, item_metadata))?;
+        self.associations.try_push((index, false))?;
 
         // TODO: check for is_tmap and alt_plane_depth.
-        streams.try_push(OStream::default())?;
-        self.write_pixi(
-            streams.last_mut().unwrap(),
-            item_metadata,
-            force_write_extended_pixi,
-            codec_supports_native_alpha_channel,
-        )?;
-        self.associations.try_push((streams.len(), false))?;
+        let index = ipco.write_property(|s| {
+            self.write_pixi(
+                s,
+                item_metadata,
+                force_write_extended_pixi,
+                codec_supports_native_alpha_channel,
+            )
+        })?;
+        self.associations.try_push((index, false))?;
 
         let force_write_alpi = force_write_extended_pixi; // Assumed.
         if codec_supports_native_alpha_channel
             && item_metadata.alpha_present
             && (item_metadata.alpha_premultiplied || force_write_alpi)
         {
-            streams.try_push(OStream::default())?;
-            self.write_alpi(streams.last_mut().unwrap(), item_metadata)?;
-            self.associations.try_push((streams.len(), false))?;
+            let index = ipco.write_property(|s| self.write_alpi(s, item_metadata))?;
+            self.associations.try_push((index, false))?;
         }
 
         if self.codec.is_some() {
-            streams.try_push(OStream::default())?;
-            self.write_codec_config_box(streams.last_mut().unwrap())?;
-            self.associations.try_push((streams.len(), true))?;
+            let index = ipco.write_property(|s| self.write_codec_config_box(s))?;
+            self.associations.try_push((index, true))?;
         }
 
         match self.category {
@@ -494,38 +653,32 @@ impl Item {
                 // Category::Color.
                 // Note a derived 'grid' or 'sato' item can have any category.
                 if !item_metadata.icc.is_empty() {
-                    streams.try_push(OStream::default())?;
-                    self.write_icc(streams.last_mut().unwrap(), item_metadata)?;
-                    self.associations.try_push((streams.len(), false))?;
+                    let index = ipco
+                        .write_shared_icc(uses_shared_icc, |s| self.write_icc(s, item_metadata))?;
+                    self.associations.try_push((index, false))?;
                 }
-                streams.try_push(OStream::default())?;
-                self.write_nclx(streams.last_mut().unwrap(), item_metadata)?;
-                self.associations.try_push((streams.len(), false))?;
+                let index = ipco.write_property(|s| self.write_nclx(s, item_metadata))?;
+                self.associations.try_push((index, false))?;
                 if let Some(pasp) = item_metadata.pasp {
-                    streams.try_push(OStream::default())?;
-                    self.write_pasp(streams.last_mut().unwrap(), &pasp)?;
-                    self.associations.try_push((streams.len(), false))?;
+                    let index = ipco.write_property(|s| self.write_pasp(s, &pasp))?;
+                    self.associations.try_push((index, false))?;
                 }
                 // HDR properties.
                 if let Some(clli) = item_metadata.clli {
-                    streams.try_push(OStream::default())?;
-                    self.write_clli(streams.last_mut().unwrap(), &clli)?;
-                    self.associations.try_push((streams.len(), false))?;
+                    let index = ipco.write_property(|s| self.write_clli(s, &clli))?;
+                    self.associations.try_push((index, false))?;
                 }
             }
             Category::Alpha => {
-                streams.try_push(OStream::default())?;
-                self.write_auxC(streams.last_mut().unwrap())?;
-                self.associations.try_push((streams.len(), false))?;
+                let index = ipco.write_property(|s| self.write_auxC(s))?;
+                self.associations.try_push((index, false))?;
             }
             Category::Gainmap => {
-                streams.try_push(OStream::default())?;
-                self.write_nclx(streams.last_mut().unwrap(), item_metadata)?;
-                self.associations.try_push((streams.len(), false))?;
+                let index = ipco.write_property(|s| self.write_nclx(s, item_metadata))?;
+                self.associations.try_push((index, false))?;
                 if let Some(pasp) = image_metadata.pasp {
-                    streams.try_push(OStream::default())?;
-                    self.write_pasp(streams.last_mut().unwrap(), &pasp)?;
-                    self.associations.try_push((streams.len(), false))?;
+                    let index = ipco.write_property(|s| self.write_pasp(s, &pasp))?;
+                    self.associations.try_push((index, false))?;
                 }
                 if item_metadata.pasp.is_some() {
                     return AvifError::unknown_error(
@@ -535,9 +688,8 @@ impl Item {
             }
         }
         if self.extra_layer_count > 0 {
-            streams.try_push(OStream::default())?;
-            self.write_a1lx(streams.last_mut().unwrap())?;
-            self.associations.try_push((streams.len(), false))?;
+            let index = ipco.write_property(|s| self.write_a1lx(s))?;
+            self.associations.try_push((index, false))?;
             // We don't write 'lsel' property since many decoders do not support it and will reject
             // the image, see https://github.com/AOMediaCodec/libavif/pull/2429
         }
@@ -549,7 +701,7 @@ impl Item {
         //   any other properties in the sequence associating properties with an item.
         match self.category {
             Category::Color | Category::Alpha => {
-                self.write_transformative_properties(streams, item_metadata)?;
+                self.write_transformative_properties(ipco, item_metadata)?;
             }
             Category::Gainmap => {
                 if item_metadata.clap.is_some()
@@ -560,7 +712,7 @@ impl Item {
                         "transformative properties must be associated with the base image",
                     );
                 }
-                self.write_transformative_properties(streams, image_metadata)?;
+                self.write_transformative_properties(ipco, image_metadata)?;
             }
         }
         Ok(())

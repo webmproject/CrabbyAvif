@@ -442,6 +442,11 @@ impl<const LITTLE_ENDIAN: bool> OStreamImpl<LITTLE_ENDIAN> {
         self.data.len()
     }
 
+    pub(crate) fn truncate(&mut self, offset: usize) {
+        assert_eq!(self.num_bits, 0);
+        self.data.truncate(offset);
+    }
+
     pub(crate) fn try_reserve(&mut self, size: usize) -> AvifResult<()> {
         self.data.try_reserve_vec(size)
     }
