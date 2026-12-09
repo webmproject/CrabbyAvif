@@ -305,28 +305,55 @@ impl Tile {
             .as_ref()
             .ok_or(AvifError::BmffParseFailed("missing sample table".into()))?;
 
-        if let Some(limit) = image_count_limit {
-            let mut limit = limit.get();
-            for (chunk_index, _chunk_offset) in sample_table.chunk_offsets.iter().enumerate() {
-                // Figure out how many samples are in this chunk.
-                let sample_count = sample_table.get_sample_count_of_chunk(chunk_index as u32);
-                if sample_count == 0 {
-                    return AvifError::bmff_parse_failed("chunk with 0 samples found");
-                }
-                if sample_count > limit {
-                    return AvifError::bmff_parse_failed("exceeded image_count_limit");
-                }
-                limit -= sample_count;
-            }
-        }
-
-        let mut sample_size_index: usize = 0;
-        for (chunk_index, chunk_offset) in sample_table.chunk_offsets.iter().enumerate() {
-            // Figure out how many samples are in this chunk.
-            let sample_count = sample_table.get_sample_count_of_chunk(chunk_index as u32);
+        let mut total_samples: usize = 0;
+        let mut stsc_cursor = 0usize;
+        let max_image_count = match image_count_limit {
+            Some(limit) => Some(usize_from_u32(limit.get())?),
+            None => None,
+        };
+        for chunk_index in 0..sample_table.chunk_offsets.len() {
+            let sample_count = SampleTable::next_chunk_sample_count(
+                &sample_table.sample_to_chunk,
+                &mut stsc_cursor,
+                chunk_index,
+            );
             if sample_count == 0 {
                 return AvifError::bmff_parse_failed("chunk with 0 samples found");
             }
+            total_samples = checked_add!(total_samples, usize_from_u32(sample_count)?)?;
+            if let Some(limit) = max_image_count {
+                if total_samples > limit {
+                    return AvifError::bmff_parse_failed("exceeded image_count_limit");
+                }
+            }
+        }
+        // Cap upfront preallocation at ~1.5 MiB; `try_push` grows further if needed.
+        const MAX_SAMPLE_PREALLOC: usize = 65_536;
+        let reserve_samples = match &sample_table.sample_size {
+            SampleSize::Sizes(sizes) => total_samples.min(sizes.len()),
+            SampleSize::FixedSize(fixed_size) if *fixed_size > 0 && size_hint != 0 => {
+                let max_fit =
+                    usize::try_from(size_hint / u64::from(*fixed_size)).unwrap_or(usize::MAX);
+                total_samples.min(max_fit)
+            }
+            SampleSize::FixedSize(fixed_size) if *fixed_size > 0 => {
+                total_samples.min(sample_table.chunk_offsets.len())
+            }
+            SampleSize::FixedSize(_) => 0,
+        }
+        .min(MAX_SAMPLE_PREALLOC);
+        if reserve_samples > 0 {
+            tile.input.samples.try_reserve_vec_exact(reserve_samples)?;
+        }
+
+        let mut sample_size_index: usize = 0;
+        let mut stsc_cursor = 0usize;
+        for (chunk_index, chunk_offset) in sample_table.chunk_offsets.iter().enumerate() {
+            let sample_count = SampleTable::next_chunk_sample_count(
+                &sample_table.sample_to_chunk,
+                &mut stsc_cursor,
+                chunk_index,
+            );
 
             let mut sample_offset = *chunk_offset;
             for _ in 0..sample_count {
@@ -1511,6 +1538,140 @@ mod tests {
                 },
             ),
             Err(AvifError::InvalidImageGrid(_))
+        ));
+        Ok(())
+    }
+
+    fn track_with_sample_table(sample_table: SampleTable) -> Track {
+        Track {
+            id: 1,
+            width: 4,
+            height: 4,
+            sample_table: Some(SampleTable {
+                sample_descriptions: vec![SampleDescription {
+                    format: FourCC(*b"av01"),
+                    properties: vec![ItemProperty::CodecConfiguration(CodecConfiguration::Av1(
+                        Av1CodecConfiguration::default(),
+                    ))],
+                }],
+                ..sample_table
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn create_from_track_fixed_size_and_limits() -> AvifResult<()> {
+        // Inflated samples_per_chunk with FixedSize and small size_hint must fail with
+        // BmffParseFailed (not OutOfMemory), even with image_count_limit = None.
+        let inflated_fixed = track_with_sample_table(SampleTable {
+            chunk_offsets: vec![0],
+            sample_to_chunk: vec![SampleToChunk {
+                first_chunk: 1,
+                samples_per_chunk: u32::MAX,
+                sample_description_index: 1,
+            }],
+            sample_size: SampleSize::FixedSize(100),
+            ..Default::default()
+        });
+        assert!(matches!(
+            Tile::create_from_track(&inflated_fixed, None, 64, DecodingItem::COLOR),
+            Err(AvifError::BmffParseFailed(_))
+        ));
+
+        // Streaming IO (size_hint == 0) with FixedSize(0) and image_count_limit checks limit.
+        let zero_fixed_limited = track_with_sample_table(SampleTable {
+            chunk_offsets: vec![0],
+            sample_to_chunk: vec![SampleToChunk {
+                first_chunk: 1,
+                samples_per_chunk: u32::MAX,
+                sample_description_index: 1,
+            }],
+            sample_size: SampleSize::FixedSize(0),
+            ..Default::default()
+        });
+        assert!(matches!(
+            Tile::create_from_track(
+                &zero_fixed_limited,
+                NonZero::new(100),
+                0,
+                DecodingItem::COLOR
+            ),
+            Err(AvifError::BmffParseFailed(_))
+        ));
+
+        // Small-count FixedSize(0) with size_hint > 0 exercises the zero-prealloc arm directly.
+        let zero_fixed_small = track_with_sample_table(SampleTable {
+            chunk_offsets: vec![0],
+            sample_to_chunk: vec![SampleToChunk {
+                first_chunk: 1,
+                samples_per_chunk: 2,
+                sample_description_index: 1,
+            }],
+            sample_size: SampleSize::FixedSize(0),
+            ..Default::default()
+        });
+        let tile = Tile::create_from_track(&zero_fixed_small, None, 64, DecodingItem::COLOR)?;
+        assert_eq!(tile.input.samples.len(), 2);
+
+        // Small-count streaming IO (size_hint == 0) with FixedSize(> 0) exercises the
+        // chunk_offsets-bounded prealloc arm directly.
+        let streaming_fixed_small = track_with_sample_table(SampleTable {
+            chunk_offsets: vec![0],
+            sample_to_chunk: vec![SampleToChunk {
+                first_chunk: 1,
+                samples_per_chunk: 2,
+                sample_description_index: 1,
+            }],
+            sample_size: SampleSize::FixedSize(10),
+            ..Default::default()
+        });
+        let tile = Tile::create_from_track(&streaming_fixed_small, None, 0, DecodingItem::COLOR)?;
+        assert_eq!(tile.input.samples.len(), 2);
+
+        // Valid FixedSize track within size_hint and exact image_count_limit succeeds.
+        let valid_fixed = track_with_sample_table(SampleTable {
+            chunk_offsets: vec![0],
+            sample_to_chunk: vec![SampleToChunk {
+                first_chunk: 1,
+                samples_per_chunk: 3,
+                sample_description_index: 1,
+            }],
+            sample_size: SampleSize::FixedSize(10),
+            ..Default::default()
+        });
+        let tile = Tile::create_from_track(&valid_fixed, NonZero::new(3), 35, DecodingItem::COLOR)?;
+        assert_eq!(tile.input.samples.len(), 3);
+        assert!(matches!(
+            Tile::create_from_track(&valid_fixed, NonZero::new(2), 35, DecodingItem::COLOR),
+            Err(AvifError::BmffParseFailed(_))
+        ));
+
+        // SampleSize::Sizes shorter than total_samples fails cleanly without OOM.
+        let short_sizes = track_with_sample_table(SampleTable {
+            chunk_offsets: vec![0],
+            sample_to_chunk: vec![SampleToChunk {
+                first_chunk: 1,
+                samples_per_chunk: u32::MAX,
+                sample_description_index: 1,
+            }],
+            sample_size: SampleSize::Sizes(vec![10, 20]),
+            ..Default::default()
+        });
+        assert!(matches!(
+            Tile::create_from_track(&short_sizes, None, 100, DecodingItem::COLOR),
+            Err(AvifError::BmffParseFailed(_))
+        ));
+
+        // Empty sample_to_chunk reports 0-sample chunk failure.
+        let empty_stsc = track_with_sample_table(SampleTable {
+            chunk_offsets: vec![0],
+            sample_size: SampleSize::Sizes(vec![10]),
+            ..Default::default()
+        });
+        assert!(matches!(
+            Tile::create_from_track(&empty_stsc, None, 100, DecodingItem::COLOR),
+            Err(AvifError::BmffParseFailed(_))
         ));
         Ok(())
     }

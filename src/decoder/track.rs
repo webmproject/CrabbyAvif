@@ -112,20 +112,15 @@ impl Track {
     }
 
     pub(crate) fn image_timing(&self, image_index: u32) -> AvifResult<ImageTiming> {
-        let sample_table = self.sample_table.unwrap_ref();
+        let sample_table = self.sample_table.as_ref().ok_or(AvifError::NoContent)?;
+        let (pts_in_timescales, duration_in_timescales) =
+            sample_table.image_timing_values(image_index)?;
         let mut image_timing = ImageTiming {
             timescale: self.media_timescale as u64,
-            pts_in_timescales: 0,
+            pts_in_timescales,
+            duration_in_timescales,
             ..ImageTiming::default()
         };
-        for i in 0..image_index as usize {
-            checked_incr!(
-                image_timing.pts_in_timescales,
-                sample_table.image_delta(i)? as u64
-            );
-        }
-        image_timing.duration_in_timescales =
-            sample_table.image_delta(image_index as usize)? as u64;
         if image_timing.timescale > 0 {
             image_timing.pts =
                 image_timing.pts_in_timescales as f64 / image_timing.timescale as f64;
@@ -203,14 +198,27 @@ impl SampleTable {
             .any(|x| x.is_supported_format())
     }
 
-    // returns the number of samples in the chunk.
-    pub(crate) fn get_sample_count_of_chunk(&self, chunk_index: u32) -> u32 {
-        for entry in self.sample_to_chunk.iter().rev() {
-            if entry.first_chunk <= chunk_index + 1 {
-                return entry.samples_per_chunk;
+    // Returns the number of samples in `chunk_index` while advancing a monotonic `cursor`.
+    pub(crate) fn next_chunk_sample_count(
+        sample_to_chunk: &[SampleToChunk],
+        cursor: &mut usize,
+        chunk_index: usize,
+    ) -> u32 {
+        let one_based = (chunk_index as u64).saturating_add(1);
+        while let Some(next) = cursor
+            .checked_add(1)
+            .and_then(|next_idx| sample_to_chunk.get(next_idx))
+        {
+            if u64::from(next.first_chunk) <= one_based {
+                *cursor += 1;
+            } else {
+                break;
             }
         }
-        0
+        match sample_to_chunk.get(*cursor) {
+            Some(entry) if u64::from(entry.first_chunk) <= one_based => entry.samples_per_chunk,
+            _ => 0,
+        }
     }
 
     pub(crate) fn get_properties(&self) -> Option<&Vec<ItemProperty>> {
@@ -235,15 +243,34 @@ impl SampleTable {
         })
     }
 
-    pub(crate) fn image_delta(&self, index: usize) -> AvifResult<u32> {
-        let mut max_index: u32 = 0;
-        for (i, time_to_sample) in self.time_to_sample.iter().enumerate() {
-            checked_incr!(max_index, time_to_sample.sample_count);
-            if index < max_index as usize || i == self.time_to_sample.len() - 1 {
-                return Ok(time_to_sample.sample_delta);
-            }
+    // Computes `(pts_in_timescales, duration_in_timescales)` directly from `time_to_sample` runs
+    // in O(time_to_sample.len()) instead of summing per-frame deltas in O(image_index * len).
+    pub(crate) fn image_timing_values(&self, image_index: u32) -> AvifResult<(u64, u64)> {
+        if self.time_to_sample.is_empty() {
+            return Ok((u64::from(image_index), 1));
         }
-        Ok(1)
+        let mut pts: u64 = 0;
+        let mut remaining = u64::from(image_index);
+        let mut max_index: u32 = 0;
+        let last_idx = self.time_to_sample.len() - 1;
+        for (i, tts) in self.time_to_sample.iter().enumerate() {
+            checked_incr!(max_index, tts.sample_count);
+            let count = u64::from(tts.sample_count);
+            let delta = u64::from(tts.sample_delta);
+            if remaining < count || i == last_idx {
+                let add = remaining
+                    .checked_mul(delta)
+                    .ok_or_else(|| AvifError::BmffParseFailed("pts overflow".into()))?;
+                checked_incr!(pts, add);
+                return Ok((pts, delta));
+            }
+            let add = count
+                .checked_mul(delta)
+                .ok_or_else(|| AvifError::BmffParseFailed("pts overflow".into()))?;
+            checked_incr!(pts, add);
+            remaining -= count;
+        }
+        Ok((pts, 1))
     }
 }
 
@@ -256,4 +283,229 @@ pub struct ImageTiming {
     pub pts_in_timescales: u64,
     pub duration: f64,
     pub duration_in_timescales: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linear_image_delta(table: &SampleTable, index: usize) -> AvifResult<u32> {
+        let mut max_index: u32 = 0;
+        for (i, tts) in table.time_to_sample.iter().enumerate() {
+            checked_incr!(max_index, tts.sample_count);
+            if index < max_index as usize || i == table.time_to_sample.len() - 1 {
+                return Ok(tts.sample_delta);
+            }
+        }
+        Ok(1)
+    }
+
+    fn reverse_scan_sample_count_of_chunk(table: &SampleTable, chunk_index: u32) -> u32 {
+        for entry in table.sample_to_chunk.iter().rev() {
+            if entry.first_chunk <= chunk_index + 1 {
+                return entry.samples_per_chunk;
+            }
+        }
+        0
+    }
+
+    #[test]
+    fn image_timing_values_matches_linear_delta_sum() -> AvifResult<()> {
+        let cases = [
+            vec![],
+            vec![TimeToSample {
+                sample_count: 10,
+                sample_delta: 33,
+            }],
+            vec![TimeToSample {
+                sample_count: 0,
+                sample_delta: 42,
+            }],
+            vec![
+                TimeToSample {
+                    sample_count: 0,
+                    sample_delta: 99,
+                },
+                TimeToSample {
+                    sample_count: 3,
+                    sample_delta: 10,
+                },
+                TimeToSample {
+                    sample_count: 0,
+                    sample_delta: 77,
+                },
+                TimeToSample {
+                    sample_count: 2,
+                    sample_delta: 25,
+                },
+                TimeToSample {
+                    sample_count: 0,
+                    sample_delta: 88,
+                },
+            ],
+        ];
+        for time_to_sample in cases {
+            let table = SampleTable {
+                time_to_sample,
+                ..SampleTable::default()
+            };
+            let mut expected_pts = 0u64;
+            for idx in 0..10u32 {
+                let expected_dur = u64::from(linear_image_delta(&table, idx as usize)?);
+                assert_eq!(
+                    table.image_timing_values(idx)?,
+                    (expected_pts, expected_dur)
+                );
+                expected_pts += expected_dur;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn image_timing_values_overflow_and_max_index() -> AvifResult<()> {
+        let overflowing = SampleTable {
+            time_to_sample: vec![
+                TimeToSample {
+                    sample_count: u32::MAX,
+                    sample_delta: 10,
+                },
+                TimeToSample {
+                    sample_count: 1,
+                    sample_delta: 20,
+                },
+            ],
+            ..SampleTable::default()
+        };
+        assert_eq!(overflowing.image_timing_values(0)?, (0, 10));
+        assert_eq!(
+            overflowing.image_timing_values(u32::MAX - 1)?,
+            ((u64::from(u32::MAX) - 1) * 10, 10)
+        );
+        assert!(matches!(
+            overflowing.image_timing_values(u32::MAX),
+            Err(AvifError::BmffParseFailed(_))
+        ));
+
+        let max_vals = SampleTable {
+            time_to_sample: vec![TimeToSample {
+                sample_count: u32::MAX,
+                sample_delta: u32::MAX,
+            }],
+            ..SampleTable::default()
+        };
+        assert_eq!(
+            max_vals.image_timing_values(u32::MAX)?,
+            (
+                u64::from(u32::MAX) * u64::from(u32::MAX),
+                u64::from(u32::MAX)
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_sample_count_cursor_matches_reverse_scan() {
+        let table = SampleTable {
+            sample_to_chunk: vec![
+                SampleToChunk {
+                    first_chunk: 1,
+                    samples_per_chunk: 3,
+                    sample_description_index: 1,
+                },
+                SampleToChunk {
+                    first_chunk: 3,
+                    samples_per_chunk: 1,
+                    sample_description_index: 1,
+                },
+                SampleToChunk {
+                    first_chunk: 6,
+                    samples_per_chunk: 4,
+                    sample_description_index: 1,
+                },
+            ],
+            ..SampleTable::default()
+        };
+        let expected_counts = [3, 3, 1, 1, 1, 4, 4, 4, 4, 4];
+        let mut cursor = 0usize;
+        for (chunk_index, &expected_literal) in expected_counts.iter().enumerate() {
+            let expected_reverse = reverse_scan_sample_count_of_chunk(&table, chunk_index as u32);
+            let actual = SampleTable::next_chunk_sample_count(
+                &table.sample_to_chunk,
+                &mut cursor,
+                chunk_index,
+            );
+            assert_eq!(actual, expected_literal);
+            assert_eq!(actual, expected_reverse);
+        }
+
+        // Empty sample_to_chunk and edge cases.
+        let empty = SampleTable::default();
+        let mut cursor = 0usize;
+        assert_eq!(
+            SampleTable::next_chunk_sample_count(&empty.sample_to_chunk, &mut cursor, 0),
+            0
+        );
+
+        let gap_and_adjacent = SampleTable {
+            sample_to_chunk: vec![
+                SampleToChunk {
+                    first_chunk: 2,
+                    samples_per_chunk: 5,
+                    sample_description_index: 1,
+                },
+                SampleToChunk {
+                    first_chunk: 3,
+                    samples_per_chunk: 0,
+                    sample_description_index: 1,
+                },
+                SampleToChunk {
+                    first_chunk: u32::MAX,
+                    samples_per_chunk: 7,
+                    sample_description_index: 1,
+                },
+            ],
+            ..SampleTable::default()
+        };
+        let mut cursor = 0usize;
+        assert_eq!(
+            SampleTable::next_chunk_sample_count(&gap_and_adjacent.sample_to_chunk, &mut cursor, 0),
+            0
+        );
+        assert_eq!(
+            SampleTable::next_chunk_sample_count(&gap_and_adjacent.sample_to_chunk, &mut cursor, 1),
+            5
+        );
+        assert_eq!(
+            SampleTable::next_chunk_sample_count(&gap_and_adjacent.sample_to_chunk, &mut cursor, 2),
+            0
+        );
+        assert_eq!(
+            SampleTable::next_chunk_sample_count(
+                &gap_and_adjacent.sample_to_chunk,
+                &mut cursor,
+                (u32::MAX - 2) as usize,
+            ),
+            0
+        );
+        assert_eq!(
+            SampleTable::next_chunk_sample_count(
+                &gap_and_adjacent.sample_to_chunk,
+                &mut cursor,
+                (u32::MAX - 1) as usize,
+            ),
+            7
+        );
+
+        // Max cursor/chunk_index do not overflow.
+        let mut max_cursor = usize::MAX;
+        assert_eq!(
+            SampleTable::next_chunk_sample_count(
+                &gap_and_adjacent.sample_to_chunk,
+                &mut max_cursor,
+                usize::MAX,
+            ),
+            0
+        );
+    }
 }
