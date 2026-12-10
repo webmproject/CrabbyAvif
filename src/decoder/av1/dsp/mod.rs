@@ -27,6 +27,8 @@ pub mod loopfilter;
 pub mod lr;
 #[cfg(feature = "native_av1_simd")]
 pub mod simd;
+#[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+pub mod x86;
 
 use crate::decoder::av1::pixel::Pixel;
 use crate::decoder::av1::types::{TxSize, TxType};
@@ -102,11 +104,16 @@ pub struct Dsp<T: Pixel> {
 impl<T: Pixel> Dsp<T> {
     /// The kernels of this build for bit depth `bd` (8, 10 or 12): the
     /// `std::simd` kernels when `native_av1_simd` is enabled, otherwise the
-    /// portable scalar kernels.
+    /// portable scalar kernels. With `native_av1_simd_tokens` on x86-64, the
+    /// AVX2 and AVX-512 kernels supported by the CPU replace them.
     pub fn new(bd: u32) -> Self {
         #[cfg(feature = "native_av1_simd")]
         {
-            Self::simd(bd)
+            #[allow(unused_mut)]
+            let mut dsp = Self::simd(bd);
+            #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+            x86::init(&mut dsp, bd, x86::Tier::detect());
+            dsp
         }
         #[cfg(not(feature = "native_av1_simd"))]
         {

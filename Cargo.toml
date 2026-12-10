@@ -64,6 +64,14 @@ md-5 = { version = "0.10.6", optional = true }
 xml-rs = { version = "1.0.0", optional = true }
 zune-jpeg = { version = "0.5.14", optional = true }
 
+# Only used by the native_av1_simd_tokens feature (x86-64 AVX2 and AVX-512
+# kernels of the native AV1 decoder, selected at run time).
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+safe_unaligned_simd = { version = "0.2.3", features = [
+  "avx512",
+], optional = true }
+simd_tokens = { version = "0.3", optional = true }
+
 [dev-dependencies]
 test-case = "3.3.1"
 seq-macro = "0.3.5"
@@ -94,6 +102,11 @@ jpegxl = ["dep:libjxl-sys", "dep:jxl"]
 satofloat = []
 native_av1 = []
 native_av1_simd = ["native_av1"]
+native_av1_simd_tokens = [
+  "native_av1_simd",
+  "dep:safe_unaligned_simd",
+  "dep:simd_tokens",
+]
 
 [package.metadata.capi.header]
 name = "avif"
