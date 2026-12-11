@@ -3465,7 +3465,6 @@ impl Decoder {
     // max_threads threads, so up to twice max_threads threads decode at the same time (intentional
     // so the color track stays fully threaded once the 1-plane alpha track finishes). With a
     // single thread, the tracks are decoded one after the other so that only one thread decodes.
-    #[allow(dead_code)] // Used in a follow-up change.
     fn can_decode_alpha_concurrently(&self) -> bool {
         // Match dav1d's conversion: an out-of-range thread count falls back to 1 thread.
         if i32::try_from(self.settings.max_threads).unwrap_or(1) < 2
@@ -3493,6 +3492,86 @@ impl Decoder {
             return false;
         };
         color_codec.codec() == CodecChoice::Dav1d && alpha_codec.codec() == CodecChoice::Dav1d
+    }
+
+    // Decodes the color and alpha tracks in `pending` concurrently when the alpha codec
+    // implements `Send`. Returns `Ok(false)` without decoding anything if concurrent execution
+    // does not apply, so the caller falls back to decoding sequentially.
+    fn decode_color_and_alpha_concurrently(
+        &mut self,
+        pending: &[PendingSequenceDecode],
+    ) -> AvifResult<bool> {
+        let [color, alpha] = pending else {
+            return Ok(false);
+        };
+        if color.decoding_item != DecodingItem::COLOR
+            || alpha.decoding_item != DecodingItem::ALPHA
+            || !self.can_decode_alpha_concurrently()
+        {
+            return Ok(false);
+        }
+        let Ok([color_tiles, alpha_tiles]) = self
+            .tiles
+            .get_disjoint_mut([DecodingItem::COLOR.usize(), DecodingItem::ALPHA.usize()])
+        else {
+            return Ok(false);
+        };
+        let (Some(color_tile), Some(alpha_tile)) =
+            (color_tiles.first_mut(), alpha_tiles.first_mut())
+        else {
+            return Ok(false);
+        };
+        let Ok([color_codec, alpha_codec]) = self
+            .codecs
+            .get_disjoint_mut([color_tile.codec_index, alpha_tile.codec_index])
+        else {
+            return Ok(false);
+        };
+        let Some(alpha_codec) = alpha_codec.as_send_mut() else {
+            return Ok(false);
+        };
+        // Clear both tracks' planes before decoding so neither remains dangling on failure and
+        // `alpha_tile.image` holds no stale `PointerSlice` across threads.
+        self.image.free_planes(&ALL_PLANES);
+        alpha_tile.image.free_planes(&ALL_PLANES);
+        // SAFETY: `alpha_tile.image` has no plane pointers (`free_planes(&ALL_PLANES)` above) and
+        // is exclusively borrowed; `alpha_codec` is a `SendDecoder` running on its own `Codec`
+        // instance whose output slices remain valid for subsequent reads after `join()`.
+        #[allow(unsafe_code)]
+        let mut send_alpha_image =
+            unsafe { crate::codecs::SendImageMut::new(&mut alpha_tile.image) };
+        let parallel_res = std::thread::scope(|scope| {
+            let Ok(alpha_handle) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                alpha_codec.get_last_image(
+                    &alpha.payloads,
+                    alpha.spatial_id,
+                    send_alpha_image.as_mut(),
+                    Category::Alpha,
+                )
+            }) else {
+                return None;
+            };
+            let color_res = color_codec.get_last_image(
+                &color.payloads,
+                color.spatial_id,
+                &mut color_tile.image,
+                Category::Color,
+            );
+            let alpha_res = alpha_handle
+                .join()
+                .unwrap_or_else(|_| AvifError::unknown_error("decoding thread panicked"));
+            Some((color_res, alpha_res))
+        });
+        let Some((color_res, alpha_res)) = parallel_res else {
+            return Ok(false);
+        };
+        if color_res.is_err() || alpha_res.is_err() {
+            color_tile.image.free_planes(&ALL_PLANES);
+            alpha_tile.image.free_planes(&ALL_PLANES);
+        }
+        color_res?;
+        alpha_res?;
+        Ok(true)
     }
 
     fn decode_tiles(
@@ -4132,6 +4211,7 @@ impl Decoder {
                 spatial_id,
             })?;
         }
+        let decoded_concurrently = self.decode_color_and_alpha_concurrently(&pending)?;
         let has_alpha_item = !self.tiles[DecodingItem::ALPHA.usize()].is_empty();
         for PendingSequenceDecode {
             decoding_item,
@@ -4140,22 +4220,24 @@ impl Decoder {
         } in pending
         {
             let category = decoding_item.category;
-            // The codec may release the memory that self.image points to. Clear these planes so
-            // that they are not left dangling if decoding fails.
-            let planes = if category == Category::Color && !has_alpha_item {
-                &ALL_PLANES
-            } else {
-                category.planes()
-            };
-            self.image.free_planes(planes);
             let first_tile = self.tiles[decoding_item.usize()]
                 .first_mut()
                 .ok_or(AvifError::InvalidArgument)?;
-            let codec = self
-                .codecs
-                .get_mut(first_tile.codec_index)
-                .ok_or(AvifError::InvalidArgument)?;
-            codec.get_last_image(&payloads, spatial_id, &mut first_tile.image, category)?;
+            if !decoded_concurrently {
+                // The codec may release the memory that self.image points to. Clear these planes
+                // so that they are not left dangling if decoding fails.
+                let planes = if category == Category::Color && !has_alpha_item {
+                    &ALL_PLANES
+                } else {
+                    category.planes()
+                };
+                self.image.free_planes(planes);
+                let codec = self
+                    .codecs
+                    .get_mut(first_tile.codec_index)
+                    .ok_or(AvifError::InvalidArgument)?;
+                codec.get_last_image(&payloads, spatial_id, &mut first_tile.image, category)?;
+            }
             if category == Category::Alpha && first_tile.image.yuv_range == YuvRange::Limited {
                 first_tile.image.alpha_to_full_range()?;
             }
@@ -4806,6 +4888,140 @@ mod tests {
         assert!(decoder.can_decode_alpha_concurrently());
         decoder.tiles[DecodingItem::ALPHA.usize()][0].codec_index = decoder.codecs.len();
         assert!(!decoder.can_decode_alpha_concurrently());
+        Ok(())
+    }
+
+    #[cfg(feature = "dav1d")]
+    #[test]
+    fn decode_color_and_alpha_concurrently_fallback_and_errors() -> AvifResult<()> {
+        struct TestSendCodec(Option<fn() -> AvifError>);
+
+        impl crate::codecs::Decoder for TestSendCodec {
+            fn codec(&self) -> CodecChoice {
+                CodecChoice::Dav1d
+            }
+            fn initialize(&mut self, _config: &DecoderConfig) -> AvifResult<()> {
+                Ok(())
+            }
+            fn get_next_image(
+                &mut self,
+                _av1_payload: &[u8],
+                _spatial_id: u8,
+                _image: &mut Image,
+                _category: Category,
+                _item: Option<&Item>,
+                _signal_eos: bool,
+            ) -> AvifResult<()> {
+                AvifError::not_implemented()
+            }
+            fn get_next_image_grid(
+                &mut self,
+                _payloads: &[Vec<u8>],
+                _spatial_id: u8,
+                _grid_image_helper: &mut GridImageHelper,
+            ) -> AvifResult<()> {
+                AvifError::not_implemented()
+            }
+            fn get_last_image(
+                &mut self,
+                _payloads: &[Vec<u8>],
+                _spatial_id: u8,
+                image: &mut Image,
+                category: Category,
+            ) -> AvifResult<()> {
+                if let Some(err_fn) = self.0 {
+                    return Err(err_fn());
+                }
+                image.width = 1;
+                image.height = 1;
+                image.depth = 8;
+                image.yuv_format = PixelFormat::Yuv420;
+                image.allocate_planes(category)
+            }
+            fn as_send_mut(&mut self) -> Option<&mut dyn crate::codecs::SendDecoder> {
+                Some(self)
+            }
+        }
+
+        // SAFETY: `TestSendCodec` owns only an `Option<AvifError>` and `get_last_image()` writes
+        // exclusively owned `Pixels::Buffer` allocations into `image` before returning.
+        #[allow(unsafe_code)]
+        unsafe impl crate::codecs::SendDecoder for TestSendCodec {}
+
+        let make_decoder = |color_codec: Codec, alpha_codec: Codec| {
+            let mut tiles: [Vec<Tile>; DecodingItem::COUNT] = Default::default();
+            tiles[DecodingItem::COLOR.usize()].push(make_test_sequence_tile());
+            let mut alpha_tile = make_test_sequence_tile();
+            alpha_tile.codec_index = 1;
+            tiles[DecodingItem::ALPHA.usize()].push(alpha_tile);
+            Decoder {
+                source: Source::Tracks,
+                image: Image {
+                    image_sequence_track_present: true,
+                    ..Default::default()
+                },
+                settings: Settings {
+                    max_threads: 2,
+                    image_content_to_decode: ImageContentType::ColorAndAlpha,
+                    ..Default::default()
+                },
+                tiles,
+                codecs: vec![color_codec, alpha_codec],
+                ..Default::default()
+            }
+        };
+
+        let pending = vec![
+            PendingSequenceDecode {
+                decoding_item: DecodingItem::COLOR,
+                payloads: Vec::new(),
+                spatial_id: 0,
+            },
+            PendingSequenceDecode {
+                decoding_item: DecodingItem::ALPHA,
+                payloads: Vec::new(),
+                spatial_id: 0,
+            },
+        ];
+
+        // Non-Send alpha codec falls back to sequential decoding.
+        let mut decoder = make_decoder(
+            Box::new(DummyCodec(CodecChoice::Dav1d)),
+            Box::new(DummyCodec(CodecChoice::Dav1d)),
+        );
+        assert!(!decoder.decode_color_and_alpha_concurrently(&pending)?);
+
+        // Alpha failure clears the color tile's decoded planes.
+        let mut decoder = make_decoder(
+            Box::new(TestSendCodec(None)),
+            Box::new(TestSendCodec(Some(|| AvifError::DecodeAlphaFailed))),
+        );
+        assert_eq!(
+            decoder.decode_color_and_alpha_concurrently(&pending),
+            Err(AvifError::DecodeAlphaFailed)
+        );
+        assert!(!decoder.tiles[DecodingItem::COLOR.usize()][0]
+            .image
+            .has_plane(Plane::Y));
+        assert!(!decoder.tiles[DecodingItem::ALPHA.usize()][0]
+            .image
+            .has_plane(Plane::A));
+
+        // Color failure clears the alpha tile's decoded planes.
+        let mut decoder = make_decoder(
+            Box::new(TestSendCodec(Some(|| AvifError::UnknownError("".into())))),
+            Box::new(TestSendCodec(None)),
+        );
+        assert!(matches!(
+            decoder.decode_color_and_alpha_concurrently(&pending),
+            Err(AvifError::UnknownError(_))
+        ));
+        assert!(!decoder.tiles[DecodingItem::COLOR.usize()][0]
+            .image
+            .has_plane(Plane::Y));
+        assert!(!decoder.tiles[DecodingItem::ALPHA.usize()][0]
+            .image
+            .has_plane(Plane::A));
         Ok(())
     }
 }

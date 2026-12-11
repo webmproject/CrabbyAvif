@@ -85,7 +85,6 @@ mod send_image {
     // Wraps `&mut Image` so a `Tile`'s output `Image` can be passed to a `SendDecoder` running
     // inside `std::thread::scope` without marking `Image`, `Pixels`, or `PointerSlice` globally
     // `Send`.
-    #[allow(dead_code)] // Used in a follow-up change.
     pub(crate) struct SendImageMut<'a>(&'a mut Image);
 
     // SAFETY: `SendImageMut::new` requires exclusive access to `image`, cross-thread safety for
@@ -159,7 +158,6 @@ mod send_image {
         check
     };
 
-    #[allow(dead_code)] // Used in a follow-up change.
     impl<'a> SendImageMut<'a> {
         /// # Safety
         ///
@@ -178,7 +176,6 @@ mod send_image {
     }
 }
 
-#[allow(unused_imports)] // Used in a follow-up change.
 pub(crate) use send_image::SendImageMut;
 
 /// # Safety
@@ -189,7 +186,6 @@ pub(crate) use send_image::SendImageMut;
 /// written into `image` points to cross-thread-safe buffers that remain live and free of
 /// concurrent cross-thread accesses until the next mutating call on `self` (such as a subsequent
 /// decode or `initialize()`) or `Drop` of `self`.
-#[allow(dead_code)] // Used in a follow-up change.
 #[allow(unsafe_code)]
 pub(crate) unsafe trait SendDecoder: Decoder + Send {}
 
@@ -246,7 +242,6 @@ pub(crate) trait Decoder {
     // Returns `Some(self)` if `&mut self` can safely be sent across threads via `Send` (and all
     // `PointerSlice` buffers written into `image` satisfy `SendImageMut::new` cross-thread safety
     // and liveness) so callers such as `decode_until()` can decode tracks concurrently.
-    #[allow(dead_code)] // Used in a follow-up change.
     fn as_send_mut(&mut self) -> Option<&mut dyn SendDecoder> {
         None
     }
