@@ -93,7 +93,7 @@ fn u16_avx2<const BD: u32, const VERT: bool>(
     _bd: u32,
 ) {
     let done = match Avx2Token::try_new() {
-        Some(t) => avx2::edge_u16::<VERT>(buf, stride, x, y, sizes, levels, lut, BD, t),
+        Some(t) => avx2::edge_u16::<VERT, BD>(buf, stride, x, y, sizes, levels, lut, t),
         None => 0,
     };
     rest::<u16, BD, VERT>(buf, stride, x, y, sizes, levels, lut, done);
@@ -200,9 +200,10 @@ mod tests {
             let vertical = rng.range(0, 1) == 0;
             // Edge position: 8, or 4 (only sizes reaching 4 samples).
             let e = if rng.range(0, 4) == 0 { 4 } else { 8 };
-            let nseg = match rng.range(0, 3) {
+            let nseg = match rng.range(0, 4) {
                 0 => rng.range(1, 8),
                 1 => rng.range(8, 40),
+                2 => rng.range(40, 80),
                 _ => 8 * rng.range(1, 6) + rng.range(0, 1) * rng.range(0, 7),
             } as usize;
             let classes: &[u8] = match (chroma, e) {
@@ -212,7 +213,7 @@ mod tests {
             };
             let pick = |rng: &mut Rng| classes[rng.range(0, classes.len() as i32 - 1) as usize];
             let mut sizes: Vec<u8> = (0..nseg).map(|_| pick(&mut rng)).collect();
-            match rng.range(0, 3) {
+            match rng.range(0, 4) {
                 // Long uniform runs.
                 0 => {
                     let s = classes[classes.len() - 1 - rng.range(0, 1) as usize];
@@ -226,6 +227,14 @@ mod tests {
                             s = pick(&mut rng);
                         }
                         *v = s;
+                    }
+                }
+                // Sparse edges with long zero gaps (exercises skip_zero).
+                2 => {
+                    for v in sizes.iter_mut() {
+                        if rng.range(0, 7) != 0 {
+                            *v = 0;
+                        }
                     }
                 }
                 _ => {}
@@ -322,9 +331,9 @@ mod tests {
                         avx2::edge_u8::<false>(&mut b8, w, 8, 8, s, l, &lut, t)
                     };
                     let n16 = if vert {
-                        avx2::edge_u16::<true>(&mut b16, w, 8, 8, s, l, &lut, 10, t)
+                        avx2::edge_u16::<true, 10>(&mut b16, w, 8, 8, s, l, &lut, t)
                     } else {
-                        avx2::edge_u16::<false>(&mut b16, w, 8, 8, s, l, &lut, 12, t)
+                        avx2::edge_u16::<false, 12>(&mut b16, w, 8, 8, s, l, &lut, t)
                     };
                     assert_eq!((n8, n16), (64, 68), "size {size} vertical {vert}");
                 }

@@ -33,10 +33,11 @@
 //! small set of primitives below (`V`, `M`, `MW`, `splat8`, `sel8`,
 //! `le_u8`, ...).
 //!
-//! The groups of a vertical edge are loaded and stored through arrays of
-//! row references built once per group, and the vector arrays are built
-//! with unrolled macros (`arr!`, `rep!`): rolled loops over arrays of
-//! vectors are kept in memory by LLVM and stall on store forwarding.
+//! Each vertical load / store helper extracts fixed-width row heads
+//! locally via `chunks_exact` (unrolled with `lines!` / `lines_w!`) so
+//! LLVM folds them into pointer arithmetic without spilling a row-pointer
+//! array across the filter, and vector arrays are built with unrolled
+//! macros (`arr!`, `rep!`) so they stay in registers.
 
 use std::arch::x86_64::*;
 
@@ -260,13 +261,6 @@ fn slli16<const S: i32>(a: V) -> V {
 #[target_feature(enable = "avx2")]
 fn srai16<const S: i32>(a: V) -> V {
     _mm256_srai_epi16::<S>(a)
-}
-
-/// `a << sh` in 16-bit lanes.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn sll16(a: V, sh: u32) -> V {
-    _mm256_sll_epi16(a, _mm_cvtsi32_si128(sh as i32))
 }
 
 #[inline]
@@ -554,72 +548,66 @@ fn expand16(a: &[u8; N / 8]) -> V {
     _mm256_shuffle_epi8(b, _mm256_loadu_si256(&EXPAND16))
 }
 
-// Per 128-bit lane loads and stores on the lines of a vertical edge
-// group (`rows`).
-
-/// Samples `o..o + 4` of line `16 l + j` in 128-bit lane `l`.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn lanes_ld32_u8<const W: usize>(rows: &[&mut [u8; W]; N], j: usize, o: usize) -> V {
-    from_m128([ld32_8(rows[j], o), ld32_8(rows[16 + j], o)])
+/// Extracts `N` immutable row heads of width `K` spaced by `stride`
+/// from `win`.
+#[inline(always)]
+fn rows8<const K: usize>(win: &[u8], stride: usize) -> Option<[&[u8; K]; N]> {
+    let (body, last) = win.split_at_checked((N - 1) * stride)?;
+    let mut last = last.first_chunk::<K>();
+    let mut it = body.chunks_exact(stride);
+    Some(lines!(j => {
+        if j + 1 < N {
+            it.next()?.first_chunk::<K>()?
+        } else {
+            last.take()?
+        }
+    }))
 }
 
-/// Samples `o..o + 8` of line `16 l + j` in 128-bit lane `l`.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn lanes_ld64_u8<const W: usize>(rows: &[&mut [u8; W]; N], j: usize, o: usize) -> V {
-    from_m128([ld64_8(rows[j], o), ld64_8(rows[16 + j], o)])
+/// Mutable version of [`rows8`].
+#[inline(always)]
+fn rows8_mut<const K: usize>(win: &mut [u8], stride: usize) -> Option<[&mut [u8; K]; N]> {
+    let (body, last) = win.split_at_mut_checked((N - 1) * stride)?;
+    let mut last = last.first_chunk_mut::<K>();
+    let mut it = body.chunks_exact_mut(stride);
+    Some(lines!(j => {
+        if j + 1 < N {
+            it.next()?.first_chunk_mut::<K>()?
+        } else {
+            last.take()?
+        }
+    }))
 }
 
-/// Stores the 64-bit halves of 128-bit lane `l` to samples `o..o + 8`
-/// of lines `16 l + j` and `16 l + j + 1`.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn lanes_st64x2_u8<const W: usize>(rows: &mut [&mut [u8; W]; N], j: usize, o: usize, v: V) {
-    let a = to_m128(v);
-    st64_8(rows[j], o, a[0]);
-    st64_8(rows[j + 1], o, high64(a[0]));
-    st64_8(rows[16 + j], o, a[1]);
-    st64_8(rows[16 + j + 1], o, high64(a[1]));
+/// Extracts `NW` immutable row heads of width `K` spaced by `stride`
+/// from `win`.
+#[inline(always)]
+fn rows16<const K: usize>(win: &[u16], stride: usize) -> Option<[&[u16; K]; NW]> {
+    let (body, last) = win.split_at_checked((NW - 1) * stride)?;
+    let mut last = last.first_chunk::<K>();
+    let mut it = body.chunks_exact(stride);
+    Some(lines_w!(j => {
+        if j + 1 < NW {
+            it.next()?.first_chunk::<K>()?
+        } else {
+            last.take()?
+        }
+    }))
 }
 
-/// Samples `o..o + 8` of line `8 l + j` in 128-bit lane `l`.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn lanes_ld128_u16<const W: usize>(rows: &[&mut [u16; W]; N / 2], j: usize, o: usize) -> V {
-    from_m128([ld128(rows[j], o), ld128(rows[8 + j], o)])
-}
-
-/// Samples `o..o + 4` of lines `8 l + j` and `8 l + j + 4` in the 64-bit
-/// halves of 128-bit lane `l`.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn lanes_ld64x2_u16<const W: usize>(rows: &[&mut [u16; W]; N / 2], j: usize, o: usize) -> V {
-    from_m128([
-        join64(ld64(rows[j], o), ld64(rows[4 + j], o)),
-        join64(ld64(rows[8 + j], o), ld64(rows[12 + j], o)),
-    ])
-}
-
-/// Inverse of [`lanes_ld128_u16`].
-#[inline]
-#[target_feature(enable = "avx2")]
-fn lanes_st128_u16<const W: usize>(rows: &mut [&mut [u16; W]; N / 2], j: usize, o: usize, v: V) {
-    let a = to_m128(v);
-    st128(rows[j], o, a[0]);
-    st128(rows[8 + j], o, a[1]);
-}
-
-/// Stores the 64-bit halves of 128-bit lane `l` to samples `o..o + 4`
-/// of lines `8 l + j` and `8 l + j + 1`.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn lanes_st64x2_u16<const W: usize>(rows: &mut [&mut [u16; W]; N / 2], j: usize, o: usize, v: V) {
-    let a = to_m128(v);
-    st64(rows[j], o, a[0]);
-    st64(rows[j + 1], o, high64(a[0]));
-    st64(rows[8 + j], o, a[1]);
-    st64(rows[8 + j + 1], o, high64(a[1]));
+/// Mutable version of [`rows16`].
+#[inline(always)]
+fn rows16_mut<const K: usize>(win: &mut [u16], stride: usize) -> Option<[&mut [u16; K]; NW]> {
+    let (body, last) = win.split_at_mut_checked((NW - 1) * stride)?;
+    let mut last = last.first_chunk_mut::<K>();
+    let mut it = body.chunks_exact_mut(stride);
+    Some(lines_w!(j => {
+        if j + 1 < NW {
+            it.next()?.first_chunk_mut::<K>()?
+        } else {
+            last.take()?
+        }
+    }))
 }
 
 /// Segments per 8-bit group.
@@ -833,8 +821,9 @@ fn core8<const SIZE: usize>(s: &mut [V; 14], valid: M, wide: M, th: &Th) -> (usi
 
     if SIZE >= 6 && m_any(flat) {
         if SIZE == 6 {
-            let lo = flat6(&arr!([4, 5, 6, 7, 8, 9], i => lo8(s[i])));
-            let hi = flat6(&arr!([4, 5, 6, 7, 8, 9], i => hi8(s[i])));
+            let v = [p2, p1, p0, q0, q1, q2];
+            let lo = flat6(&arr!([0, 1, 2, 3, 4, 5], i => lo8(v[i])));
+            let hi = flat6(&arr!([0, 1, 2, 3, 4, 5], i => hi8(v[i])));
             rep!([0, 1, 2, 3], i => {
                 s[5 + i] = sel8(flat, packus16(lo[i], hi[i]), s[5 + i]);
             });
@@ -877,6 +866,25 @@ fn flat8_8(s: &mut [V; 14], m: M) {
     });
 }
 
+/// Per-segment thresholds when a group mixes filter levels (rare).
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+fn th8_mixed(lv: &[u8; GS], lut: &[FilterLimits; 64]) -> Th {
+    let mut a = [[0u8; GS]; 3];
+    for i in 0..GS {
+        let f = lut[(lv[i] & 63) as usize];
+        a[0][i] = f.limit as u8;
+        a[1][i] = f.blimit as u8;
+        a[2][i] = f.thresh as u8;
+    }
+    Th {
+        limit: expand8(&a[0]),
+        blimit: expand8(&a[1]),
+        thresh: expand8(&a[2]),
+    }
+}
+
 /// Lane masks (filtered, size above 4, size 16) and thresholds of
 /// an 8-bit group.
 #[inline]
@@ -886,11 +894,7 @@ fn masks8<const SIZE: usize>(
     lv: &[u8; GS],
     lut: &[FilterLimits; 64],
 ) -> (M, M, M, Th) {
-    let sv = expand8(sz);
-    let valid = ne8(sv, zero());
-    let wide = if SIZE >= 6 { gt_u8(sv, splat8(4)) } else { m_none() };
-    let w16 = if SIZE == 16 { eq8(sv, splat8(16)) } else { m_none() };
-    let th = if lv.iter().all(|&l| l == lv[0]) {
+    let th = if u64::from_ne_bytes(*lv) == u64::from_ne_bytes([lv[0]; GS]) {
         let f = lut[(lv[0] & 63) as usize];
         Th {
             limit: splat8(f.limit as u8),
@@ -898,19 +902,12 @@ fn masks8<const SIZE: usize>(
             thresh: splat8(f.thresh as u8),
         }
     } else {
-        let mut a = [[0u8; GS]; 3];
-        for i in 0..GS {
-            let f = lut[(lv[i] & 63) as usize];
-            a[0][i] = f.limit as u8;
-            a[1][i] = f.blimit as u8;
-            a[2][i] = f.thresh as u8;
-        }
-        Th {
-            limit: expand8(&a[0]),
-            blimit: expand8(&a[1]),
-            thresh: expand8(&a[2]),
-        }
+        th8_mixed(lv, lut)
     };
+    let sv = expand8(sz);
+    let valid = ne8(sv, zero());
+    let wide = if SIZE >= 6 { gt_u8(sv, splat8(4)) } else { m_none() };
+    let w16 = if SIZE == 16 { eq8(sv, splat8(16)) } else { m_none() };
     (valid, wide, w16, th)
 }
 
@@ -955,6 +952,9 @@ fn hgroup8<const SIZE: usize>(
     lv: &[u8; GS],
     lut: &[FilterLimits; 64],
 ) -> bool {
+    if stride > 0x0fff_ffff {
+        return false;
+    }
     let rr = reach(SIZE);
     let Some(start) = pos.checked_sub(rr * stride) else {
         return false;
@@ -1004,47 +1004,15 @@ fn hgroup8<const SIZE: usize>(
     true
 }
 
+/// Columns `0..4` of the `N` lines of `win`: line `16 l + j` in
+/// byte `j` of 128-bit lane `l` of each column.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn ld32_8<const W: usize>(row: &[u8; W], o: usize) -> __m128i {
-    match row.get(o..).and_then(|w| w.first_chunk::<4>()) {
-        Some(a) => load32_u8(a),
-        None => _mm_setzero_si128(),
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn ld64_8<const W: usize>(row: &[u8; W], o: usize) -> __m128i {
-    match row.get(o..).and_then(|w| w.first_chunk::<8>()) {
-        Some(a) => load64_u8(a),
-        None => _mm_setzero_si128(),
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn st4<const W: usize>(row: &mut [u8; W], o: usize, v: u32) {
-    if let Some(a) = row.get_mut(o..).and_then(|w| w.first_chunk_mut::<4>()) {
-        *a = v.to_le_bytes();
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn st64_8<const W: usize>(row: &mut [u8; W], o: usize, v: __m128i) {
-    if let Some(a) = row.get_mut(o..).and_then(|w| w.first_chunk_mut::<8>()) {
-        store64_u8(a, v);
-    }
-}
-
-/// Columns `o..o + 4` of the `N` lines of `rows`: line `16 l +
-/// j` in byte `j` of 128-bit lane `l` of each column.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn cols4_8<const W: usize>(rows: &[&mut [u8; W]; N], o: usize) -> [V; 4] {
-    // r[j]: line 16 l + j in 128-bit lane l.
-    let r: [V; 16] = lines_w!(j => lanes_ld32_u8(rows, j, o));
+fn cols4_8(win: &[u8], stride: usize) -> [V; 4] {
+    let Some(rows) = rows8::<4>(win, stride) else {
+        return [zero(); 4];
+    };
+    let r: [V; 16] = lines_w!(j => from_m128([load32_u8(rows[j]), load32_u8(rows[16 + j])]));
     // a[k]: columns 0..4 of lines 2k, 2k + 1 interleaved.
     let a: [V; 8] = arr!([0, 1, 2, 3, 4, 5, 6, 7], k => unpacklo8(r[2 * k], r[2 * k + 1]));
     // b[j]: 32-bit lane c holds column c of lines 4j..4j + 4.
@@ -1062,7 +1030,10 @@ fn cols4_8<const W: usize>(rows: &[&mut [u8; W]; N], o: usize) -> [V; 4] {
 /// Inverse of [`cols4_8`].
 #[inline]
 #[target_feature(enable = "avx2")]
-fn store_cols4_8<const W: usize>(rows: &mut [&mut [u8; W]; N], o: usize, c: &[V]) {
+fn store_cols4_8(win: &mut [u8], stride: usize, c: &[V]) {
+    let Some(rows) = rows8_mut::<4>(win, stride) else {
+        return;
+    };
     let (a0, a1) = (unpacklo8(c[0], c[1]), unpackhi8(c[0], c[1]));
     let (b0, b1) = (unpacklo8(c[2], c[3]), unpackhi8(c[2], c[3]));
     // Line `16 l + r` is 32-bit lane `4 l + r % 4` of `a[r / 4]`.
@@ -1074,17 +1045,19 @@ fn store_cols4_8<const W: usize>(rows: &mut [&mut [u8; W]; N], o: usize, c: &[V]
     ];
     for l in 0..LANES {
         rep!([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], r => {
-            st4(rows[16 * l + r], o, a[r / 4][4 * l + r % 4]);
+            *rows[16 * l + r] = a[r / 4][4 * l + r % 4].to_le_bytes();
         });
     }
 }
 
-/// Columns `o..o + 8` of the `N` lines of `rows` (see
-/// [`cols4_8`]).
+/// Columns `0..8` of the `N` lines of `win` (see [`cols4_8`]).
 #[inline]
 #[target_feature(enable = "avx2")]
-fn cols8_8<const W: usize>(rows: &[&mut [u8; W]; N], o: usize) -> [V; 8] {
-    let r: [V; 16] = lines_w!(j => lanes_ld64_u8(rows, j, o));
+fn cols8_8(win: &[u8], stride: usize) -> [V; 8] {
+    let Some(rows) = rows8::<8>(win, stride) else {
+        return [zero(); 8];
+    };
+    let r: [V; 16] = lines_w!(j => from_m128([load64_u8(rows[j]), load64_u8(rows[16 + j])]));
     // a[k]: columns 0..8 of lines 2k, 2k + 1 interleaved.
     let a: [V; 8] = arr!([0, 1, 2, 3, 4, 5, 6, 7], k => unpacklo8(r[2 * k], r[2 * k + 1]));
     // b[2j + h]: 32-bit lane c holds column 4h + c of lines
@@ -1109,7 +1082,10 @@ fn cols8_8<const W: usize>(rows: &[&mut [u8; W]; N], o: usize) -> [V; 8] {
 /// Inverse of [`cols8_8`].
 #[inline]
 #[target_feature(enable = "avx2")]
-fn store_cols8_8<const W: usize>(rows: &mut [&mut [u8; W]; N], o: usize, c: &[V]) {
+fn store_cols8_8(win: &mut [u8], stride: usize, c: &[V]) {
+    let Some(rows) = rows8_mut::<8>(win, stride) else {
+        return;
+    };
     // d[2i + h]: columns 2i, 2i + 1 of lines 8h..8h + 8.
     let d: [V; 8] = arr!([0, 1, 2, 3, 4, 5, 6, 7], k => {
         let (x, y) = (c[k & !1], c[k | 1]);
@@ -1122,7 +1098,12 @@ fn store_cols8_8<const W: usize>(rows: &mut [&mut [u8; W]; N], o: usize, c: &[V]
         // Lines 8h + 2k, 8h + 2k + 1 in the 64-bit halves.
         let g = [unpacklo32(e0, f0), unpackhi32(e0, f0), unpacklo32(e1, f1), unpackhi32(e1, f1)];
         rep!([0, 1, 2, 3], k => {
-            lanes_st64x2_u8(rows, 8 * h + 2 * k, o, g[k]);
+            let [a0, a1] = to_m128(g[k]);
+            let j = 8 * h + 2 * k;
+            store64_u8(rows[j], a0);
+            store64_u8(rows[j + 1], high64(a0));
+            store64_u8(rows[16 + j], a1);
+            store64_u8(rows[16 + j + 1], high64(a1));
         });
     });
 }
@@ -1131,7 +1112,7 @@ fn store_cols8_8<const W: usize>(rows: &mut [&mut [u8; W]; N], o: usize, c: &[V]
 /// (see [`hgroup8`]).
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn vgroup8<const SIZE: usize, const W: usize>(
+fn vgroup8<const SIZE: usize>(
     buf: &mut [u8],
     pos: usize,
     stride: usize,
@@ -1139,43 +1120,32 @@ fn vgroup8<const SIZE: usize, const W: usize>(
     lv: &[u8; GS],
     lut: &[FilterLimits; 64],
 ) -> bool {
-    // The `W = 2 rr` samples around the edge of each line.
-    let rr = W / 2;
-    let Some(win) = pos.checked_sub(rr).and_then(|start| buf.get_mut(start..)) else {
+    let rr = if SIZE == 6 { 4 } else { reach(SIZE) };
+    if stride < 2 * rr || stride > 0x0fff_ffff {
+        return false;
+    }
+    let Some(win) = pos
+        .checked_sub(rr)
+        .and_then(|start| buf.get_mut(start..))
+        .and_then(|w| w.get_mut(..(N - 1) * stride + 2 * rr))
+    else {
         return false;
     };
-    // All lines but the last are whole rows (cheap exact chunks).
-    let Some((body, last)) = win.split_at_mut_checked((N - 1) * stride) else {
-        return false;
-    };
-    let mut last = last.first_chunk_mut::<W>();
-    let mut it = body.chunks_exact_mut(stride);
-    let mut rows: [&mut [u8; W]; N] = lines!(j => {
-        let r = if j + 1 < N {
-            it.next().and_then(|r| r.first_chunk_mut::<W>())
-        } else {
-            last.take()
-        };
-        match r {
-            Some(r) => r,
-            None => return false,
-        }
-    });
     let (valid, wide, w16, th) = masks8::<SIZE>(sz, lv, lut);
-    // `s[i]` is column `i + rr - 7` of `rows`.
+    // `s[i]` is column `i + rr - 7` of `win`.
     let mut s = [zero(); 14];
     if SIZE == 4 {
-        s[5..9].copy_from_slice(&cols4_8(&rows, 0));
-    } else {
-        s[3..11].copy_from_slice(&cols8_8(&rows, rr - 4));
+        s[5..9].copy_from_slice(&cols4_8(win, stride));
+    } else if let Some(w) = win.get(rr - 4..) {
+        s[3..11].copy_from_slice(&cols8_8(w, stride));
     }
     let (mut m, flat) = core8::<SIZE>(&mut s, valid, wide, &th);
     if SIZE >= 8 && m == 3 {
         let mut f8 = flat;
         let f16 = m_and(flat, w16);
         if SIZE == 16 && m_any(f16) {
-            let lo = cols4_8(&rows, 0);
-            let hi = cols4_8(&rows, 10);
+            let lo = cols4_8(win, stride);
+            let hi = win.get(10..).map_or([zero(); 4], |w| cols4_8(w, stride));
             s[0..3].copy_from_slice(&lo[0..3]);
             s[11..14].copy_from_slice(&hi[1..4]);
             let flat2 = flat2_8(&mut s, f16);
@@ -1190,23 +1160,71 @@ fn vgroup8<const SIZE: usize, const W: usize>(
     }
     match m {
         0 => {}
-        1 | 2 => store_cols4_8(&mut rows, rr - 2, &s[5..9]),
-        3 => store_cols8_8(&mut rows, rr - 4, &s[3..11]),
+        1 | 2 => {
+            if let Some(w) = win.get_mut(rr - 2..) {
+                store_cols4_8(w, stride, &s[5..9]);
+            }
+        }
+        3 => {
+            if let Some(w) = win.get_mut(rr - 4..) {
+                store_cols8_8(w, stride, &s[3..11]);
+            }
+        }
         _ => {
-            store_cols4_8(&mut rows, rr - 6, &s[1..5]);
-            store_cols8_8(&mut rows, rr - 2, &s[5..13]);
+            if let Some(w) = win.get_mut(rr - 6..) {
+                store_cols4_8(w, stride, &s[1..5]);
+            }
+            if let Some(w) = win.get_mut(rr - 2..) {
+                store_cols8_8(w, stride, &s[5..13]);
+            }
         }
     }
     true
 }
 
-/// `(y + dy) * stride + x + dx`, or `None` on overflow.
+/// Group `g` (segments `G g..G g + G`) of `a`.
 #[inline]
-fn row_pos(y: usize, dy: usize, stride: usize, x: usize, dx: usize) -> Option<usize> {
-    y.checked_add(dy)?
-        .checked_mul(stride)?
-        .checked_add(x)?
-        .checked_add(dx)
+fn group<const G: usize>(a: &[u8], g: usize) -> Option<&[u8; G]> {
+    a.get(g * G..)?.first_chunk::<G>()
+}
+
+/// The first group from `g` on that may have a non-zero size: skips
+/// zero sizes 16 segments at a time (most segments of a horizontal edge
+/// are zero).
+#[inline]
+fn skip_zero<const G: usize>(sizes: &[u8], mut g: usize) -> usize {
+    while let Some(w) = sizes.get(g * G..).and_then(|s| s.first_chunk::<16>()) {
+        let w = u128::from_le_bytes(*w);
+        if w != 0 {
+            return g + (w.trailing_zeros() as usize / 8) / G;
+        }
+        g += 16 / G;
+    }
+    g
+}
+
+/// Bitwise OR of an 8-segment group's sizes (all in `{0, 4, 6, 8, 16}`):
+/// `0` = skip, `1..=4` = 4, `5..=7` = 6, `8..=15` = 8, `>= 16` = 16.
+#[inline]
+fn size_or8(sz: &[u8; GS]) -> u8 {
+    let w = u64::from_ne_bytes(*sz);
+    if w == 0 {
+        return 0;
+    }
+    let w = (w | (w >> 32)) as u32;
+    let w = (w | (w >> 16)) as u16;
+    (w | (w >> 8)) as u8
+}
+
+/// Bitwise OR of a 4-segment group's sizes (see [`size_or8`]).
+#[inline]
+fn size_or16(sz: &[u8; GSW]) -> u8 {
+    let w = u32::from_ne_bytes(*sz);
+    if w == 0 {
+        return 0;
+    }
+    let w = (w | (w >> 16)) as u16;
+    (w | (w >> 8)) as u8
 }
 
 /// Filters the whole groups of an 8-bit vertical (`VERT`) or
@@ -1227,39 +1245,53 @@ fn edge8<const VERT: bool>(
     if stride == 0 || stride > 0x0fff_ffff {
         return 0;
     }
-    let (sg, _) = sizes.as_chunks::<GS>();
-    let (lg, _) = levels.as_chunks::<GS>();
-    for (g, (sz, lv)) in sg.iter().zip(lg).enumerate() {
-        let maxs = sz.iter().fold(0, |a, &b| a.max(b));
-        if maxs == 0 {
+    let ngroups = sizes.len().min(levels.len()) / GS;
+    if ngroups == 0 {
+        return 0;
+    }
+    let step = if VERT { (4 * GS) * stride } else { 4 * GS };
+    let Some(pos0) = y.checked_mul(stride).and_then(|v| v.checked_add(x)) else {
+        return 0;
+    };
+    if (ngroups - 1)
+        .checked_mul(step)
+        .and_then(|d| pos0.checked_add(d))
+        .is_none()
+    {
+        return 0;
+    }
+    let mut g = 0;
+    while g < ngroups {
+        let (Some(sz), Some(lv)) = (group::<GS>(sizes, g), group::<GS>(levels, g)) else {
+            return g * GS;
+        };
+        let or = size_or8(sz);
+        if or == 0 {
+            g = skip_zero::<GS>(sizes, g + 1);
             continue;
         }
+        let pos = pos0 + g * step;
         let ok = if VERT {
-            let Some(pos) = row_pos(y, 4 * GS * g, stride, x, 0) else {
-                return g * GS;
-            };
-            match maxs {
-                4 => vgroup8::<4, 4>(buf, pos, stride, sz, lv, lut),
-                6 => vgroup8::<6, 8>(buf, pos, stride, sz, lv, lut),
-                8 => vgroup8::<8, 8>(buf, pos, stride, sz, lv, lut),
-                _ => vgroup8::<16, 14>(buf, pos, stride, sz, lv, lut),
+            match or {
+                1..=4 => vgroup8::<4>(buf, pos, stride, sz, lv, lut),
+                5..=7 => vgroup8::<6>(buf, pos, stride, sz, lv, lut),
+                8..=15 => vgroup8::<8>(buf, pos, stride, sz, lv, lut),
+                _ => vgroup8::<16>(buf, pos, stride, sz, lv, lut),
             }
         } else {
-            let Some(pos) = row_pos(y, 0, stride, x, 4 * GS * g) else {
-                return g * GS;
-            };
-            match maxs {
-                4 => hgroup8::<4>(buf, pos, stride, sz, lv, lut),
-                6 => hgroup8::<6>(buf, pos, stride, sz, lv, lut),
-                8 => hgroup8::<8>(buf, pos, stride, sz, lv, lut),
+            match or {
+                1..=4 => hgroup8::<4>(buf, pos, stride, sz, lv, lut),
+                5..=7 => hgroup8::<6>(buf, pos, stride, sz, lv, lut),
+                8..=15 => hgroup8::<8>(buf, pos, stride, sz, lv, lut),
                 _ => hgroup8::<16>(buf, pos, stride, sz, lv, lut),
             }
         };
         if !ok {
             return g * GS;
         }
+        g += 1;
     }
-    sg.len().min(lg.len()) * GS
+    ngroups * GS
 }
 
 // ---------------------------------------------------------------
@@ -1280,13 +1312,13 @@ struct Px {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn px(bd: u32) -> Px {
-    let sh = bd - 8;
+fn px<const BD: u32>() -> Px {
+    let sh = BD - 8;
     Px {
         flat: splat16(1 << sh),
         lo: splat16(-(0x80 << sh)),
         hi: splat16((0x80 << sh) - 1),
-        maxv: splat16(((1u32 << bd) - 1) as i16),
+        maxv: splat16(((1u32 << BD) - 1) as i16),
     }
 }
 
@@ -1394,21 +1426,45 @@ fn flat8_16(s: &mut [V; 14], m: MW) {
     });
 }
 
+/// 16-bit lane version of [`th8_mixed`].
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+fn th16_mixed<const BD: u32>(lv: &[u8; GSW], lut: &[FilterLimits; 64]) -> Th {
+    const { assert!(BD == 10 || BD == 12) };
+    let mut a = [[0u8; GSW]; 3];
+    for i in 0..GSW {
+        let f = lut[(lv[i] & 63) as usize];
+        a[0][i] = f.limit as u8;
+        a[1][i] = f.blimit as u8;
+        a[2][i] = f.thresh as u8;
+    }
+    let (l, bl, th) = (expand16(&a[0]), expand16(&a[1]), expand16(&a[2]));
+    if BD == 10 {
+        Th {
+            limit: slli16::<2>(l),
+            blimit: slli16::<2>(bl),
+            thresh: slli16::<2>(th),
+        }
+    } else {
+        Th {
+            limit: slli16::<4>(l),
+            blimit: slli16::<4>(bl),
+            thresh: slli16::<4>(th),
+        }
+    }
+}
+
 /// 16-bit lane version of [`masks8`].
 #[inline]
 #[target_feature(enable = "avx2")]
-fn masks16<const SIZE: usize>(
+fn masks16<const SIZE: usize, const BD: u32>(
     sz: &[u8; GSW],
     lv: &[u8; GSW],
     lut: &[FilterLimits; 64],
-    bd: u32,
 ) -> (MW, MW, MW, Th) {
-    let sv = expand16(sz);
-    let valid = ne16(sv, zero());
-    let wide = if SIZE >= 6 { gt16(sv, splat16(4)) } else { mw_none() };
-    let w16 = if SIZE == 16 { eq16(sv, splat16(16)) } else { mw_none() };
-    let sh = bd - 8;
-    let th = if lv.iter().all(|&l| l == lv[0]) {
+    let th = if u32::from_ne_bytes(*lv) == u32::from_ne_bytes([lv[0]; GSW]) {
+        let sh = BD - 8;
         let f = lut[(lv[0] & 63) as usize];
         Th {
             limit: splat16((f.limit << sh) as i16),
@@ -1416,19 +1472,12 @@ fn masks16<const SIZE: usize>(
             thresh: splat16((f.thresh << sh) as i16),
         }
     } else {
-        let mut a = [[0u8; GSW]; 3];
-        for i in 0..GSW {
-            let f = lut[(lv[i] & 63) as usize];
-            a[0][i] = f.limit as u8;
-            a[1][i] = f.blimit as u8;
-            a[2][i] = f.thresh as u8;
-        }
-        Th {
-            limit: sll16(expand16(&a[0]), sh),
-            blimit: sll16(expand16(&a[1]), sh),
-            thresh: sll16(expand16(&a[2]), sh),
-        }
+        th16_mixed::<BD>(lv, lut)
     };
+    let sv = expand16(sz);
+    let valid = ne16(sv, zero());
+    let wide = if SIZE >= 6 { gt16(sv, splat16(4)) } else { mw_none() };
+    let w16 = if SIZE == 16 { eq16(sv, splat16(16)) } else { mw_none() };
     (valid, wide, w16, th)
 }
 
@@ -1450,18 +1499,19 @@ fn store_row16(win: &mut [u16], off: usize, v: V) {
 }
 
 /// 16-bit lane version of [`hgroup8`].
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn hgroup16<const SIZE: usize>(
+fn hgroup16<const SIZE: usize, const BD: u32>(
     buf: &mut [u16],
     pos: usize,
     stride: usize,
     sz: &[u8; GSW],
     lv: &[u8; GSW],
     lut: &[FilterLimits; 64],
-    bd: u32,
 ) -> bool {
+    if stride > 0x0fff_ffff {
+        return false;
+    }
     let rr = reach(SIZE);
     let Some(start) = pos.checked_sub(rr * stride) else {
         return false;
@@ -1472,8 +1522,8 @@ fn hgroup16<const SIZE: usize>(
     else {
         return false;
     };
-    let (valid, wide, w16, th) = masks16::<SIZE>(sz, lv, lut, bd);
-    let px = px(bd);
+    let (valid, wide, w16, th) = masks16::<SIZE, BD>(sz, lv, lut);
+    let px = px::<BD>();
     let r = if SIZE == 16 { 4 } else { rr };
     let mut s = [zero(); 14];
     rep!([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], i => {
@@ -1510,40 +1560,6 @@ fn hgroup16<const SIZE: usize>(
     true
 }
 
-#[inline]
-#[target_feature(enable = "avx2")]
-fn ld128<const W: usize>(row: &[u16; W], o: usize) -> __m128i {
-    match row.get(o..).and_then(|w| w.first_chunk::<8>()) {
-        Some(a) => load128(a),
-        None => _mm_setzero_si128(),
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn ld64<const W: usize>(row: &[u16; W], o: usize) -> __m128i {
-    match row.get(o..).and_then(|w| w.first_chunk::<4>()) {
-        Some(a) => load64(a),
-        None => _mm_setzero_si128(),
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn st128<const W: usize>(row: &mut [u16; W], o: usize, v: __m128i) {
-    if let Some(a) = row.get_mut(o..).and_then(|w| w.first_chunk_mut::<8>()) {
-        store128(a, v);
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn st64<const W: usize>(row: &mut [u16; W], o: usize, v: __m128i) {
-    if let Some(a) = row.get_mut(o..).and_then(|w| w.first_chunk_mut::<4>()) {
-        store64(a, v);
-    }
-}
-
 /// Transposes the 8x8 16-bit matrices held in each 128-bit lane of
 /// 8 vectors.
 #[inline]
@@ -1564,32 +1580,50 @@ fn transpose8x8(r: &[V; 8]) -> [V; 8] {
     })
 }
 
-/// Columns `o..o + 8` of the `NW` lines of `rows` (line `8 l +
-/// j` in 16-bit lane `j` of 128-bit lane `l`).
+/// Columns `0..8` of the `NW` lines of `win` (line `8 l + j` in
+/// 16-bit lane `j` of 128-bit lane `l`).
 #[inline]
 #[target_feature(enable = "avx2")]
-fn cols8_16<const W: usize>(rows: &[&mut [u16; W]; NW], o: usize) -> [V; 8] {
-    let r: [V; 8] = arr!([0, 1, 2, 3, 4, 5, 6, 7], d => lanes_ld128_u16(rows, d, o));
+fn cols8_16(win: &[u16], stride: usize) -> [V; 8] {
+    let Some(rows) = rows16::<8>(win, stride) else {
+        return [zero(); 8];
+    };
+    let r: [V; 8] = arr!([0, 1, 2, 3, 4, 5, 6, 7], d => {
+        from_m128([load128(rows[d]), load128(rows[8 + d])])
+    });
     transpose8x8(&r)
 }
 
 /// Inverse of [`cols8_16`].
 #[inline]
 #[target_feature(enable = "avx2")]
-fn store_cols8_16<const W: usize>(rows: &mut [&mut [u16; W]; NW], o: usize, c: &[V]) {
+fn store_cols8_16(win: &mut [u16], stride: usize, c: &[V]) {
+    let Some(rows) = rows16_mut::<8>(win, stride) else {
+        return;
+    };
     let r = transpose8x8(&arr!([0, 1, 2, 3, 4, 5, 6, 7], k => c[k]));
     rep!([0, 1, 2, 3, 4, 5, 6, 7], d => {
-        lanes_st128_u16(rows, d, o, r[d]);
+        let [a0, a1] = to_m128(r[d]);
+        store128(rows[d], a0);
+        store128(rows[8 + d], a1);
     });
 }
 
-/// Columns `o..o + 4` of the `NW` lines of `rows`.
+/// Columns `0..4` of the `NW` lines of `win`.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn cols4_16<const W: usize>(rows: &[&mut [u16; W]; NW], o: usize) -> [V; 4] {
+fn cols4_16(win: &[u16], stride: usize) -> [V; 4] {
+    let Some(rows) = rows16::<4>(win, stride) else {
+        return [zero(); 4];
+    };
     // r[d]: lines 8l + d and 8l + d + 4 in the 64-bit halves of
     // 128-bit lane l.
-    let r: [V; 4] = arr!([0, 1, 2, 3], d => lanes_ld64x2_u16(rows, d, o));
+    let r: [V; 4] = arr!([0, 1, 2, 3], d => {
+        from_m128([
+            join64(load64(rows[d]), load64(rows[4 + d])),
+            join64(load64(rows[8 + d]), load64(rows[12 + d])),
+        ])
+    });
     let (t0, t1) = (unpacklo16(r[0], r[1]), unpackhi16(r[0], r[1]));
     let (t2, t3) = (unpacklo16(r[2], r[3]), unpackhi16(r[2], r[3]));
     let (u0, u1) = (unpacklo32(t0, t2), unpackhi32(t0, t2));
@@ -1605,7 +1639,10 @@ fn cols4_16<const W: usize>(rows: &[&mut [u16; W]; NW], o: usize) -> [V; 4] {
 /// Inverse of [`cols4_16`].
 #[inline]
 #[target_feature(enable = "avx2")]
-fn store_cols4_16<const W: usize>(rows: &mut [&mut [u16; W]; NW], o: usize, c: &[V]) {
+fn store_cols4_16(win: &mut [u16], stride: usize, c: &[V]) {
+    let Some(rows) = rows16_mut::<4>(win, stride) else {
+        return;
+    };
     let (u0, u1) = (unpacklo16(c[0], c[1]), unpackhi16(c[0], c[1]));
     let (u2, u3) = (unpacklo16(c[2], c[3]), unpackhi16(c[2], c[3]));
     // Lines (0, 1), (2, 3), (4, 5), (6, 7) of each 128-bit lane.
@@ -1616,59 +1653,51 @@ fn store_cols4_16<const W: usize>(rows: &mut [&mut [u16; W]; NW], o: usize, c: &
         unpackhi32(u1, u3),
     ];
     rep!([0, 1, 2, 3], j => {
-        lanes_st64x2_u16(rows, 2 * j, o, r[j]);
+        let [a0, a1] = to_m128(r[j]);
+        store64(rows[2 * j], a0);
+        store64(rows[2 * j + 1], high64(a0));
+        store64(rows[8 + 2 * j], a1);
+        store64(rows[8 + 2 * j + 1], high64(a1));
     });
 }
 
 /// 16-bit lane version of [`vgroup8`].
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn vgroup16<const SIZE: usize, const W: usize>(
+fn vgroup16<const SIZE: usize, const BD: u32>(
     buf: &mut [u16],
     pos: usize,
     stride: usize,
     sz: &[u8; GSW],
     lv: &[u8; GSW],
     lut: &[FilterLimits; 64],
-    bd: u32,
 ) -> bool {
-    let rr = W / 2;
-    let Some(win) = pos.checked_sub(rr).and_then(|start| buf.get_mut(start..)) else {
+    let rr = if SIZE == 6 { 4 } else { reach(SIZE) };
+    if stride < 2 * rr || stride > 0x0fff_ffff {
+        return false;
+    }
+    let Some(win) = pos
+        .checked_sub(rr)
+        .and_then(|start| buf.get_mut(start..))
+        .and_then(|w| w.get_mut(..(NW - 1) * stride + 2 * rr))
+    else {
         return false;
     };
-    // All lines but the last are whole rows (cheap exact chunks).
-    let Some((body, last)) = win.split_at_mut_checked((NW - 1) * stride) else {
-        return false;
-    };
-    let mut last = last.first_chunk_mut::<W>();
-    let mut it = body.chunks_exact_mut(stride);
-    let mut rows: [&mut [u16; W]; NW] = lines_w!(j => {
-        let r = if j + 1 < NW {
-            it.next().and_then(|r| r.first_chunk_mut::<W>())
-        } else {
-            last.take()
-        };
-        match r {
-            Some(r) => r,
-            None => return false,
-        }
-    });
-    let (valid, wide, w16, th) = masks16::<SIZE>(sz, lv, lut, bd);
-    let px = px(bd);
+    let (valid, wide, w16, th) = masks16::<SIZE, BD>(sz, lv, lut);
+    let px = px::<BD>();
     let mut s = [zero(); 14];
     if SIZE == 4 {
-        s[5..9].copy_from_slice(&cols4_16(&rows, 0));
-    } else {
-        s[3..11].copy_from_slice(&cols8_16(&rows, rr - 4));
+        s[5..9].copy_from_slice(&cols4_16(win, stride));
+    } else if let Some(w) = win.get(rr - 4..) {
+        s[3..11].copy_from_slice(&cols8_16(w, stride));
     }
     let (mut m, flat) = core16::<SIZE>(&mut s, valid, wide, &th, &px);
     if SIZE >= 8 && m == 3 {
         let mut f8 = flat;
         let f16 = mw_and(flat, w16);
         if SIZE == 16 && mw_any(f16) {
-            let lo = cols4_16(&rows, 0);
-            let hi = cols4_16(&rows, 10);
+            let lo = cols4_16(win, stride);
+            let hi = win.get(10..).map_or([zero(); 4], |w| cols4_16(w, stride));
             s[0..3].copy_from_slice(&lo[0..3]);
             s[11..14].copy_from_slice(&hi[1..4]);
             let flat2 = flat2_16(&mut s, f16, &px);
@@ -1683,21 +1712,32 @@ fn vgroup16<const SIZE: usize, const W: usize>(
     }
     match m {
         0 => {}
-        1 | 2 => store_cols4_16(&mut rows, rr - 2, &s[5..9]),
-        3 => store_cols8_16(&mut rows, rr - 4, &s[3..11]),
+        1 | 2 => {
+            if let Some(w) = win.get_mut(rr - 2..) {
+                store_cols4_16(w, stride, &s[5..9]);
+            }
+        }
+        3 => {
+            if let Some(w) = win.get_mut(rr - 4..) {
+                store_cols8_16(w, stride, &s[3..11]);
+            }
+        }
         _ => {
-            store_cols4_16(&mut rows, rr - 6, &s[1..5]);
-            store_cols8_16(&mut rows, rr - 2, &s[5..13]);
+            if let Some(w) = win.get_mut(rr - 6..) {
+                store_cols4_16(w, stride, &s[1..5]);
+            }
+            if let Some(w) = win.get_mut(rr - 2..) {
+                store_cols8_16(w, stride, &s[5..13]);
+            }
         }
     }
     true
 }
 
-/// 16-bit lane version of [`edge8`] (bit depth `bd`, 10 or 12).
-#[allow(clippy::too_many_arguments)]
+/// 16-bit lane version of [`edge8`] (bit depth `BD`, 10 or 12).
 #[inline]
 #[target_feature(enable = "avx2")]
-fn edge16<const VERT: bool>(
+fn edge16<const VERT: bool, const BD: u32>(
     buf: &mut [u16],
     stride: usize,
     x: usize,
@@ -1705,44 +1745,58 @@ fn edge16<const VERT: bool>(
     sizes: &[u8],
     levels: &[u8],
     lut: &[FilterLimits; 64],
-    bd: u32,
 ) -> usize {
-    if stride == 0 || stride > 0x0fff_ffff || !(10..=12).contains(&bd) {
+    const { assert!(BD == 10 || BD == 12) };
+    if stride == 0 || stride > 0x0fff_ffff {
         return 0;
     }
-    let (sg, _) = sizes.as_chunks::<GSW>();
-    let (lg, _) = levels.as_chunks::<GSW>();
-    for (g, (sz, lv)) in sg.iter().zip(lg).enumerate() {
-        let maxs = sz.iter().fold(0, |a, &b| a.max(b));
-        if maxs == 0 {
+    let ngroups = sizes.len().min(levels.len()) / GSW;
+    if ngroups == 0 {
+        return 0;
+    }
+    let step = if VERT { (4 * GSW) * stride } else { 4 * GSW };
+    let Some(pos0) = y.checked_mul(stride).and_then(|v| v.checked_add(x)) else {
+        return 0;
+    };
+    if (ngroups - 1)
+        .checked_mul(step)
+        .and_then(|d| pos0.checked_add(d))
+        .is_none()
+    {
+        return 0;
+    }
+    let mut g = 0;
+    while g < ngroups {
+        let (Some(sz), Some(lv)) = (group::<GSW>(sizes, g), group::<GSW>(levels, g)) else {
+            return g * GSW;
+        };
+        let or = size_or16(sz);
+        if or == 0 {
+            g = skip_zero::<GSW>(sizes, g + 1);
             continue;
         }
+        let pos = pos0 + g * step;
         let ok = if VERT {
-            let Some(pos) = row_pos(y, 4 * GSW * g, stride, x, 0) else {
-                return g * GSW;
-            };
-            match maxs {
-                4 => vgroup16::<4, 4>(buf, pos, stride, sz, lv, lut, bd),
-                6 => vgroup16::<6, 8>(buf, pos, stride, sz, lv, lut, bd),
-                8 => vgroup16::<8, 8>(buf, pos, stride, sz, lv, lut, bd),
-                _ => vgroup16::<16, 14>(buf, pos, stride, sz, lv, lut, bd),
+            match or {
+                1..=4 => vgroup16::<4, BD>(buf, pos, stride, sz, lv, lut),
+                5..=7 => vgroup16::<6, BD>(buf, pos, stride, sz, lv, lut),
+                8..=15 => vgroup16::<8, BD>(buf, pos, stride, sz, lv, lut),
+                _ => vgroup16::<16, BD>(buf, pos, stride, sz, lv, lut),
             }
         } else {
-            let Some(pos) = row_pos(y, 0, stride, x, 4 * GSW * g) else {
-                return g * GSW;
-            };
-            match maxs {
-                4 => hgroup16::<4>(buf, pos, stride, sz, lv, lut, bd),
-                6 => hgroup16::<6>(buf, pos, stride, sz, lv, lut, bd),
-                8 => hgroup16::<8>(buf, pos, stride, sz, lv, lut, bd),
-                _ => hgroup16::<16>(buf, pos, stride, sz, lv, lut, bd),
+            match or {
+                1..=4 => hgroup16::<4, BD>(buf, pos, stride, sz, lv, lut),
+                5..=7 => hgroup16::<6, BD>(buf, pos, stride, sz, lv, lut),
+                8..=15 => hgroup16::<8, BD>(buf, pos, stride, sz, lv, lut),
+                _ => hgroup16::<16, BD>(buf, pos, stride, sz, lv, lut),
             }
         };
         if !ok {
             return g * GSW;
         }
+        g += 1;
     }
-    sg.len().min(lg.len()) * GSW
+    ngroups * GSW
 }
 
 /// 8-bit whole edge kernel (`VERT`: vertical edge) for the edge
@@ -1768,7 +1822,7 @@ pub(super) fn edge_u8<const VERT: bool>(
 #[allow(clippy::too_many_arguments)]
 #[simd_entry]
 #[target_feature(enable = "avx2")]
-pub(super) fn edge_u16<const VERT: bool>(
+pub(super) fn edge_u16<const VERT: bool, const BD: u32>(
     buf: &mut [u16],
     stride: usize,
     x: usize,
@@ -1776,8 +1830,7 @@ pub(super) fn edge_u16<const VERT: bool>(
     sizes: &[u8],
     levels: &[u8],
     lut: &[FilterLimits; 64],
-    bd: u32,
     _token: impl SimdToken,
 ) -> usize {
-    edge16::<VERT>(buf, stride, x, y, sizes, levels, lut, bd)
+    edge16::<VERT, BD>(buf, stride, x, y, sizes, levels, lut)
 }
