@@ -797,6 +797,19 @@ fn copy_avm_planes(
     category: Category,
     plane_mappings: &[(usize, Plane)],
 ) -> AvifResult<()> {
+    let res = copy_avm_planes_impl(image, avm_image, category, plane_mappings);
+    if res.is_err() {
+        image.free_planes(category.planes());
+    }
+    res
+}
+
+fn copy_avm_planes_impl(
+    image: &mut Image,
+    avm_image: &avm_image_t,
+    category: Category,
+    plane_mappings: &[(usize, Plane)],
+) -> AvifResult<()> {
     // CrabbyAvif's Image assumes that a depth of 8 bits means an 8-bit buffer.
     // avm_image does not. The buffer depth depends on fmt|AVM_IMG_FMT_HIGHBITDEPTH, even for 8-bit values.
     if image.depth <= 8 && (avm_image.fmt & AVM_IMG_FMT_HIGHBITDEPTH) != 0 {
@@ -805,7 +818,7 @@ fn copy_avm_planes(
             let plane_width = image.width(dst_plane);
             let plane_height = image.height(dst_plane);
             if plane_width == 0 || plane_height == 0 {
-                continue;
+                return AvifError::unknown_error("AVM returned empty plane dimensions");
             }
             let src_plane = avm_image.planes[src_plane_idx] as *const u16;
             if src_plane.is_null() {
@@ -848,25 +861,45 @@ fn copy_avm_planes(
                 }
             }
         }
+    } else if image.depth > 8 && (avm_image.fmt & AVM_IMG_FMT_HIGHBITDEPTH) == 0 {
+        return AvifError::unknown_error("AVM returned an 8-bit buffer for a high bit depth image");
     } else {
         // Steal the pointers from the decoder's image directly.
+        let bytes_per_sample = if image.depth > 8 { 2u32 } else { 1u32 };
         for &(src_plane_idx, dst_plane) in plane_mappings {
-            let dst_idx = dst_plane.as_usize();
-            image.row_bytes[dst_idx] = avm_image.stride[src_plane_idx]
+            let plane_width = u32_from_usize(image.width(dst_plane))?;
+            let plane_height = u32_from_usize(image.height(dst_plane))?;
+            if plane_width == 0 || plane_height == 0 {
+                return AvifError::unknown_error("AVM returned empty plane dimensions");
+            }
+            let min_row_bytes = checked_mul!(plane_width, bytes_per_sample)?;
+            let row_bytes: u32 = avm_image.stride[src_plane_idx]
                 .try_into()
                 .map_err(AvifError::map_unknown_error)?;
-            image.planes[dst_idx] = Some(Pixels::from_raw_pointer(
+            if row_bytes < min_row_bytes {
+                return AvifError::unknown_error("AVM returned a stride smaller than width");
+            }
+            let pixels = Pixels::from_raw_pointer(
                 avm_image.planes[src_plane_idx],
                 image.depth.into(),
-                u32_from_usize(image.height(dst_plane))?,
-                image.row_bytes[dst_idx],
-            )?);
+                plane_height,
+                row_bytes,
+            )?;
+            let dst_idx = dst_plane.as_usize();
+            image.row_bytes[dst_idx] = row_bytes;
+            image.planes[dst_idx] = Some(pixels);
         }
     }
     Ok(())
 }
 
 fn assign_avm_alpha_plane(image: &mut Image, avm_alpha_image: &avm_image_t) -> AvifResult<()> {
+    if avm_alpha_image.d_w != image.width
+        || avm_alpha_image.d_h != image.height
+        || avm_alpha_image.bit_depth != image.depth as u32
+    {
+        return AvifError::decode_alpha_failed();
+    }
     image.free_planes(&A_PLANE);
     if !(image.depth <= 8 && (avm_alpha_image.fmt & AVM_IMG_FMT_HIGHBITDEPTH) != 0) {
         // Check that the alpha plane start pointer is distinct from the color plane start pointers.
@@ -1491,5 +1524,295 @@ fn avm_mismatched_uv_stride_rejected() -> Result<(), AvifError> {
     assert!(encoder
         .encode_image(&image, Category::Color, &config, &mut output_samples)
         .is_err());
+    Ok(())
+}
+
+#[test]
+fn avm_mismatched_embedded_alpha_dimensions_rejected() -> Result<(), AvifError> {
+    // Decoding an embedded alpha frame (mlayer_id == 1) whose dimensions differ from the color
+    // frame (mlayer_id == 0) must fail and must not leave any plane in the output image.
+    let mut image = Image {
+        width: 32,
+        height: 32,
+        depth: 8,
+        yuv_format: PixelFormat::Yuv420,
+        ..Default::default()
+    };
+    image.allocate_planes(Category::Color)?;
+    image.allocate_planes(Category::Alpha)?;
+    for plane in ALL_PLANES {
+        for y in 0..u32_from_usize(image.height(plane))? {
+            image.row_mut(plane, y)?.fill(128);
+        }
+    }
+    image.alpha_present = true;
+
+    let mut encoder = Avm::default();
+    let config = EncoderConfig {
+        quality: 90.0,
+        quality_alpha: 90.0,
+        speed: Some(9),
+        ..Default::default()
+    };
+    let mut output_samples = vec![];
+    encoder.encode_image(&image, Category::Color, &config, &mut output_samples)?;
+    // AVME_SET_SCALEMODE only applies to the next frame encoded by libavm, which is the color
+    // layer of the second image. Its embedded alpha layer keeps the dimensions of the image.
+    let scaling_mode = avm_scaling_mode_t {
+        h_scaling_mode: avm_scaling_mode_1d_AVME_ONETWO,
+        v_scaling_mode: avm_scaling_mode_1d_AVME_ONETWO,
+    };
+    let scaling_mode_ptr: *const avm_scaling_mode_t = &scaling_mode;
+    encoder.codec_control(avme_enc_control_id_AVME_SET_SCALEMODE, scaling_mode_ptr)?;
+    encoder.encode_image(&image, Category::Color, &config, &mut output_samples)?;
+    encoder.finish(&mut output_samples)?;
+    assert_eq!(output_samples.len(), 2);
+    let all_obus = output_samples[0].data_output_by_codec();
+    let config_obus = Av2CodecConfiguration::get_config_obus_range_and_count(all_obus)?;
+    let codec_config = Av2CodecConfiguration::from_av2_config_obus(
+        config_obus.count,
+        &all_obus[config_obus.range],
+    )?;
+
+    let mut decoder = Avm::default();
+    let mut decoded = Image {
+        alpha_present: true,
+        ..Default::default()
+    };
+    decoder.initialize(&DecoderConfig {
+        operating_point: 0,
+        all_layers: false,
+        width: image.width,
+        height: image.height,
+        depth: image.depth,
+        max_threads: 0,
+        image_size_limit: None,
+        max_input_size: 0,
+        codec_config: CodecConfiguration::Av2(codec_config),
+        category: Category::Color,
+        android_mediacodec_output_color_format: AndroidMediaCodecOutputColorFormat::default(),
+    })?;
+    // The color and alpha layers of the first image have the same dimensions.
+    decoder.get_next_image(
+        output_samples[0].sample_data()?,
+        0xff,
+        &mut decoded,
+        Category::Color,
+        None,
+        false,
+    )?;
+    assert!(decoded.planes.iter().all(Option::is_some));
+    assert_eq!(
+        decoder.get_next_image(
+            output_samples[1].sample_data()?,
+            0xff,
+            &mut decoded,
+            Category::Color,
+            None,
+            false
+        ),
+        Err(AvifError::DecodeAlphaFailed)
+    );
+    assert!(decoded.planes.iter().all(Option::is_none));
+    Ok(())
+}
+
+#[test]
+fn avm_alpha_dimension_depth_and_stride_checks() -> Result<(), AvifError> {
+    // Embedded alpha frames must match the color image dimensions and bit depth.
+    let mut image = Image {
+        width: 16,
+        height: 16,
+        depth: 8,
+        yuv_format: PixelFormat::Yuv420,
+        ..Default::default()
+    };
+    image.allocate_planes(Category::Color)?;
+
+    let mut alpha_buf = vec![0u8; 256];
+    // SAFETY: Zero-initializing C struct avm_image_t for unit test.
+    let mut bad_height_alpha: avm_image_t = unsafe { std::mem::zeroed() };
+    bad_height_alpha.fmt = avm_img_fmt_AVM_IMG_FMT_I420;
+    bad_height_alpha.d_w = 16;
+    bad_height_alpha.d_h = 4;
+    bad_height_alpha.bit_depth = 8;
+    bad_height_alpha.planes[0] = alpha_buf.as_mut_ptr();
+    bad_height_alpha.stride[0] = 16;
+    assert_eq!(
+        assign_avm_alpha_plane(&mut image, &bad_height_alpha),
+        Err(AvifError::DecodeAlphaFailed)
+    );
+
+    let mut bad_width_alpha = bad_height_alpha;
+    bad_width_alpha.d_w = 8;
+    bad_width_alpha.d_h = 16;
+    assert_eq!(
+        assign_avm_alpha_plane(&mut image, &bad_width_alpha),
+        Err(AvifError::DecodeAlphaFailed)
+    );
+
+    let mut bad_depth_alpha = bad_height_alpha;
+    bad_depth_alpha.d_h = 16;
+    bad_depth_alpha.bit_depth = 10;
+    assert_eq!(
+        assign_avm_alpha_plane(&mut image, &bad_depth_alpha),
+        Err(AvifError::DecodeAlphaFailed)
+    );
+
+    // Non-converted planes require row_bytes >= plane_width * bytes_per_sample.
+    let mut image10 = Image {
+        width: 8,
+        height: 4,
+        depth: 10,
+        yuv_format: PixelFormat::Yuv400,
+        ..Default::default()
+    };
+    let mut short_row_buf = vec![0u16; 32];
+    // SAFETY: Zero-initializing C struct avm_image_t for unit test.
+    let mut short_stride_img: avm_image_t = unsafe { std::mem::zeroed() };
+    short_stride_img.fmt = avm_img_fmt_AVM_IMG_FMT_I42016;
+    short_stride_img.d_w = 8;
+    short_stride_img.d_h = 4;
+    short_stride_img.bit_depth = 10;
+    short_stride_img.planes[0] = short_row_buf.as_mut_ptr().cast();
+    short_stride_img.stride[0] = 8; // Smaller than 8 * 2 = 16 bytes per row.
+    assert!(copy_avm_planes(
+        &mut image10,
+        &short_stride_img,
+        Category::Color,
+        &[(0, Plane::Y)]
+    )
+    .is_err());
+
+    let mut image8 = Image {
+        width: 8,
+        height: 4,
+        depth: 8,
+        yuv_format: PixelFormat::Yuv400,
+        ..Default::default()
+    };
+    let mut short_row_buf8 = vec![0u8; 32];
+    // SAFETY: Zero-initializing C struct avm_image_t for unit test.
+    let mut short_stride_img8: avm_image_t = unsafe { std::mem::zeroed() };
+    short_stride_img8.fmt = avm_img_fmt_AVM_IMG_FMT_I420;
+    short_stride_img8.d_w = 8;
+    short_stride_img8.d_h = 4;
+    short_stride_img8.bit_depth = 8;
+    short_stride_img8.planes[0] = short_row_buf8.as_mut_ptr();
+    short_stride_img8.stride[0] = 4; // Smaller than 8 bytes per row.
+    assert!(copy_avm_planes(
+        &mut image8,
+        &short_stride_img8,
+        Category::Color,
+        &[(0, Plane::Y)]
+    )
+    .is_err());
+
+    // High bit depth images without AVM_IMG_FMT_HIGHBITDEPTH must be rejected.
+    let mut non_hbd_img10 = short_stride_img;
+    non_hbd_img10.fmt = avm_img_fmt_AVM_IMG_FMT_I420;
+    non_hbd_img10.stride[0] = 16;
+    assert!(copy_avm_planes(
+        &mut image10,
+        &non_hbd_img10,
+        Category::Color,
+        &[(0, Plane::Y)]
+    )
+    .is_err());
+    assert!(image10.planes[Plane::Y.as_usize()].is_none());
+    assert_eq!(image10.row_bytes[Plane::Y.as_usize()], 0);
+
+    // Zero-dimension planes must be rejected on both borrowed and 8-bit HBD paths.
+    short_stride_img8.stride[0] = 8;
+    let mut empty_hbd_img8 = short_stride_img;
+    empty_hbd_img8.bit_depth = 8;
+    empty_hbd_img8.stride[0] = 16;
+    for (width, height) in [(0, 4), (8, 0)] {
+        for src_img in [&short_stride_img8, &empty_hbd_img8] {
+            let mut empty_dim_image = Image {
+                width,
+                height,
+                depth: 8,
+                yuv_format: PixelFormat::Yuv400,
+                ..Default::default()
+            };
+            assert!(copy_avm_planes(
+                &mut empty_dim_image,
+                src_img,
+                Category::Color,
+                &[(0, Plane::Y)]
+            )
+            .is_err());
+            assert!(empty_dim_image.planes[Plane::Y.as_usize()].is_none());
+            assert_eq!(empty_dim_image.row_bytes[Plane::Y.as_usize()], 0);
+        }
+
+        let mut empty_alpha_img = empty_hbd_img8;
+        empty_alpha_img.d_w = width;
+        empty_alpha_img.d_h = height;
+        let mut empty_alpha_dst = Image {
+            width,
+            height,
+            depth: 8,
+            yuv_format: PixelFormat::Yuv400,
+            ..Default::default()
+        };
+        assert!(assign_avm_alpha_plane(&mut empty_alpha_dst, &empty_alpha_img).is_err());
+        assert!(!empty_alpha_dst.alpha_present);
+        assert!(empty_alpha_dst.planes[Plane::A.as_usize()].is_none());
+    }
+
+    // Partial failure in a multi-plane copy must clear earlier planes on both paths.
+    let mut partial_borrowed_img = short_stride_img8;
+    partial_borrowed_img.stride[1] = 4; // Plane::U pointer remains null after Plane::Y succeeds.
+    let mut partial_hbd_img = empty_hbd_img8;
+    partial_hbd_img.stride[1] = 8; // Plane::U pointer remains null after allocate_planes + Plane::Y.
+    for partial_img in [&partial_borrowed_img, &partial_hbd_img] {
+        let mut partial_image = Image {
+            width: 8,
+            height: 4,
+            depth: 8,
+            yuv_format: PixelFormat::Yuv420,
+            ..Default::default()
+        };
+        assert!(copy_avm_planes(
+            &mut partial_image,
+            partial_img,
+            Category::Color,
+            &[(0, Plane::Y), (1, Plane::U), (2, Plane::V)]
+        )
+        .is_err());
+        for plane in YUV_PLANES {
+            assert!(partial_image.planes[plane.as_usize()].is_none());
+            assert_eq!(partial_image.row_bytes[plane.as_usize()], 0);
+        }
+    }
+
+    // Planes with valid dimensions and a large enough stride that Pixels::from_raw_pointer()
+    // still rejects (odd stride for 16-bit samples, null pointer) must stay unset.
+    let mut odd_stride_img = short_stride_img;
+    odd_stride_img.stride[0] = 17; // At least 8 * 2 = 16 bytes per row, but odd.
+    let mut null_plane_img8 = short_stride_img8;
+    null_plane_img8.planes[0] = std::ptr::null_mut();
+    for (depth, rejected_img) in [(10, &odd_stride_img), (8, &null_plane_img8)] {
+        let mut dst_image = Image {
+            width: 8,
+            height: 4,
+            depth,
+            yuv_format: PixelFormat::Yuv400,
+            ..Default::default()
+        };
+        assert_eq!(
+            copy_avm_planes(
+                &mut dst_image,
+                rejected_img,
+                Category::Color,
+                &[(0, Plane::Y)]
+            ),
+            Err(AvifError::NoContent)
+        );
+        assert_eq!(dst_image.row_bytes[Plane::Y.as_usize()], 0);
+        assert!(dst_image.planes[Plane::Y.as_usize()].is_none());
+    }
     Ok(())
 }
