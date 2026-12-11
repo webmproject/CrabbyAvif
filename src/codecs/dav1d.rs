@@ -46,6 +46,35 @@ pub struct Dav1d {
     low_latency: bool,
 }
 
+// SAFETY: `Dav1d` owns its `Dav1dContext` exclusively (with `dav1d`'s default allocator and no
+// thread-local state or mutexes held across `dav1d_*` calls). The compile-time check below
+// enforces that all other fields (`picture`, `config`, `low_latency`) remain `Send`, so `&mut Dav1d`
+// and owned `Dav1d` values can safely move between threads when accesses do not overlap.
+unsafe impl Send for Dav1d {}
+
+const _: fn(&Dav1d) = {
+    fn assert_send<T: Send>(_: &T) {}
+    fn check(dav1d: &Dav1d) {
+        let Dav1d {
+            context: _,
+            picture,
+            config,
+            low_latency,
+        } = dav1d;
+        assert_send(picture);
+        assert_send(config);
+        assert_send(low_latency);
+    }
+    check
+};
+
+// SAFETY: All `Dav1d` decoding methods wait for `dav1d` worker threads and `std::thread::scope`
+// workers to finish before returning (including on error paths, where `image` planes are cleared
+// rather than populated with partial `PointerSlice`s). Any `PointerSlice` written into `image`
+// references `self.picture` (`Arc<Dav1dPictureWrapper>: Send + Sync`), whose `Dav1dMemPool`
+// buffers remain immutable and live until the next decode, `initialize()`, or `Drop` of `self`.
+unsafe impl crate::codecs::SendDecoder for Dav1d {}
+
 // See https://code.videolan.org/videolan/dav1d/-/blob/9849ede1304da1443cfb4a86f197765081034205/include/dav1d/common.h#L55-59
 const DAV1D_EAGAIN: i32 = if libc::EPERM > 0 { -libc::EAGAIN } else { libc::EAGAIN };
 
@@ -818,6 +847,10 @@ impl Decoder for Dav1d {
             unsafe { Self::decode_payloads_on_context(context, payloads, spatial_id)? };
         self.set_picture_and_image(Arc::new(next_picture), image, category)
     }
+
+    fn as_send_mut(&mut self) -> Option<&mut dyn crate::codecs::SendDecoder> {
+        Some(self)
+    }
 }
 
 impl Drop for Dav1d {
@@ -1000,5 +1033,54 @@ mod tests {
             Dav1d::sequence_frame_delay(&make_config(8192, 8192, 8), 8),
             0
         );
+    }
+
+    #[test]
+    fn dav1d_is_send() {
+        let mut dav1d = Dav1d::default();
+        dav1d
+            .initialize(&DecoderConfig {
+                operating_point: 0,
+                all_layers: false,
+                width: 64,
+                height: 64,
+                depth: 8,
+                max_threads: 2,
+                image_size_limit: None,
+                max_input_size: 0,
+                codec_config: CodecConfiguration::Av1(Av1CodecConfiguration::default()),
+                category: Category::Color,
+                android_mediacodec_output_color_format: AndroidMediaCodecOutputColorFormat::default(
+                ),
+            })
+            .unwrap();
+        let mut image = Image::default();
+        // Open `Dav1dContext` on this thread first so the scoped thread exercises a live context.
+        assert!(dav1d
+            .get_last_image(&[vec![0xff, 0x00]], 0, &mut image, Category::Color)
+            .is_err());
+        assert!(dav1d.context.is_some());
+
+        let send_dav1d = dav1d.as_send_mut().unwrap();
+        // SAFETY: `image` has no planes and outlives `std::thread::scope`.
+        let mut send_image = unsafe { crate::codecs::SendImageMut::new(&mut image) };
+        let codec_choice = std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    assert!(send_dav1d
+                        .get_last_image(
+                            &[vec![0xff, 0x00]],
+                            0,
+                            send_image.as_mut(),
+                            Category::Color,
+                        )
+                        .is_err());
+                    send_dav1d.codec()
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(codec_choice, CodecChoice::Dav1d);
+        assert!(dav1d.context.is_some());
     }
 }
