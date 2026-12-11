@@ -3460,6 +3460,41 @@ impl Decoder {
             && cfg!(feature = "dav1d")
     }
 
+    // Whether decode_until() can decode the color and alpha tracks of an image sequence at the
+    // same time rather than one after the other. Each track keeps its own codec instance with
+    // max_threads threads, so up to twice max_threads threads decode at the same time (intentional
+    // so the color track stays fully threaded once the 1-plane alpha track finishes). With a
+    // single thread, the tracks are decoded one after the other so that only one thread decodes.
+    #[allow(dead_code)] // Used in a follow-up change.
+    fn can_decode_alpha_concurrently(&self) -> bool {
+        // Match dav1d's conversion: an out-of-range thread count falls back to 1 thread.
+        if i32::try_from(self.settings.max_threads).unwrap_or(1) < 2
+            || !self.can_use_decode_until()
+            || !matches!(
+                self.settings.image_content_to_decode,
+                ImageContentType::ColorAndAlpha | ImageContentType::All
+            )
+        {
+            return false;
+        }
+        let (Some(color_tile), Some(alpha_tile)) = (
+            self.tiles[DecodingItem::COLOR.usize()].first(),
+            self.tiles[DecodingItem::ALPHA.usize()].first(),
+        ) else {
+            return false;
+        };
+        if color_tile.codec_index == alpha_tile.codec_index {
+            return false;
+        }
+        let (Some(color_codec), Some(alpha_codec)) = (
+            self.codecs.get(color_tile.codec_index),
+            self.codecs.get(alpha_tile.codec_index),
+        ) else {
+            return false;
+        };
+        color_codec.codec() == CodecChoice::Dav1d && alpha_codec.codec() == CodecChoice::Dav1d
+    }
+
     fn decode_tiles(
         &mut self,
         image_index: usize,
@@ -4606,6 +4641,171 @@ mod tests {
         decoder.populate_source_item_ids(1)?;
         let adopted_icc = find_icc_shared(&decoder.items.get(&1).unwrap().properties)?.unwrap();
         assert!(std::sync::Arc::ptr_eq(&icc, adopted_icc));
+        Ok(())
+    }
+
+    struct DummyCodec(CodecChoice);
+
+    impl crate::codecs::Decoder for DummyCodec {
+        fn codec(&self) -> CodecChoice {
+            self.0
+        }
+        fn initialize(&mut self, _config: &DecoderConfig) -> AvifResult<()> {
+            Ok(())
+        }
+        fn get_next_image(
+            &mut self,
+            _av1_payload: &[u8],
+            _spatial_id: u8,
+            _image: &mut Image,
+            _category: Category,
+            _item: Option<&Item>,
+            _signal_eos: bool,
+        ) -> AvifResult<()> {
+            AvifError::not_implemented()
+        }
+        fn get_next_image_grid(
+            &mut self,
+            _payloads: &[Vec<u8>],
+            _spatial_id: u8,
+            _grid_image_helper: &mut GridImageHelper,
+        ) -> AvifResult<()> {
+            AvifError::not_implemented()
+        }
+        fn get_last_image(
+            &mut self,
+            _payloads: &[Vec<u8>],
+            _spatial_id: u8,
+            _image: &mut Image,
+            _category: Category,
+        ) -> AvifResult<()> {
+            AvifError::not_implemented()
+        }
+    }
+
+    fn make_test_sequence_tile() -> Tile {
+        Tile {
+            width: 0,
+            height: 0,
+            operating_point: 0,
+            image: Image::default(),
+            input: DecodeInput::default(),
+            codec_index: 0,
+            codec_config: CodecConfiguration::Av1(Av1CodecConfiguration::default()),
+        }
+    }
+
+    #[test]
+    fn can_decode_alpha_concurrently_checks_settings() {
+        let mut tiles: [Vec<Tile>; DecodingItem::COUNT] = Default::default();
+        tiles[DecodingItem::COLOR.usize()].push(make_test_sequence_tile());
+        let mut alpha_tile = make_test_sequence_tile();
+        alpha_tile.codec_index = 1;
+        tiles[DecodingItem::ALPHA.usize()].push(alpha_tile);
+        let mut decoder = Decoder {
+            source: Source::Tracks,
+            image: Image {
+                image_sequence_track_present: true,
+                ..Default::default()
+            },
+            settings: Settings {
+                max_threads: 2,
+                image_content_to_decode: ImageContentType::ColorAndAlpha,
+                ..Default::default()
+            },
+            tiles,
+            ..Default::default()
+        };
+
+        // Fail closed before codecs are created.
+        assert!(!decoder.can_decode_alpha_concurrently());
+
+        decoder.codecs = vec![
+            Box::new(DummyCodec(CodecChoice::Dav1d)),
+            Box::new(DummyCodec(CodecChoice::Dav1d)),
+        ];
+
+        let expected_sequence = cfg!(feature = "dav1d");
+        assert_eq!(decoder.can_decode_alpha_concurrently(), expected_sequence);
+
+        decoder.settings.max_threads = 0;
+        assert!(!decoder.can_decode_alpha_concurrently());
+        decoder.settings.max_threads = 1;
+        assert!(!decoder.can_decode_alpha_concurrently());
+        decoder.settings.max_threads = u32::MAX;
+        assert!(!decoder.can_decode_alpha_concurrently());
+
+        decoder.settings.max_threads = 2;
+        decoder.settings.image_content_to_decode = ImageContentType::ColorAndAlpha;
+        assert_eq!(decoder.can_decode_alpha_concurrently(), expected_sequence);
+
+        decoder.settings.image_content_to_decode = ImageContentType::All;
+        assert_eq!(decoder.can_decode_alpha_concurrently(), expected_sequence);
+
+        decoder.settings.image_content_to_decode = ImageContentType::Color;
+        assert!(!decoder.can_decode_alpha_concurrently());
+
+        decoder.settings.image_content_to_decode = ImageContentType::ColorAndAlpha;
+        decoder.image.image_sequence_track_present = false;
+        assert!(!decoder.can_decode_alpha_concurrently());
+        decoder.image.image_sequence_track_present = true;
+
+        decoder.source = Source::PrimaryItem;
+        assert!(!decoder.can_decode_alpha_concurrently());
+        decoder.source = Source::Tracks;
+
+        decoder.codecs[0] = Box::new(DummyCodec(CodecChoice::MediaCodec));
+        assert!(!decoder.can_decode_alpha_concurrently());
+        decoder.codecs[0] = Box::new(DummyCodec(CodecChoice::Dav1d));
+        decoder.codecs[1] = Box::new(DummyCodec(CodecChoice::MediaCodec));
+        assert!(!decoder.can_decode_alpha_concurrently());
+        decoder.codecs[1] = Box::new(DummyCodec(CodecChoice::Dav1d));
+
+        decoder.tiles[DecodingItem::ALPHA.usize()].clear();
+        assert!(!decoder.can_decode_alpha_concurrently());
+        let mut alpha_tile = make_test_sequence_tile();
+        alpha_tile.codec_index = 1;
+        decoder.tiles[DecodingItem::ALPHA.usize()].push(alpha_tile);
+        decoder.tiles[DecodingItem::COLOR.usize()].clear();
+        assert!(!decoder.can_decode_alpha_concurrently());
+    }
+
+    #[cfg(feature = "dav1d")]
+    #[test]
+    fn can_decode_alpha_concurrently_checks_populated_codecs() -> AvifResult<()> {
+        let make_decoder = |image_content_to_decode| {
+            let mut tiles: [Vec<Tile>; DecodingItem::COUNT] = Default::default();
+            tiles[DecodingItem::COLOR.usize()].push(make_test_sequence_tile());
+            tiles[DecodingItem::ALPHA.usize()].push(make_test_sequence_tile());
+            Decoder {
+                source: Source::Tracks,
+                image: Image {
+                    image_sequence_track_present: true,
+                    ..Default::default()
+                },
+                settings: Settings {
+                    max_threads: 2,
+                    codec_choice: CodecChoice::Dav1d,
+                    image_content_to_decode,
+                    ..Default::default()
+                },
+                tiles,
+                ..Default::default()
+            }
+        };
+
+        // Expanding image_content_to_decode after create_codecs() leaves alpha at codec_index 0.
+        let mut decoder = make_decoder(ImageContentType::Color);
+        decoder.create_codecs()?;
+        decoder.settings.image_content_to_decode = ImageContentType::ColorAndAlpha;
+        assert!(!decoder.can_decode_alpha_concurrently());
+
+        // Distinct Dav1d codecs allow concurrent decoding, while invalid indices do not.
+        let mut decoder = make_decoder(ImageContentType::ColorAndAlpha);
+        decoder.create_codecs()?;
+        assert!(decoder.can_decode_alpha_concurrently());
+        decoder.tiles[DecodingItem::ALPHA.usize()][0].codec_index = decoder.codecs.len();
+        assert!(!decoder.can_decode_alpha_concurrently());
         Ok(())
     }
 }
