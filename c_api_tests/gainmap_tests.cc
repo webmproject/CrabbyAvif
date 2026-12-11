@@ -560,6 +560,41 @@ TEST(GainMapTest, DestroyFreesAltIcc) {
   avifGainMapDestroy(gain_map);
 }
 
+TEST(GainMapTest, CreateDefaults) {
+  GainMapPtr gain_map(avifGainMapCreate());
+  ASSERT_NE(gain_map, nullptr);
+  EXPECT_EQ(gain_map->image, nullptr);
+  EXPECT_EQ(gain_map->useBaseColorSpace, AVIF_TRUE);
+  for (int c = 0; c < 3; ++c) {
+    EXPECT_EQ(gain_map->gainMapMin[c].n, 0);
+    EXPECT_EQ(gain_map->gainMapMin[c].d, 1u);
+    EXPECT_EQ(gain_map->gainMapMax[c].n, 0);
+    EXPECT_EQ(gain_map->gainMapMax[c].d, 1u);
+    EXPECT_EQ(gain_map->gainMapGamma[c].n, 1u);
+    EXPECT_EQ(gain_map->gainMapGamma[c].d, 1u);
+    EXPECT_EQ(gain_map->baseOffset[c].n, 0);
+    EXPECT_EQ(gain_map->baseOffset[c].d, 1u);
+    EXPECT_EQ(gain_map->alternateOffset[c].n, 0);
+    EXPECT_EQ(gain_map->alternateOffset[c].d, 1u);
+  }
+  EXPECT_EQ(gain_map->baseHdrHeadroom.n, 0u);
+  EXPECT_EQ(gain_map->baseHdrHeadroom.d, 1u);
+  EXPECT_EQ(gain_map->alternateHdrHeadroom.n, 0u);
+  EXPECT_EQ(gain_map->alternateHdrHeadroom.d, 1u);
+  EXPECT_EQ(gain_map->altICC.data, nullptr);
+  EXPECT_EQ(gain_map->altICC.size, 0u);
+  EXPECT_EQ(gain_map->altColorPrimaries, AVIF_COLOR_PRIMARIES_UNSPECIFIED);
+  EXPECT_EQ(gain_map->altTransferCharacteristics,
+            AVIF_TRANSFER_CHARACTERISTICS_UNSPECIFIED);
+  EXPECT_EQ(gain_map->altMatrixCoefficients,
+            AVIF_MATRIX_COEFFICIENTS_UNSPECIFIED);
+  EXPECT_EQ(gain_map->altYUVRange, AVIF_RANGE_FULL);
+  EXPECT_EQ(gain_map->altDepth, 0u);
+  EXPECT_EQ(gain_map->altPlaneCount, 0u);
+  EXPECT_EQ(gain_map->altCLLI.maxCLL, 0u);
+  EXPECT_EQ(gain_map->altCLLI.maxPALL, 0u);
+}
+
 }  // namespace
 }  // namespace avif
 

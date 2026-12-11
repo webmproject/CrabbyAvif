@@ -464,38 +464,29 @@ pub struct avifPixelFormatInfo {
 }
 
 /// # Safety
-/// If `info` is non-null, it must be properly aligned and point to an initialized
-/// `avifPixelFormatInfo` valid for exclusive writes during this call. Passing null is safe and is
-/// a no-op.
+/// If `info` is non-null, it must be properly aligned and point to memory valid for
+/// exclusive writes of `avifPixelFormatInfo` during this call (it need not be initialized).
+/// Passing null is safe and is a no-op.
 #[no_mangle]
 pub unsafe extern "C" fn crabby_avifGetPixelFormatInfo(
     format: PixelFormat,
     info: *mut avifPixelFormatInfo,
 ) {
     check_pointer_or_return!(info);
-    let info = deref_mut!(info);
-    match format {
-        PixelFormat::Yuv444 => {
-            info.chromaShiftX = 0;
-            info.chromaShiftY = 0;
-            info.monochrome = AVIF_FALSE;
-        }
-        PixelFormat::Yuv422 => {
-            info.chromaShiftX = 1;
-            info.chromaShiftY = 0;
-            info.monochrome = AVIF_FALSE;
-        }
-        PixelFormat::Yuv420 => {
-            info.chromaShiftX = 1;
-            info.chromaShiftY = 1;
-            info.monochrome = AVIF_FALSE;
-        }
-        PixelFormat::Yuv400 => {
-            info.chromaShiftX = 1;
-            info.chromaShiftY = 1;
-            info.monochrome = AVIF_TRUE;
-        }
-        _ => {}
+    let (monochrome, chromaShiftX, chromaShiftY) = match format {
+        PixelFormat::Yuv422 => (AVIF_FALSE, 1, 0),
+        PixelFormat::Yuv420 => (AVIF_FALSE, 1, 1),
+        PixelFormat::Yuv400 => (AVIF_TRUE, 1, 1),
+        _ => (AVIF_FALSE, 0, 0),
+    };
+    // SAFETY: `info` is non-null (checked above) and, by caller precondition, properly aligned
+    // and valid for exclusive writes of `avifPixelFormatInfo` during this call.
+    unsafe {
+        info.write(avifPixelFormatInfo {
+            monochrome,
+            chromaShiftX,
+            chromaShiftY,
+        });
     }
 }
 

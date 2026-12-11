@@ -51,6 +51,21 @@ TEST(ImageTest, Create) {
                               std::numeric_limits<uint32_t>::max(),
                               /*depth=*/16, AVIF_PIXEL_FORMAT_NONE));
   EXPECT_NE(image, nullptr);
+  image.reset(avifImageCreate(64, 64, /*depth=*/17, AVIF_PIXEL_FORMAT_NONE));
+  EXPECT_EQ(image, nullptr);
+  image.reset(avifImageCreate(64, 64, /*depth=*/264, AVIF_PIXEL_FORMAT_NONE));
+  EXPECT_EQ(image, nullptr);
+}
+
+TEST(ImageTest, GetPixelFormatInfoNoneZeroesInfo) {
+  avifPixelFormatInfo info;
+  info.monochrome = 99;
+  info.chromaShiftX = 99;
+  info.chromaShiftY = 99;
+  avifGetPixelFormatInfo(AVIF_PIXEL_FORMAT_NONE, &info);
+  EXPECT_EQ(info.monochrome, AVIF_FALSE);
+  EXPECT_EQ(info.chromaShiftX, 0);
+  EXPECT_EQ(info.chromaShiftY, 0);
 }
 
 void TestAllocation(uint32_t width, uint32_t height, uint32_t depth,

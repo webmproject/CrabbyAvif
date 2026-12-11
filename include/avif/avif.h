@@ -1227,9 +1227,9 @@ avifBool crabby_avifCleanApertureBoxConvertCropRect(avifCleanApertureBox *clap,
                                                     avifDiagnostics *_diag);
 
 /// # Safety
-/// If `info` is non-null, it must be properly aligned and point to an initialized
-/// `avifPixelFormatInfo` valid for exclusive writes during this call. Passing null is safe and is
-/// a no-op.
+/// If `info` is non-null, it must be properly aligned and point to memory valid for
+/// exclusive writes of `avifPixelFormatInfo` during this call (it need not be initialized).
+/// Passing null is safe and is a no-op.
 void crabby_avifGetPixelFormatInfo(avifPixelFormat format, avifPixelFormatInfo *info);
 
 /// # Safety

@@ -225,7 +225,7 @@ impl avifImage {
         image::Image {
             width: self.width,
             height: self.height,
-            depth: self.depth as u8,
+            depth: u8::try_from(self.depth).unwrap_or(0),
             yuv_format: self.yuvFormat,
             yuv_range: self.yuvRange,
             chroma_sample_position: self.yuvChromaSamplePosition,
@@ -459,6 +459,9 @@ pub extern "C" fn crabby_avifImageCreate(
     depth: u32,
     yuvFormat: PixelFormat,
 ) -> *mut avifImage {
+    if depth > 16 {
+        return std::ptr::null_mut();
+    }
     Box::into_raw(Box::new(avifImage {
         width,
         height,
