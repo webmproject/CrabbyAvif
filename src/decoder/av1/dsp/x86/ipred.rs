@@ -16,7 +16,7 @@
 //!
 //! [`Dsp::predict_intra`] is replaced by one entry per pixel type and bit
 //! depth. Blocks for which the `std::simd` predictor is as fast or faster
-//! (DC, V, H, filter intra, 4x4 z3) go straight to it; the others enter a
+//! (DC, V, H, filter intra) go straight to it; the others enter a
 //! `#[simd_entry]` AVX2 function that dispatches on the mode and block
 //! size to the kernels of the submodules. The heavier kernels are
 //! `#[inline(never)]` so that the common small blocks do not pay for a
@@ -26,12 +26,15 @@
 //!   the 16-lane unit layout.
 //! * [`nondir`]: smooth, smooth vertical / horizontal and paeth.
 //! * [`dir`]: directional prediction with edge filter and upsampling.
+//! * [`small`]: directional prediction of blocks with `w + h <= 16` in
+//!   registers.
 //!
 //! The AVX-512 tier currently uses the AVX2 kernels.
 
 mod common;
 mod dir;
 mod nondir;
+mod small;
 
 use simd_tokens::{simd_entry, Avx2Token, SimdToken};
 
@@ -66,24 +69,20 @@ const H_PRED: u8 = IntraMode::H_PRED as u8;
 const D135_PRED: u8 = IntraMode::D135_PRED as u8;
 const D113_PRED: u8 = IntraMode::D113_PRED as u8;
 const D157_PRED: u8 = IntraMode::D157_PRED as u8;
-const D203_PRED: u8 = IntraMode::D203_PRED as u8;
 
 /// True for the blocks predicted by the `std::simd` predictor: DC, V and H
-/// (no faster AVX2 version), filter intra (latency bound), 4x4 z3 and
-/// large z2.
+/// (no faster AVX2 version), filter intra (latency bound) and large z2.
 #[inline(always)]
 fn use_simd(p: &IntraPredParams) -> bool {
     if p.filter_intra_mode.is_some() {
         return true;
     }
-    let tiny = p.w == 4 && p.h == 4;
     let large = p.w > 8 || p.h > 8;
     match p.mode {
         DC_PRED => true,
         V_PRED => p.angle_delta == 0 || (large && p.angle_delta > 0),
-        H_PRED => p.angle_delta == 0 || (large && p.angle_delta < 0) || (tiny && p.angle_delta > 0),
+        H_PRED => p.angle_delta == 0 || (large && p.angle_delta < 0),
         D135_PRED | D113_PRED | D157_PRED => large,
-        D203_PRED => tiny,
         _ => false,
     }
 }
@@ -223,7 +222,7 @@ mod tests {
             && ipred::use_upsample(p.w, p.h, p.smooth_filter_type, angle - 90);
         let ul = p.enable_intra_edge_filter
             && ipred::use_upsample(p.w, p.h, p.smooth_filter_type, angle - 180);
-        let u16_non_up = std::mem::size_of::<T>() > 1 && BD <= 10 && !ua && !ul;
+        let u16_non_up = std::mem::size_of::<T>() > 1 && BD <= 10 && !ua && !ul && p.w + p.h > 8;
         !u16_non_up && !(p.w == 8 && ua) && !(p.h == 8 && ul)
     }
 

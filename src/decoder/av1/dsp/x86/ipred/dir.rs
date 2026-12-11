@@ -26,9 +26,11 @@
 //!   columns `base_j - base_{j0}` is at most 11 (dy <= 40), so each row is
 //!   a 16-entry `pshufb` table lookup in a window of the left buffer, with
 //!   per-block constant indices.
-//! * z2 (90 < pAngle < 180): small blocks (w, h <= 8) compute the above
-//!   and left based predictions of every lane with 16-entry table lookups
-//!   and blend them; larger blocks use the `std::simd` predictor.
+//! * z2 (90 < pAngle < 180): only blocks with `w + h <= 16` (see
+//!   below); larger blocks use the `std::simd` predictor.
+//!
+//! Blocks with `w + h <= 16` (4x4, 4x8, 8x4, 8x8; most directional
+//! blocks) keep their edges in registers instead, see `small`.
 
 use std::arch::x86_64::*;
 
@@ -36,6 +38,7 @@ use safe_unaligned_simd::x86_64::{_mm256_loadu_si256, _mm256_storeu_si256, _mm_l
 
 use super::common::*;
 use super::nondir::by_w;
+use super::small;
 use crate::decoder::av1::dsp::ipred::{
     edge_filter_strength, use_upsample, IntraEdges, IntraPredParams, DR_INTRA_DERIVATIVE, MAX_EDGE,
 };
@@ -46,8 +49,6 @@ const OFF: usize = 16;
 /// Length of an edge buffer for any block: `OFF`, up to 128 edge samples,
 /// and the replicated tail read by z1 / the window reads of z3.
 const EB: usize = 256;
-/// Length of an edge buffer for blocks with `w + h <= 16`.
-const EB_SMALL: usize = 64;
 
 /// Prepared directional edge (`u16` samples, spec index `k` at
 /// `OFF + k`).
@@ -81,13 +82,14 @@ pub(super) fn predict<T: Pixel, const BD: u32>(
         };
         let num_px = (w as i32).min(p.max_x - p.x + 1) + h as i32 + 1;
         return if n <= 16 {
-            let mut buf = [0u16; EB_SMALL];
-            prepare::<T, EB_SMALL, 1, BD>(&mut buf, &e.above, e.top_left, n, num_px, strength, up)
-                .and_then(|()| match w {
-                    4 => z1::<T, EB_SMALL, 4>(dst, stride, &buf, h, dx, up),
-                    8 => z1::<T, EB_SMALL, 8>(dst, stride, &buf, h, dx, up),
-                    _ => None,
-                })
+            let (t0, t1) = prepare_small::<T, BD>(&e.above, e.top_left, n, num_px, strength, up);
+            match (w, up) {
+                (4, false) => small::z1::<T, 4, false>(dst, stride, t0, t1, h, dx),
+                (4, true) => small::z1::<T, 4, true>(dst, stride, t0, t1, h, dx),
+                (8, false) => small::z1::<T, 8, false>(dst, stride, t0, t1, h, dx),
+                (8, true) => small::z1::<T, 8, true>(dst, stride, t0, t1, h, dx),
+                _ => None,
+            }
         } else {
             let mut buf = [0u16; EB];
             prepare::<T, EB, 5, BD>(&mut buf, &e.above, e.top_left, n, num_px, strength, false)
@@ -108,13 +110,14 @@ pub(super) fn predict<T: Pixel, const BD: u32>(
         };
         let num_px = (h as i32).min(p.max_y - p.y + 1) + w as i32 + 1;
         return if n <= 16 {
-            let mut buf = [0u16; EB_SMALL];
-            prepare::<T, EB_SMALL, 0, BD>(&mut buf, &e.left, e.top_left, n, num_px, strength, up)
-                .and_then(|()| match w {
-                    4 => z3::<T, EB_SMALL, 4>(dst, stride, &buf, h, dy, up),
-                    8 => z3::<T, EB_SMALL, 8>(dst, stride, &buf, h, dy, up),
-                    _ => None,
-                })
+            let (t0, t1) = prepare_small::<T, BD>(&e.left, e.top_left, n, num_px, strength, up);
+            match (w, up) {
+                (4, false) => small::z3::<T, 4, false>(dst, stride, t0, t1, h, dy),
+                (4, true) => small::z3::<T, 4, true>(dst, stride, t0, t1, h, dy),
+                (8, false) => small::z3::<T, 8, false>(dst, stride, t0, t1, h, dy),
+                (8, true) => small::z3::<T, 8, true>(dst, stride, t0, t1, h, dy),
+                _ => None,
+            }
         } else {
             let mut buf = [0u16; EB];
             prepare::<T, EB, 0, BD>(&mut buf, &e.left, e.top_left, n, num_px, strength, false)
@@ -134,50 +137,103 @@ pub(super) fn predict<T: Pixel, const BD: u32>(
     };
     let ua = filter && use_upsample(w, h, ft, angle - 90);
     let ul = filter && use_upsample(w, h, ft, angle - 180);
-    // The `std::simd` predictor has a faster register kernel for these.
-    if !is_u8::<T>() && BD <= 10 && !ua && !ul {
-        return false;
-    }
     // The 16-entry tables hold spec indices -2..=13.
     if (w == 8 && ua) || (h == 8 && ul) {
         return false;
     }
-    // w + h <= 16 < 24: no corner filter.
-    let mut above = [0u16; EB_SMALL];
-    let mut left = [0u16; EB_SMALL];
-    if load_edge::<T, EB_SMALL>(&mut above, &e.above, e.top_left, w).is_none()
-        || load_edge::<T, EB_SMALL>(&mut left, &e.left, e.top_left, h).is_none()
-    {
+    // The `std::simd` predictor has a faster register kernel for these.
+    if !is_u8::<T>() && BD <= 10 && !ua && !ul && n > 8 {
         return false;
     }
-    if filter {
-        if p.have_above {
-            let strength = edge_filter_strength(w, h, ft, angle - 90);
-            let num_px = (w as i32).min(p.max_x - p.x + 1) + 1;
-            if filter_edge::<EB_SMALL>(&mut above, num_px, strength).is_none() {
-                return false;
-            }
-        }
-        if p.have_left {
-            let strength = edge_filter_strength(w, h, ft, angle - 180);
-            let num_px = (h as i32).min(p.max_y - p.y + 1) + 1;
-            if filter_edge::<EB_SMALL>(&mut left, num_px, strength).is_none() {
-                return false;
-            }
-        }
-        if ua && upsample::<EB_SMALL, BD>(&mut above, w).is_none() {
-            return false;
-        }
-        if ul && upsample::<EB_SMALL, BD>(&mut left, h).is_none() {
-            return false;
-        }
-    }
+    // w + h <= 16 < 24: no corner filter.
+    let (sa, sl) = if filter {
+        (
+            edge_filter_strength(w, h, ft, angle - 90),
+            edge_filter_strength(w, h, ft, angle - 180),
+        )
+    } else {
+        (0, 0)
+    };
+    let ta = prepare_small_z2::<T, BD>(
+        &e.above,
+        e.top_left,
+        w,
+        if p.have_above { sa } else { 0 },
+        (w as i32).min(p.max_x - p.x + 1) + 1,
+        ua,
+    );
+    let tl = prepare_small_z2::<T, BD>(
+        &e.left,
+        e.top_left,
+        h,
+        if p.have_left { sl } else { 0 },
+        (h as i32).min(p.max_y - p.y + 1) + 1,
+        ul,
+    );
     match w {
-        4 => z2_small::<T, 4>(dst, stride, &above, &left, h, dx, dy, ua, ul),
-        8 => z2_small::<T, 8>(dst, stride, &above, &left, h, dx, dy, ua, ul),
+        4 => small::z2::<T, 4>(dst, stride, ta, tl, h, dx, dy, ua, ul),
+        8 => small::z2::<T, 8>(dst, stride, ta, tl, h, dx, dy, ua, ul),
         _ => None,
     }
     .is_some()
+}
+
+/// Prepared edge of a z1 / z3 block with `n = w + h <= 16` in registers:
+/// spec indices 0..16 (0..32 with upsampling, second register).
+#[inline]
+#[target_feature(enable = "avx2")]
+fn prepare_small<T: Pixel, const BD: u32>(
+    src: &[T; MAX_EDGE],
+    corner: T,
+    n: usize,
+    num_px: i32,
+    strength: u32,
+    up: bool,
+) -> (__m256i, __m256i) {
+    let ev = small::edge16(src);
+    let c = small::splat(corner);
+    if up {
+        let last = small::splat(src.get(n.wrapping_sub(1)).copied().unwrap_or(corner));
+        let r = small::upsample16::<BD>(ev, c, last, n);
+        small::interleave_up(ev, r)
+    } else {
+        let f = if strength != 0 && num_px >= 2 {
+            let last = src.get(num_px as usize - 2).copied().unwrap_or(corner);
+            small::filter16(ev, c, small::splat(last), num_px, strength)
+        } else {
+            ev
+        };
+        (f, f)
+    }
+}
+
+/// Prepared above or left edge of a z2 block with `n` (4 or 8) samples on
+/// that side in a register: spec indices -2..14.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn prepare_small_z2<T: Pixel, const BD: u32>(
+    src: &[T; MAX_EDGE],
+    corner: T,
+    n: usize,
+    strength: u32,
+    num_px: i32,
+    up: bool,
+) -> __m256i {
+    let ev = small::edge16(src);
+    let c = small::splat(corner);
+    if up {
+        let last = small::splat(src.get(n.wrapping_sub(1)).copied().unwrap_or(corner));
+        let r = small::upsample16::<BD>(ev, c, last, n);
+        small::interleave_up_m2(ev, r, c)
+    } else {
+        let f = if strength != 0 && num_px >= 2 {
+            let last = src.get(num_px as usize - 2).copied().unwrap_or(corner);
+            small::filter16(ev, c, small::splat(last), num_px, strength)
+        } else {
+            ev
+        };
+        small::from_m2(f, c)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -585,80 +641,6 @@ fn z3<T: Pixel, const L: usize, const W: usize>(
             store_unit(&mut rows, interp(lookup(t, k0), lookup(t, k1), s10))?;
             i += unit_rows(W);
         }
-    }
-    Some(())
-}
-
-// ---------------------------------------------------------------------------
-// z2 (small blocks).
-// ---------------------------------------------------------------------------
-
-/// z2 prediction of a `W x h` block with `W, h <= 8` from the prepared
-/// edges (spec indices -2..=13 in 16-entry tables).
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-#[target_feature(enable = "avx2")]
-fn z2_small<T: Pixel, const W: usize>(
-    dst: &mut [T],
-    stride: usize,
-    above: &EdgeBuf<EB_SMALL>,
-    left: &EdgeBuf<EB_SMALL>,
-    h: usize,
-    dx: i32,
-    dy: i32,
-    ua: bool,
-    ul: bool,
-) -> Option<()> {
-    let mut rows = rows::<T, W>(dst, stride, h)?;
-    let ta = table(above, OFF - 2)?;
-    let tl = table(left, OFF - 2)?;
-    let (row, col) = lane_pos::<W>();
-    let mask31 = _mm256_set1_epi16(0x1f);
-    let c2 = _mm256_set1_epi16(2);
-    let c1 = _mm256_set1_epi16(1);
-    let c14 = _mm256_set1_epi16(14);
-    let zero = _mm256_setzero_si256();
-    // Left side: iy = (i << 6) - (j + 1) * dy.
-    let jdy = _mm256_mullo_epi16(_mm256_add_epi16(col, c1), _mm256_set1_epi16(dy as i16));
-    let mut i = 0;
-    while i < h {
-        let ri = _mm256_add_epi16(row, _mm256_set1_epi16(i as i16));
-        // Above side: ix = (j << 6) - (i + 1) * dx.
-        let ix = _mm256_sub_epi16(
-            _mm256_slli_epi16::<6>(col),
-            _mm256_mullo_epi16(_mm256_add_epi16(ri, c1), _mm256_set1_epi16(dx as i16)),
-        );
-        let iy = _mm256_sub_epi16(_mm256_slli_epi16::<6>(ri), jdy);
-        let (bx, sx) = if ua {
-            (_mm256_srai_epi16::<5>(ix), ix)
-        } else {
-            (_mm256_srai_epi16::<6>(ix), _mm256_srai_epi16::<1>(ix))
-        };
-        let (by, sy) = if ul {
-            (_mm256_srai_epi16::<5>(iy), iy)
-        } else {
-            (_mm256_srai_epi16::<6>(iy), _mm256_srai_epi16::<1>(iy))
-        };
-        let sx = _mm256_slli_epi16::<10>(_mm256_and_si256(sx, mask31));
-        let sy = _mm256_slli_epi16::<10>(_mm256_and_si256(sy, mask31));
-        // Table index of spec index b is b + 2 (clamped for the lanes that
-        // do not use this side).
-        let kx = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(bx, c2), zero), c14);
-        let ky = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(by, c2), zero), c14);
-        let pa = interp(
-            lookup(ta, index(kx)),
-            lookup(ta, index(_mm256_add_epi16(kx, c1))),
-            sx,
-        );
-        let pl = interp(
-            lookup(tl, index(ky)),
-            lookup(tl, index(_mm256_add_epi16(ky, c1))),
-            sy,
-        );
-        // The above edge is used where ix >= -64.
-        let use_a = _mm256_cmpgt_epi16(ix, _mm256_set1_epi16(-65));
-        store_unit(&mut rows, _mm256_blendv_epi8(pl, pa, use_a))?;
-        i += unit_rows(W);
     }
     Some(())
 }
