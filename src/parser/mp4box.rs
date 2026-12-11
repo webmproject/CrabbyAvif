@@ -1575,7 +1575,11 @@ fn parse_iinf(stream: &mut IStream) -> AvifResult<Vec<ItemInfo>> {
         // unsigned int(32) entry_count;
         stream.read_u32()?
     };
-    let mut iinf: Vec<ItemInfo> = create_vec_exact(usize_from_u32(entry_count)?)?;
+    let entry_count_usize = usize_from_u32(entry_count)?;
+    if entry_count_usize > stream.bytes_left()? / 21 {
+        return AvifError::bmff_parse_failed("invalid iinf entry count");
+    }
+    let mut iinf: Vec<ItemInfo> = create_vec_exact(entry_count_usize)?;
     for _i in 0..entry_count {
         let header = parse_header(stream, /*top_level=*/ false)?;
         if header.box_type != b"infe" {
@@ -1660,7 +1664,11 @@ fn parse_grpl(stream: &mut IStream) -> AvifResult<Vec<EntityGroup>> {
         // unsigned int(32) group_id;
         sub_stream.skip_u32()?;
         let num_entities_in_group = sub_stream.read_u32()?;
-        let mut entity_ids: Vec<u32> = create_vec_exact(usize_from_u32(num_entities_in_group)?)?;
+        let entity_count = usize_from_u32(num_entities_in_group)?;
+        if entity_count > sub_stream.bytes_left()? / 4 {
+            return AvifError::bmff_parse_failed("invalid grpl entity count");
+        }
+        let mut entity_ids: Vec<u32> = create_vec_exact(entity_count)?;
         for _ in 0..num_entities_in_group {
             let entity_id = sub_stream.read_u32()?;
             entity_ids.try_push(entity_id)?;
@@ -1839,6 +1847,10 @@ fn parse_stco(
     let (_version, _flags) = stream.read_and_enforce_version_and_flags(0)?;
     // unsigned int(32) entry_count;
     let entry_count = usize_from_u32(stream.read_u32()?)?;
+    let entry_bytes = if large_offset { 8 } else { 4 };
+    if entry_count > stream.bytes_left()? / entry_bytes {
+        return AvifError::bmff_parse_failed("invalid stco entry count");
+    }
     sample_table.chunk_offsets = create_vec_exact(entry_count)?;
     for _ in 0..entry_count {
         let chunk_offset: u64 = if large_offset {
@@ -1858,6 +1870,9 @@ fn parse_stsc(stream: &mut IStream, sample_table: &mut SampleTable) -> AvifResul
     let (_version, _flags) = stream.read_and_enforce_version_and_flags(0)?;
     // unsigned int(32) entry_count;
     let entry_count = usize_from_u32(stream.read_u32()?)?;
+    if entry_count > stream.bytes_left()? / 12 {
+        return AvifError::bmff_parse_failed("invalid stsc entry count");
+    }
     sample_table.sample_to_chunk = create_vec_exact(entry_count)?;
     for i in 0..entry_count {
         let stsc = SampleToChunk {
@@ -1898,6 +1913,9 @@ fn parse_stsz(stream: &mut IStream, sample_table: &mut SampleTable) -> AvifResul
         sample_table.sample_size = SampleSize::FixedSize(sample_size);
         return Ok(());
     }
+    if sample_count > stream.bytes_left()? / 4 {
+        return AvifError::bmff_parse_failed("invalid stsz sample count");
+    }
     let mut sample_sizes: Vec<u32> = create_vec_exact(sample_count)?;
     for _ in 0..sample_count {
         // unsigned int(32) entry_size;
@@ -1912,6 +1930,9 @@ fn parse_stss(stream: &mut IStream, sample_table: &mut SampleTable) -> AvifResul
     let (_version, _flags) = stream.read_and_enforce_version_and_flags(0)?;
     // unsigned int(32) entry_count;
     let entry_count = usize_from_u32(stream.read_u32()?)?;
+    if entry_count > stream.bytes_left()? / 4 {
+        return AvifError::bmff_parse_failed("invalid stss entry count");
+    }
     sample_table.sync_samples = create_vec_exact(entry_count)?;
     for _ in 0..entry_count {
         // unsigned int(32) sample_number;
@@ -1925,6 +1946,9 @@ fn parse_stts(stream: &mut IStream, sample_table: &mut SampleTable) -> AvifResul
     let (_version, _flags) = stream.read_and_enforce_version_and_flags(0)?;
     // unsigned int(32) entry_count;
     let entry_count = usize_from_u32(stream.read_u32()?)?;
+    if entry_count > stream.bytes_left()? / 8 {
+        return AvifError::bmff_parse_failed("invalid stts entry count");
+    }
     sample_table.time_to_sample = create_vec_exact(entry_count)?;
     for _ in 0..entry_count {
         let stts = TimeToSample {
@@ -2038,6 +2062,9 @@ fn parse_stsd(stream: &mut IStream, sample_table: &mut SampleTable) -> AvifResul
     }
     // unsigned int(32) entry_count;
     let entry_count = usize_from_u32(stream.read_u32()?)?;
+    if entry_count > stream.bytes_left()? / 16 {
+        return AvifError::bmff_parse_failed("invalid stsd entry count");
+    }
     sample_table.sample_descriptions = create_vec_exact(entry_count)?;
     for _ in 0..entry_count {
         // aligned(8) abstract class SampleEntry (unsigned int(32) format) extends Box(format)
@@ -3080,6 +3107,139 @@ mod tests {
             mp4box::parse_tkhd(&mut IStream::create(&payload), &mut track)?;
             assert_eq!(track.track_duration, duration, "v1 duration={duration:#x}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mp4box_inflated_entry_counts() -> AvifResult<()> {
+        use mp4box::*;
+
+        // iinf
+        for (version, entry_count, trailing_bytes) in [
+            (0u8, u32::from(u16::MAX), 20usize),
+            (1, 10_000_000, 0),
+            (1, u32::MAX, 21),
+        ] {
+            let mut payload = vec![version, 0, 0, 0];
+            if version == 0 {
+                payload.extend_from_slice(&(entry_count as u16).to_be_bytes());
+            } else {
+                payload.extend_from_slice(&entry_count.to_be_bytes());
+            }
+            payload.resize(payload.len() + trailing_bytes, 0);
+            let res = mp4box::parse_iinf(&mut IStream::create(&payload));
+            assert!(
+                matches!(res, Err(AvifError::BmffParseFailed(_))),
+                "iinf version={version} entry_count={entry_count}: {res:?}"
+            );
+        }
+
+        // grpl
+        for trailing_bytes in [0usize, 4] {
+            let mut sub_payload = vec![0u8; 4]; // version/flags
+            sub_payload.extend_from_slice(&0u32.to_be_bytes()); // group_id
+            sub_payload.extend_from_slice(&u32::MAX.to_be_bytes()); // num_entities_in_group
+            sub_payload.resize(sub_payload.len() + trailing_bytes, 0);
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&(sub_payload.len() as u32 + 8).to_be_bytes());
+            payload.extend_from_slice(b"grpl");
+            payload.extend_from_slice(&sub_payload);
+            let res = mp4box::parse_grpl(&mut IStream::create(&payload));
+            assert!(
+                matches!(res, Err(AvifError::BmffParseFailed(_))),
+                "grpl trailing_bytes={trailing_bytes}: {res:?}"
+            );
+        }
+
+        // stco / co64
+        for (large_offset, entry_count, trailing_bytes) in [
+            (false, 1u32, 3usize),
+            (false, 375_000_000, 0),
+            (true, u32::MAX, 8),
+        ] {
+            let mut payload = vec![0u8; 4];
+            payload.extend_from_slice(&entry_count.to_be_bytes());
+            payload.resize(payload.len() + trailing_bytes, 0);
+            let mut sample_table = SampleTable::default();
+            let res = mp4box::parse_stco(
+                &mut IStream::create(&payload),
+                &mut sample_table,
+                large_offset,
+            );
+            assert!(
+                matches!(res, Err(AvifError::BmffParseFailed(_))),
+                "stco large_offset={large_offset} entry_count={entry_count}: {res:?}"
+            );
+        }
+
+        // stsc
+        for (entry_count, trailing_bytes) in [(1u32, 11usize), (125_000_000, 0), (u32::MAX, 12)] {
+            let mut payload = vec![0u8; 4];
+            payload.extend_from_slice(&entry_count.to_be_bytes());
+            payload.resize(payload.len() + trailing_bytes, 0);
+            let mut sample_table = SampleTable::default();
+            let res = mp4box::parse_stsc(&mut IStream::create(&payload), &mut sample_table);
+            assert!(
+                matches!(res, Err(AvifError::BmffParseFailed(_))),
+                "stsc entry_count={entry_count}: {res:?}"
+            );
+        }
+
+        // stsz
+        for (sample_count, trailing_bytes) in [(1u32, 3usize), (375_000_000, 0), (u32::MAX, 4)] {
+            let mut payload = vec![0u8; 4];
+            payload.extend_from_slice(&0u32.to_be_bytes());
+            payload.extend_from_slice(&sample_count.to_be_bytes());
+            payload.resize(payload.len() + trailing_bytes, 0);
+            let mut sample_table = SampleTable::default();
+            let res = mp4box::parse_stsz(&mut IStream::create(&payload), &mut sample_table);
+            assert!(
+                matches!(res, Err(AvifError::BmffParseFailed(_))),
+                "stsz sample_count={sample_count}: {res:?}"
+            );
+        }
+
+        // stss
+        for (entry_count, trailing_bytes) in [(1u32, 3usize), (375_000_000, 0), (u32::MAX, 4)] {
+            let mut payload = vec![0u8; 4];
+            payload.extend_from_slice(&entry_count.to_be_bytes());
+            payload.resize(payload.len() + trailing_bytes, 0);
+            let mut sample_table = SampleTable::default();
+            let res = mp4box::parse_stss(&mut IStream::create(&payload), &mut sample_table);
+            assert!(
+                matches!(res, Err(AvifError::BmffParseFailed(_))),
+                "stss entry_count={entry_count}: {res:?}"
+            );
+        }
+
+        // stts
+        for (entry_count, trailing_bytes) in [(1u32, 7usize), (187_500_000, 0), (u32::MAX, 8)] {
+            let mut payload = vec![0u8; 4];
+            payload.extend_from_slice(&entry_count.to_be_bytes());
+            payload.resize(payload.len() + trailing_bytes, 0);
+            let mut sample_table = SampleTable::default();
+            let res = mp4box::parse_stts(&mut IStream::create(&payload), &mut sample_table);
+            assert!(
+                matches!(res, Err(AvifError::BmffParseFailed(_))),
+                "stts entry_count={entry_count}: {res:?}"
+            );
+        }
+
+        // stsd
+        for (version, entry_count, trailing_bytes) in
+            [(0u8, 1u32, 15usize), (0, 10_000_000, 0), (1, u32::MAX, 16)]
+        {
+            let mut payload = vec![version, 0, 0, 0];
+            payload.extend_from_slice(&entry_count.to_be_bytes());
+            payload.resize(payload.len() + trailing_bytes, 0);
+            let mut sample_table = SampleTable::default();
+            let res = mp4box::parse_stsd(&mut IStream::create(&payload), &mut sample_table);
+            assert!(
+                matches!(res, Err(AvifError::BmffParseFailed(_))),
+                "stsd version={version} entry_count={entry_count}: {res:?}"
+            );
+        }
+
         Ok(())
     }
 }
