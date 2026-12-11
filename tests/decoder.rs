@@ -1484,6 +1484,37 @@ fn nth_image_random_seek_parity(filename: &str, max_threads: u32) -> AvifResult<
     Ok(())
 }
 
+// With more than one thread, dav1d decodes the color and alpha tracks of an image sequence at the
+// same time. Verifies that every frame is identical to the single-threaded decode, which decodes
+// the two tracks one after the other.
+#[test_matrix([2u32, 3u32, 8u32])]
+fn animated_alpha_matches_single_thread(max_threads: u32) -> AvifResult<()> {
+    if !HAS_DECODER || codec_unavailable(DAV1D) {
+        return Ok(());
+    }
+    let filename = "colors-animated-8bpc-alpha-exif-xmp.avif";
+    let mut ref_decoder = get_decoder_with_codec(filename, DAV1D);
+    ref_decoder.settings.max_threads = 1;
+    ref_decoder.parse()?;
+    let mut decoder = get_decoder_with_codec(filename, DAV1D);
+    decoder.settings.max_threads = max_threads;
+    decoder.parse()?;
+    assert!(decoder.image().unwrap().alpha_present);
+    assert!(decoder.image_count() > 1);
+    for _ in 0..decoder.image_count() {
+        ref_decoder.next_image()?;
+        decoder.next_image()?;
+        let image = decoder.image().unwrap();
+        assert!(image.has_plane(Plane::A));
+        assert!(utils::are_images_equal(
+            image,
+            ref_decoder.image().unwrap()
+        )?);
+    }
+    assert!(decoder.next_image().is_err());
+    Ok(())
+}
+
 #[test_matrix([DAV1D, NATIVE])]
 fn color_and_alpha_dimensions_do_not_match(codec: CodecChoice) {
     if !cfg!(feature = "native_av1") && codec == NATIVE {
