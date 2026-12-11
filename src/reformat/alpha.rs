@@ -24,19 +24,21 @@ use crate::utils::pixels::Pixels;
 use crate::*;
 
 fn premultiply_u8(pixel: u8, alpha: u8) -> u8 {
-    ((pixel as f32) * (alpha as f32) / 255.0).floor() as u8
+    ((pixel as f32) * (alpha as f32) / 255.0 + 0.5).floor() as u8
 }
 
 fn premultiply_u16(pixel: u16, alpha: u16, max_channel_f: f32) -> u16 {
-    ((pixel as f32) * (alpha as f32) / max_channel_f).floor() as u16
+    ((pixel as f32) * (alpha as f32) / max_channel_f + 0.5).floor() as u16
 }
 
 fn unpremultiply_u8(pixel: u8, alpha: u8) -> u8 {
-    ((pixel as f32) * 255.0 / (alpha as f32)).floor().min(255.0) as u8
+    ((pixel as f32) * 255.0 / (alpha as f32) + 0.5)
+        .floor()
+        .min(255.0) as u8
 }
 
 fn unpremultiply_u16(pixel: u16, alpha: u16, max_channel_f: f32) -> u16 {
-    ((pixel as f32) * max_channel_f / (alpha as f32))
+    ((pixel as f32) * max_channel_f / (alpha as f32) + 0.5)
         .floor()
         .min(max_channel_f) as u16
 }
@@ -669,6 +671,58 @@ mod tests {
         assert_eq!(gray_alpha_samples(&rgb)?, premultiplied_samples);
         rgb.unpremultiply_alpha()?;
         assert_eq!(gray_alpha_samples(&rgb)?, unpremultiplied_samples);
+        Ok(())
+    }
+
+    #[test]
+    fn alpha_premultiply_unpremultiply_rounding() -> AvifResult<()> {
+        // Direct helper checks matching libavif's avifRoundf(v) = floor(v + 0.5).
+        assert_eq!(premultiply_u8(200, 127), 100); // 99.60784 -> 100
+        assert_eq!(premultiply_u8(1, 200), 1); // 0.78431 -> 1
+        assert_eq!(premultiply_u8(128, 1), 1); // 0.50196 -> 1
+        assert_eq!(premultiply_u8(200, 128), 100); // 100.39216 -> 100
+
+        assert_eq!(unpremultiply_u8(100, 129), 198); // 197.67442 -> 198
+        assert_eq!(unpremultiply_u8(1, 2), 128); // 127.5 -> 128
+        assert_eq!(unpremultiply_u8(199, 200), 254); // 253.725 -> 254
+        assert_eq!(unpremultiply_u8(200, 100), 255); // 510.0 clamped to 255
+
+        assert_eq!(premultiply_u16(500, 511, 1023.0), 250); // 249.75562 -> 250
+        assert_eq!(premultiply_u16(1, 600, 1023.0), 1); // 0.58651 -> 1
+        assert_eq!(premultiply_u16(2000, 2047, 4095.0), 1000); // 999.7558 -> 1000
+        assert_eq!(premultiply_u16(30000, 32767, 65535.0), 15000); // 14999.771 -> 15000
+
+        assert_eq!(unpremultiply_u16(1, 2, 1023.0), 512); // 511.5 -> 512
+        assert_eq!(unpremultiply_u16(500, 600, 1023.0), 853); // 852.5 -> 853
+        assert_eq!(unpremultiply_u16(600, 500, 1023.0), 1023); // 1227.6 clamped to 1023
+        assert_eq!(unpremultiply_u16(1, 2, 4095.0), 2048); // 2047.5 -> 2048
+        assert_eq!(unpremultiply_u16(1, 2, 65535.0), 32768); // 32767.5 -> 32768
+
+        // End-to-end 8-bit ARGB (uses Rust path even when libyuv is enabled).
+        let mut buffer = Vec::new();
+        let mut rgb8 = rgb_image(2, 1, 8, rgb::Format::Argb, false, &mut buffer)?;
+        rgb8.row_mut(0)?
+            .copy_from_slice(&[127, 200, 100, 1, 2, 1, 2, 3]);
+        rgb8.premultiply_alpha()?;
+        assert_eq!(rgb8.row(0)?, &[127, 100, 50, 0, 2, 0, 0, 0]);
+        rgb8.row_mut(0)?
+            .copy_from_slice(&[129, 100, 50, 1, 2, 1, 2, 3]);
+        rgb8.unpremultiply_alpha()?;
+        assert_eq!(rgb8.row(0)?, &[129, 198, 99, 2, 2, 128, 255, 255]);
+
+        // End-to-end 10-bit RGBA (uses Rust u16 path).
+        let mut rgb10 = rgb_image(2, 1, 10, rgb::Format::Rgba, false, &mut buffer)?;
+        rgb10
+            .row16_mut(0)?
+            .copy_from_slice(&[500, 1, 1023, 511, 500, 500, 600, 2]);
+        rgb10.premultiply_alpha()?;
+        assert_eq!(rgb10.row16(0)?, &[250, 0, 511, 511, 1, 1, 1, 2]);
+        rgb10
+            .row16_mut(0)?
+            .copy_from_slice(&[1, 500, 600, 2, 500, 600, 0, 600]);
+        rgb10.unpremultiply_alpha()?;
+        assert_eq!(rgb10.row16(0)?, &[512, 1023, 1023, 2, 853, 1023, 0, 600]);
+
         Ok(())
     }
 
