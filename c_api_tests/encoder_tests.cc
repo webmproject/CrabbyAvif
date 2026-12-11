@@ -1296,6 +1296,8 @@ TEST(CodecVersions, Test) {
   EXPECT_GT(avifLibYUVVersion(), 0);
 }
 
+TEST(VersionTest, Test) { EXPECT_STREQ(avifVersion(), "0.1.0"); }
+
 }  // namespace
 }  // namespace avif
 

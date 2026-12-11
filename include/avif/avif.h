@@ -1251,6 +1251,8 @@ void *crabby_avifAlloc(size_t size);
 /// call. Passing null is safe and is a no-op.
 void crabby_avifFree(void *p);
 
+const char *crabby_avifVersion();
+
 /// # Safety
 /// If `outBuffer` is non-null, it must point to a writable `c_char` allocation of at least 256
 /// bytes (which may be uninitialized prior to this call) that does not overlap internal allocations

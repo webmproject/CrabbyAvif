@@ -575,6 +575,11 @@ pub const AVIF_SPEED_SLOWEST: u32 = 0;
 pub const AVIF_SPEED_FASTEST: u32 = 10;
 pub const AVIF_SPEED_DEFAULT: u32 = 6;
 
+#[no_mangle]
+pub extern "C" fn crabby_avifVersion() -> *const c_char {
+    cstr_ptr!(b"0.1.0\0")
+}
+
 /// # Safety
 /// If `outBuffer` is non-null, it must point to a writable `c_char` allocation of at least 256
 /// bytes (which may be uninitialized prior to this call) that does not overlap internal allocations
@@ -607,4 +612,21 @@ pub extern "C" fn crabby_avifLibYUVVersion() -> c_uint {
     return libyuv_sys::bindings::LIBYUV_VERSION as _;
     #[cfg(not(feature = "libyuv"))]
     return 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_matches_cargo_pkg_version() {
+        let ptr = crabby_avifVersion();
+        assert!(!ptr.is_null());
+        // SAFETY: crabby_avifVersion() returns a non-null static NUL-terminated C string.
+        let version = unsafe { CStr::from_ptr(ptr) }.to_str();
+        assert!(matches!(version, Ok(v) if !v.is_empty()));
+        if let Some(pkg_version) = option_env!("CARGO_PKG_VERSION") {
+            assert_eq!(version, Ok(pkg_version));
+        }
+    }
 }

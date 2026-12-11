@@ -93,6 +93,7 @@
 #define avifRWDataRealloc crabby_avifRWDataRealloc
 #define avifRWDataSet crabby_avifRWDataSet
 #define avifResultToString crabby_avifResultToString
+#define avifVersion crabby_avifVersion
 // Constants.
 #define AVIF_DIAGNOSTICS_ERROR_BUFFER_SIZE \
   CRABBY_AVIF_DIAGNOSTICS_ERROR_BUFFER_SIZE
