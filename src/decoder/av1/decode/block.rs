@@ -2998,6 +2998,9 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
             p_row = row;
             p_f = new_f;
             if is_hi {
+                // With high-quality content a third of the AC tokens are
+                // >= 3, so the cold hint only hurts there on x86.
+                #[cfg(not(all(feature = "native_av1_simd_tokens", target_arch = "x86_64")))]
                 cold_hi_tok();
                 let idx3 = level_idx::<CLS, BWL>(pos);
                 let hi = hi_mag::<CLS, BWL>(levels, idx3);
