@@ -324,6 +324,201 @@ fn hbd_avx2_handles_blocks() {
     }
 }
 
+/// The 16-bit lane kernels handle (do not fall back on) 12-bit blocks
+/// with small coefficients (except for identity rows), match the
+/// portable output, and leave `dst` and `coeffs` unchanged on fallback.
+#[test]
+fn s16_handles_small_blocks() {
+    let Some(token) = Tier::detect().avx2() else {
+        return;
+    };
+    type Kernel<'a> = &'a dyn Fn(&mut [u16], &mut [i32; 1024], &BlockInfo) -> bool;
+    fn run(s: usize, w: usize, h: usize, f: Kernel) {
+        let mut rng = Rng(s as u64 + 7);
+        let tx_size = TxSize::ALL[s];
+        let (tw, th) = (w.min(32), h.min(32));
+        for tx_type in types_for(tx_size) {
+            let (_, row_kind) = tx1d_kinds(tx_type);
+            let want_handled = row_kind != Tx1d::Identity;
+            for _ in 0..8 {
+                let (coeffs, eob) = gen_coeffs(&mut rng, 2, tw, th, 4);
+                let Some(b) = block_info(eob | (tx_type as usize) << 16, s) else {
+                    panic!("no block info");
+                };
+                let frame: Vec<u16> = (0..w * h).map(|_| rng.range(0, 4095) as u16).collect();
+                let mut got = frame.clone();
+                let mut c = [0i32; 1024];
+                c[..coeffs.len()].copy_from_slice(&coeffs);
+                let c_orig = c;
+                assert_eq!(f(&mut got, &mut c, &b), want_handled, "{tx_type:?}");
+                if want_handled {
+                    let mut want = frame;
+                    let mut cw = coeffs;
+                    portable::inv_txfm_add(&mut want, w, &mut cw, tx_size, tx_type, false, eob, 12);
+                    assert_eq!(got, want, "{tx_size:?} {tx_type:?}");
+                    assert!(c.iter().all(|&v| v == 0), "coeffs not cleared");
+                } else {
+                    assert_eq!(got, frame, "{tx_size:?} {tx_type:?} dst modified");
+                    assert_eq!(c, c_orig, "{tx_size:?} {tx_type:?} coeffs modified");
+                }
+            }
+        }
+    }
+    run(1, 8, 8, &|d, c, b| {
+        avx2_x128::transform::<8, 8, 8>(d, 8, c, b, token)
+    });
+    run(8, 16, 8, &|d, c, b| {
+        avx2_x128::transform::<16, 8, 16>(d, 16, c, b, token)
+    });
+    run(2, 16, 16, &|d, c, b| {
+        avx2_x256::transform::<16, 16, 16>(d, 16, c, b, token)
+    });
+    run(3, 32, 32, &|d, c, b| {
+        avx2_x256::transform::<32, 32, 64>(d, 32, c, b, token)
+    });
+    run(4, 64, 64, &|d, c, b| {
+        avx2_x256::transform::<64, 64, 128>(d, 64, c, b, token)
+    });
+    run(18, 64, 16, &|d, c, b| {
+        avx2_x256::transform::<64, 16, 64>(d, 64, c, b, token)
+    });
+}
+
+/// Row and column L1 boundaries at `S16_ROW_L1_MAX` (handled and exact)
+/// and `S16_ROW_L1_MAX + 1` (falls back with `dst` and `coeffs`
+/// unchanged).
+#[test]
+fn s16_l1_boundary() {
+    let Some(token) = Tier::detect().avx2() else {
+        return;
+    };
+    type Kernel<'a> = &'a dyn Fn(&mut [u16], &mut [i32; 1024], &BlockInfo) -> bool;
+    fn check(
+        s: usize,
+        w: usize,
+        h: usize,
+        coeffs: &[i32],
+        eob: usize,
+        want_handled: bool,
+        f: Kernel,
+        label: &str,
+    ) {
+        let tx_size = TxSize::ALL[s];
+        let tx_type = TxType::DCT_DCT;
+        let Some(b) = block_info(eob | (tx_type as usize) << 16, s) else {
+            panic!("no block info");
+        };
+        let frame: Vec<u16> = (0..w * h).map(|i| ((i * 257) & 4095) as u16).collect();
+        let mut got = frame.clone();
+        let mut c = [0i32; 1024];
+        c[..coeffs.len()].copy_from_slice(coeffs);
+        let c_orig = c;
+        assert_eq!(f(&mut got, &mut c, &b), want_handled, "{label}");
+        if want_handled {
+            let mut want = frame;
+            let mut cw = coeffs.to_vec();
+            portable::inv_txfm_add(&mut want, w, &mut cw, tx_size, tx_type, false, eob, 12);
+            assert_eq!(got, want, "{label}");
+            assert!(c.iter().all(|&v| v == 0), "{label}: coeffs not cleared");
+        } else {
+            assert_eq!(got, frame, "{label}: dst modified");
+            assert_eq!(c, c_orig, "{label}: coeffs modified");
+        }
+    }
+
+    let lim = S16_ROW_L1_MAX as i32;
+    let a = lim / 2;
+    let b = lim - a;
+
+    // 8x8 (`avx2_x128`): row L1 == lim vs lim + 1.
+    let x128 = |d: &mut [u16], c: &mut [i32; 1024], bi: &BlockInfo| {
+        avx2_x128::transform::<8, 8, 8>(d, 8, c, bi, token)
+    };
+    let mut c8 = vec![0i32; 64];
+    c8[0] = a;
+    c8[1] = -b;
+    check(1, 8, 8, &c8, 2, true, &x128, "x128 row == max");
+    c8[1] = -(b + 1);
+    check(1, 8, 8, &c8, 2, false, &x128, "x128 row == max + 1");
+
+    // 8x8 (`avx2_x128`): column L1 == lim vs lim + 1 (`4 * 8159 + 4` vs `+ 5`).
+    c8.fill(0);
+    for r in 0..4 {
+        c8[r * 8] = 23080;
+    }
+    c8[4 * 8] = 11;
+    check(1, 8, 8, &c8, 8 * 4 + 1, true, &x128, "x128 col == max");
+    c8[4 * 8] = 13;
+    check(1, 8, 8, &c8, 8 * 4 + 1, false, &x128, "x128 col == max + 1");
+
+    // 16x16 (`avx2_x256`): row L1 == lim vs lim + 1.
+    let x256 = |d: &mut [u16], c: &mut [i32; 1024], bi: &BlockInfo| {
+        avx2_x256::transform::<16, 16, 16>(d, 16, c, bi, token)
+    };
+    let mut c16 = vec![0i32; 256];
+    c16[0] = a;
+    c16[1] = -b;
+    check(2, 16, 16, &c16, 2, true, &x256, "x256 row == max");
+    c16[1] = -(b + 1);
+    check(2, 16, 16, &c16, 2, false, &x256, "x256 row == max + 1");
+
+    // 16x16 (`avx2_x256`): column L1 == lim vs lim + 1 (`8 * 4080` vs `7 * 4080 + 4081`).
+    c16.fill(0);
+    for r in 0..8 {
+        c16[r * 16] = 23080;
+    }
+    check(2, 16, 16, &c16, 16 * 7 + 1, true, &x256, "x256 col == max");
+    c16[0] = 23085;
+    check(
+        2,
+        16,
+        16,
+        &c16,
+        16 * 7 + 1,
+        false,
+        &x256,
+        "x256 col == max + 1",
+    );
+}
+
+/// 12-bit DC-only blocks at the `Dequant` limits, including `IDTX` with
+/// `H == 32` whose residual reaches `±32768` (outside `i16`) and `H_DCT`
+/// (`±32761`).
+#[test]
+fn s16_dc_only_extreme() {
+    for tier in tiers() {
+        let mut dsp = Dsp::<u16>::simd(12);
+        x86::init(&mut dsp, 12, tier);
+        let Some(tbl) = dsp.itx else {
+            panic!("no itx table");
+        };
+        for tx_size in [TxSize::Tx8x32, TxSize::Tx16x32, TxSize::Tx32x32] {
+            let (w, h) = dims(tx_size);
+            for tx_type in [TxType::DCT_DCT, TxType::H_DCT, TxType::V_DCT, TxType::IDTX] {
+                for c0 in [-(1i32 << 19), (1i32 << 19) - 1] {
+                    let frame: Vec<u16> = (0..w * h).map(|i| ((i * 257) & 4095) as u16).collect();
+                    let mut want = frame.clone();
+                    let mut cw = vec![0i32; w.min(32) * h.min(32)];
+                    cw[0] = c0;
+                    portable::inv_txfm_add(&mut want, w, &mut cw, tx_size, tx_type, false, 1, 12);
+                    let mut got = frame;
+                    let mut cg = [0i32; 1024];
+                    cg[0] = c0;
+                    tbl[tx_size as usize][tx_type as usize](
+                        &mut got,
+                        w,
+                        &mut cg,
+                        1 | (tx_type as usize) << 16,
+                        &mut { ITX_BUF_ZERO },
+                    );
+                    assert_eq!(got, want, "{tx_size:?} {tx_type:?} c0={c0}");
+                    assert!(cg.iter().all(|&v| v == 0));
+                }
+            }
+        }
+    }
+}
+
 /// Benchmark on real blocks dumped from a corpus (`ITX_SAMPLES=<dir>` of
 /// files of records `bd: u8, tx_size: u8, tx_type: u8, eob: u16 LE,
 /// tw * th coefficients: i32 LE`): ns per block of the `std::simd` and

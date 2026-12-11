@@ -16,18 +16,23 @@
 //!
 //! The kernels replace entries of the per `[tx_size][tx_type]` table of
 //! [`Dsp`] (`itx`, 12 bits). Each installed entry decodes the block
-//! parameters once ([`block_info`]), runs the x86 kernel and falls back
-//! to the `std::simd` entry it replaced for the blocks the kernel does
-//! not handle (12-bit rows outside the exact `i32` range, and the 4-point
-//! sizes). The 1D transforms are generated (`itx/gen_kernels_x86.py`) as
-//! a macro instantiated for each lane flavor.
+//! parameters once ([`block_info`]) and runs the first kernel that
+//! handles the block: 16-bit lanes (`s16`, for blocks whose rows and
+//! columns have small absolute sums, i.e. most of them), else 32-bit
+//! lanes (`hbd_avx2`, for rows within the exact `i32` range), else the
+//! `std::simd` entry it replaced (also used for the 4-point sizes). The
+//! 1D transforms are generated (`itx/gen_kernels_x86.py`) as macros
+//! instantiated by each lane flavor.
 //!
 //! No AVX-512 kernels: 512-bit vectors lower the clock of the whole
 //! decoder on the reference host, and the AVX-512VL instructions on
 //! 256-bit vectors bring nothing to these kernels.
 
+mod avx2_x128;
+mod avx2_x256;
 mod hbd_avx2;
 mod kernels;
+mod s16;
 
 use simd_tokens::Avx2Token;
 
@@ -59,6 +64,10 @@ pub(super) struct BlockInfo {
     flip_ud: bool,
     flip_lr: bool,
 }
+
+/// Largest absolute input sum of a row (column) for which a transform on
+/// 16-bit lanes is exact (see `simd::itx::large::S16_ROW_L1_MAX`).
+const S16_ROW_L1_MAX: i16 = i16::MAX - 127;
 
 /// [`BlockInfo`] of a block of transform size `s` (`TxSize as usize`)
 /// for an [`ItxFn`] `eob_type` argument, or `None` if `eob == 0` or the
@@ -139,58 +148,82 @@ fn dc_only_value(c0: i32, b: &BlockInfo, bd: u32) -> i32 {
     round2(dc, 4)
 }
 
-/// [`ItxFn`] of the AVX2 high bit depth kernel for transform size `S` (`W x
-/// H`, `NV == W * min(H, 32) / 8`), falling back to the `std::simd`
+/// [`ItxFn`] of the 12-bit AVX2 kernels for transform size `S` (`W x
+/// H`): the 16-bit lane kernel `$s16::transform` (`NV` its block buffer
+/// size), else the `i32` lane kernel (`NV32`), else the `std::simd`
 /// entry.
-fn hbd_avx2_entry<
-    const BD: u32,
-    const S: usize,
-    const W: usize,
-    const H: usize,
-    const NV: usize,
->(
-    dst: &mut [u16],
-    stride: usize,
-    coeffs: &mut [i32; 1024],
-    eob_type: usize,
-    itx_buf: &mut ItxBuf,
-) {
-    if let (Some(token), Some(b)) = (Avx2Token::try_new(), block_info(eob_type, S)) {
-        if hbd_avx2::transform::<BD, W, H, NV>(dst, stride, coeffs, &b, token) {
-            return;
+macro_rules! hbd_entry {
+    ($name:ident, $s16:ident) => {
+        fn $name<
+            const S: usize,
+            const W: usize,
+            const H: usize,
+            const NV: usize,
+            const NV32: usize,
+        >(
+            dst: &mut [u16],
+            stride: usize,
+            coeffs: &mut [i32; 1024],
+            eob_type: usize,
+            itx_buf: &mut ItxBuf,
+        ) {
+            if let (Some(token), Some(b), true) = (
+                Avx2Token::try_new(),
+                block_info(eob_type, S),
+                stride >= W
+                    && (H - 1)
+                        .checked_mul(stride)
+                        .and_then(|n| n.checked_add(W))
+                        .is_some_and(|need| dst.len() >= need),
+            ) {
+                if $s16::transform::<W, H, NV>(dst, stride, coeffs, &b, token)
+                    || hbd_avx2::transform::<12, W, H, NV32>(dst, stride, coeffs, &b, token)
+                {
+                    return;
+                }
+            }
+            itx_table::<u16, 12>()[S][(eob_type >> 16) & 15](dst, stride, coeffs, eob_type, itx_buf)
         }
-    }
-    itx_table::<u16, BD>()[S][(eob_type >> 16) & 15](dst, stride, coeffs, eob_type, itx_buf)
+    };
 }
 
-/// The `std::simd` table of `BD` with the AVX2 `i32` kernels for the
-/// sizes of at least 8x8.
-const fn hbd_avx2_table<const BD: u32>() -> [[ItxFn<u16>; 16]; 19] {
-    let mut t = *itx_table::<u16, BD>();
+hbd_entry!(hbd12_x128, avx2_x128);
+hbd_entry!(hbd12_x256, avx2_x256);
+
+/// The `std::simd` 12-bit table with the AVX2 kernels for the sizes of
+/// at least 8x8 (16-bit lanes: 8 for the sizes with a dimension of 8, 16
+/// otherwise).
+const fn hbd12_avx2_table() -> [[ItxFn<u16>; 16]; 19] {
+    let mut t = *itx_table::<u16, 12>();
     macro_rules! set {
-        ($s:expr, $w:expr, $h:expr) => {
-            t[$s] = [hbd_avx2_entry::<BD, $s, $w, $h, { $w * if $h < 32 { $h } else { 32 } / 8 }>
-                as ItxFn<u16>; 16];
+        ($f:ident, $l:expr, $s:expr, $w:expr, $h:expr) => {
+            t[$s] = [$f::<
+                $s,
+                $w,
+                $h,
+                { $w * if $h < 32 { $h } else { 32 } / $l },
+                { $w * if $h < 32 { $h } else { 32 } / 8 },
+            > as ItxFn<u16>; 16];
         };
     }
-    set!(1, 8, 8);
-    set!(2, 16, 16);
-    set!(3, 32, 32);
-    set!(4, 64, 64);
-    set!(7, 8, 16);
-    set!(8, 16, 8);
-    set!(9, 16, 32);
-    set!(10, 32, 16);
-    set!(11, 32, 64);
-    set!(12, 64, 32);
-    set!(15, 8, 32);
-    set!(16, 32, 8);
-    set!(17, 16, 64);
-    set!(18, 64, 16);
+    set!(hbd12_x128, 8, 1, 8, 8);
+    set!(hbd12_x128, 8, 7, 8, 16);
+    set!(hbd12_x128, 8, 8, 16, 8);
+    set!(hbd12_x128, 8, 15, 8, 32);
+    set!(hbd12_x128, 8, 16, 32, 8);
+    set!(hbd12_x256, 16, 2, 16, 16);
+    set!(hbd12_x256, 16, 3, 32, 32);
+    set!(hbd12_x256, 16, 4, 64, 64);
+    set!(hbd12_x256, 16, 9, 16, 32);
+    set!(hbd12_x256, 16, 10, 32, 16);
+    set!(hbd12_x256, 16, 11, 32, 64);
+    set!(hbd12_x256, 16, 12, 64, 32);
+    set!(hbd12_x256, 16, 17, 16, 64);
+    set!(hbd12_x256, 16, 18, 64, 16);
     t
 }
 
-static HBD12_AVX2: [[ItxFn<u16>; 16]; 19] = hbd_avx2_table::<12>();
+static HBD12_AVX2: [[ItxFn<u16>; 16]; 19] = hbd12_avx2_table();
 
 /// Installs the 8-bit kernels of `tier` into `dsp`.
 pub(super) fn init_u8(dsp: &mut Dsp<u8>, tier: Tier) {
