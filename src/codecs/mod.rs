@@ -78,6 +78,109 @@ pub(crate) struct DecoderConfig {
     pub android_mediacodec_output_color_format: AndroidMediaCodecOutputColorFormat,
 }
 
+mod send_image {
+    use crate::image::Image;
+    use crate::utils::pixels::Pixels;
+
+    // Wraps `&mut Image` so a `Tile`'s output `Image` can be passed to a `SendDecoder` running
+    // inside `std::thread::scope` without marking `Image`, `Pixels`, or `PointerSlice` globally
+    // `Send`.
+    #[allow(dead_code)] // Used in a follow-up change.
+    pub(crate) struct SendImageMut<'a>(&'a mut Image);
+
+    // SAFETY: `SendImageMut::new` requires exclusive access to `image`, cross-thread safety for
+    // referenced pixel buffers, and no concurrent cross-thread accesses or frees for `'a` and
+    // afterwards while `image` (or any `PointerSlice` moved/cloned out of it) still references
+    // them. The compile-time check below enforces that all other `Image` and `Pixels` fields
+    // remain `Send`.
+    #[allow(unsafe_code)]
+    unsafe impl Send for SendImageMut<'_> {}
+
+    const _: fn(Image) = {
+        fn assert_send<T: Send>(_: &T) {}
+        fn check(image: Image) {
+            let Image {
+                width,
+                height,
+                depth,
+                yuv_format,
+                yuv_range,
+                chroma_sample_position,
+                alpha_present,
+                alpha_premultiplied,
+                row_bytes,
+                planes,
+                color_primaries,
+                transfer_characteristics,
+                matrix_coefficients,
+                clli,
+                pasp,
+                clap,
+                irot_angle,
+                imir_axis,
+                exif,
+                icc,
+                xmp,
+                image_sequence_track_present,
+                progressive_state,
+            } = image;
+            assert_send(&(
+                width,
+                height,
+                depth,
+                yuv_format,
+                yuv_range,
+                chroma_sample_position,
+                alpha_present,
+                alpha_premultiplied,
+                row_bytes,
+                color_primaries,
+                transfer_characteristics,
+                matrix_coefficients,
+                clli,
+                pasp,
+                clap,
+                irot_angle,
+                imir_axis,
+                exif,
+                icc,
+                xmp,
+                image_sequence_track_present,
+                progressive_state,
+            ));
+            for p in planes.into_iter().flatten() {
+                match p {
+                    Pixels::Pointer(_) | Pixels::Pointer16(_) => {}
+                    Pixels::Buffer(b) => assert_send(&b),
+                    Pixels::Buffer16(b) => assert_send(&b),
+                }
+            }
+        }
+        check
+    };
+
+    #[allow(dead_code)] // Used in a follow-up change.
+    impl<'a> SendImageMut<'a> {
+        /// # Safety
+        ///
+        /// - Any pre-existing or receiving-thread `PointerSlice` in `image` must reference
+        ///   buffers that are safe to access across threads and remain live (not freed) and free
+        ///   of concurrent cross-thread accesses for the duration of `'a`, and afterwards while
+        ///   `image` (or any `PointerSlice` moved or cloned out of it) still references them.
+        #[allow(unsafe_code)]
+        pub(crate) unsafe fn new(image: &'a mut Image) -> Self {
+            Self(image)
+        }
+
+        pub(crate) fn as_mut(&mut self) -> &mut Image {
+            self.0
+        }
+    }
+}
+
+#[allow(unused_imports)] // Used in a follow-up change.
+pub(crate) use send_image::SendImageMut;
+
 pub(crate) trait Decoder {
     fn codec(&self) -> CodecChoice;
     fn initialize(&mut self, config: &DecoderConfig) -> AvifResult<()>;
@@ -284,12 +387,13 @@ pub(crate) fn plane_ptr_and_stride(image: &Image, plane: Plane) -> AvifResult<(*
     Ok((ptr, stride))
 }
 
-#[cfg(feature = "encoder")]
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "encoder")]
     use std::collections::HashMap;
 
+    #[cfg(feature = "encoder")]
     #[test]
     fn codec_specific_options() {
         let codec_specific_options = HashMap::from([
@@ -341,5 +445,29 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(expected, actual);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn send_image_mut_is_send() {
+        let mut image = Image {
+            width: 4,
+            height: 2,
+            ..Default::default()
+        };
+        // SAFETY: `image` has no plane pointers (`planes` are all `None`), lives on this stack
+        // frame past `std::thread::scope`, and is accessed exclusively via `send_image`.
+        let mut send_image = unsafe { SendImageMut::new(&mut image) };
+        let width = std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    send_image.as_mut().width = 8;
+                    send_image.as_mut().width
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(width, 8);
+        assert_eq!(image.width, 8);
     }
 }
