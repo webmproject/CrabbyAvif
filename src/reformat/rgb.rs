@@ -94,8 +94,8 @@ impl Format {
     pub fn channel_count(&self) -> u32 {
         match self {
             Format::Rgba | Format::Bgra | Format::Argb | Format::Abgr => 4,
-            Format::Rgb | Format::Bgr => 3,
-            Format::Rgb565 | Format::GrayA | Format::AGray => 2,
+            Format::Rgb | Format::Bgr | Format::Rgb565 => 3,
+            Format::GrayA | Format::AGray => 2,
             Format::Rgba1010102 => 0, // This is never used.
             Format::Gray => 1,
         }

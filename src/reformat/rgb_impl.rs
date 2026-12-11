@@ -92,28 +92,63 @@ fn identity_yuv16_to_rgb16_full_range(
     Ok(Some(()))
 }
 
+#[inline(always)]
+fn pack_rgb565(r: u8, g: u8, b: u8) -> [u8; 2] {
+    // References for RGB565 color conversion:
+    // * https://docs.microsoft.com/en-us/windows/win32/directshow/working-with-16-bit-rgb
+    // * https://chromium.googlesource.com/libyuv/libyuv/+/9892d70c965678381d2a70a1c9002d1cf136ee78/source/row_common.cc#2362
+    let r16 = ((r >> 3) as u16) << 11;
+    let g16 = ((g >> 2) as u16) << 5;
+    let b16 = (b >> 3) as u16;
+    (r16 | g16 | b16).to_le_bytes()
+}
+
 // This is a macro and not a function because this is invoked per-pixel and there is a non-trivial
 // performance impact if this is made into a function call.
 macro_rules! store_rgb_pixel8 {
     ($dst:ident, $rgb_565: ident, $index: ident, $r: ident, $g: ident, $b: ident, $r_offset: ident,
-     $g_offset: ident, $b_offset: ident, $rgb_channel_count: ident, $rgb_max_channel_f: ident) => {
+     $g_offset: ident, $b_offset: ident, $rgb_pixel_size: ident, $rgb_max_channel_f: ident) => {
         let r8 = (0.5 + ($r * $rgb_max_channel_f)) as u8;
         let g8 = (0.5 + ($g * $rgb_max_channel_f)) as u8;
         let b8 = (0.5 + ($b * $rgb_max_channel_f)) as u8;
         if $rgb_565 {
-            // References for RGB565 color conversion:
-            // * https://docs.microsoft.com/en-us/windows/win32/directshow/working-with-16-bit-rgb
-            // * https://chromium.googlesource.com/libyuv/libyuv/+/9892d70c965678381d2a70a1c9002d1cf136ee78/source/row_common.cc#2362
-            let r16 = ((r8 >> 3) as u16) << 11;
-            let g16 = ((g8 >> 2) as u16) << 5;
-            let b16 = (b8 >> 3) as u16;
-            let rgb565 = (r16 | g16 | b16).to_le_bytes();
-            $dst[($index * $rgb_channel_count) + $r_offset] = rgb565[0];
-            $dst[($index * $rgb_channel_count) + $r_offset + 1] = rgb565[1];
+            let rgb565 = pack_rgb565(r8, g8, b8);
+            $dst[($index * $rgb_pixel_size) + $r_offset] = rgb565[0];
+            $dst[($index * $rgb_pixel_size) + $r_offset + 1] = rgb565[1];
         } else {
-            $dst[($index * $rgb_channel_count) + $r_offset] = r8;
-            $dst[($index * $rgb_channel_count) + $g_offset] = g8;
-            $dst[($index * $rgb_channel_count) + $b_offset] = b8;
+            $dst[($index * $rgb_pixel_size) + $r_offset] = r8;
+            $dst[($index * $rgb_pixel_size) + $g_offset] = g8;
+            $dst[($index * $rgb_pixel_size) + $b_offset] = b8;
+        }
+    };
+}
+
+macro_rules! store_any_rgb_pixel {
+    (u8, $dst_pixel:expr, $rgb_565:expr, $rgb_has_color:expr, $r_offset:expr, $g_offset:expr,
+     $b_offset:expr, $rc:expr, $gc:expr, $bc:expr, $rgb_max_channel_f:expr) => {
+        let r = (0.5 + ($rc * $rgb_max_channel_f)) as u8;
+        if $rgb_565 {
+            let g = (0.5 + ($gc * $rgb_max_channel_f)) as u8;
+            let b = (0.5 + ($bc * $rgb_max_channel_f)) as u8;
+            let rgb565 = pack_rgb565(r, g, b);
+            if let [lo, hi] = $dst_pixel {
+                *lo = rgb565[0];
+                *hi = rgb565[1];
+            }
+        } else {
+            $dst_pixel[$r_offset] = r;
+            if $rgb_has_color {
+                $dst_pixel[$g_offset] = (0.5 + ($gc * $rgb_max_channel_f)) as u8;
+                $dst_pixel[$b_offset] = (0.5 + ($bc * $rgb_max_channel_f)) as u8;
+            }
+        }
+    };
+    (u16, $dst_pixel:expr, $rgb_565:expr, $rgb_has_color:expr, $r_offset:expr, $g_offset:expr,
+     $b_offset:expr, $rc:expr, $gc:expr, $bc:expr, $rgb_max_channel_f:expr) => {
+        $dst_pixel[$r_offset] = (0.5 + ($rc * $rgb_max_channel_f)) as u16;
+        if $rgb_has_color {
+            $dst_pixel[$g_offset] = (0.5 + ($gc * $rgb_max_channel_f)) as u16;
+            $dst_pixel[$b_offset] = (0.5 + ($bc * $rgb_max_channel_f)) as u16;
         }
     };
 }
@@ -142,7 +177,7 @@ fn yuv8_to_rgb8_color(
     let r_offset = rgb.format.r_offset();
     let g_offset = rgb.format.g_offset();
     let b_offset = rgb.format.b_offset();
-    let rgb_channel_count = rgb.channel_count() as usize;
+    let rgb_pixel_size = rgb.pixel_size() as usize;
     let rgb_565 = rgb.format == rgb::Format::Rgb565;
     let width = image.width as usize;
     if width == 0 {
@@ -197,7 +232,7 @@ fn yuv8_to_rgb8_color(
                 r_offset,
                 g_offset,
                 b_offset,
-                rgb_channel_count,
+                rgb_pixel_size,
                 rgb_max_channel_f
             );
         }
@@ -307,7 +342,7 @@ fn yuv16_to_rgb8_color(
     let r_offset = rgb.format.r_offset();
     let g_offset = rgb.format.g_offset();
     let b_offset = rgb.format.b_offset();
-    let rgb_channel_count = rgb.channel_count() as usize;
+    let rgb_pixel_size = rgb.pixel_size() as usize;
     let rgb_565 = rgb.format == rgb::Format::Rgb565;
     let chroma_shift = image.yuv_format.chroma_shift_x();
     for j in 0..image.height {
@@ -344,7 +379,7 @@ fn yuv16_to_rgb8_color(
                 r_offset,
                 g_offset,
                 b_offset,
-                rgb_channel_count,
+                rgb_pixel_size,
                 rgb_max_channel_f
             );
         }
@@ -453,7 +488,7 @@ fn yuv8_to_rgb8_monochrome(
     let r_offset = rgb.format.r_offset();
     let g_offset = rgb.format.g_offset();
     let b_offset = rgb.format.b_offset();
-    let rgb_channel_count = rgb.channel_count() as usize;
+    let rgb_pixel_size = rgb.pixel_size() as usize;
     let rgb_565 = rgb.format == rgb::Format::Rgb565;
     for j in 0..image.height {
         let y_row = image.row(Plane::Y, j)?;
@@ -470,7 +505,7 @@ fn yuv8_to_rgb8_monochrome(
                 r_offset,
                 g_offset,
                 b_offset,
-                rgb_channel_count,
+                rgb_pixel_size,
                 rgb_max_channel_f
             );
         }
@@ -519,7 +554,7 @@ fn yuv16_to_rgb8_monochrome(
     let r_offset = rgb.format.r_offset();
     let g_offset = rgb.format.g_offset();
     let b_offset = rgb.format.b_offset();
-    let rgb_channel_count = rgb.channel_count() as usize;
+    let rgb_pixel_size = rgb.pixel_size() as usize;
     let rgb_565 = rgb.format == rgb::Format::Rgb565;
     for j in 0..image.height {
         let y_row = image.row16(Plane::Y, j)?;
@@ -536,7 +571,7 @@ fn yuv16_to_rgb8_monochrome(
                 r_offset,
                 g_offset,
                 b_offset,
-                rgb_channel_count,
+                rgb_pixel_size,
                 rgb_max_channel_f
             );
         }
@@ -727,6 +762,7 @@ fn yuv16_to_rgb_any(
     let g_offset = rgb.format.g_offset();
     let b_offset = rgb.format.b_offset();
     let rgb_channel_count = rgb.channel_count() as usize;
+    let rgb_565 = rgb.format == rgb::Format::Rgb565;
     let yuv_has_color = image.has_plane(Plane::U)
         && image.has_plane(Plane::V)
         && image.yuv_format != PixelFormat::Yuv400;
@@ -805,13 +841,13 @@ fn yuv16_to_rgb_any(
             &[]
         };
         macro_rules! convert_row {
-            ($dst_row:expr, $as_ty:ty) => {{
+            ($dst_row:expr, $as_ty:tt, $rgb_pixel_stride:expr) => {{
                 let dst = $dst_row
-                    .get_mut(..image_width * rgb_channel_count)
+                    .get_mut(..image_width * $rgb_pixel_stride)
                     .ok_or(AvifError::ReformatFailed)?;
                 for (i, (&y_sample, dst_pixel)) in y_row
                     .iter()
-                    .zip(dst.chunks_exact_mut(rgb_channel_count))
+                    .zip(dst.chunks_exact_mut($rgb_pixel_stride))
                     .enumerate()
                 {
                     let clamped_y = min(y_sample, yuv_max_channel);
@@ -895,18 +931,27 @@ fn yuv16_to_rgb_any(
                             }
                         }
                     }
-                    dst_pixel[r_offset] = (0.5 + (rc * rgb_max_channel_f)) as $as_ty;
-                    if rgb_has_color {
-                        dst_pixel[g_offset] = (0.5 + (gc * rgb_max_channel_f)) as $as_ty;
-                        dst_pixel[b_offset] = (0.5 + (bc * rgb_max_channel_f)) as $as_ty;
-                    }
+                    store_any_rgb_pixel!(
+                        $as_ty,
+                        dst_pixel,
+                        rgb_565,
+                        rgb_has_color,
+                        r_offset,
+                        g_offset,
+                        b_offset,
+                        rc,
+                        gc,
+                        bc,
+                        rgb_max_channel_f
+                    );
                 }
             }};
         }
         if rgb.depth == 8 {
-            convert_row!(rgb.row_mut(j)?, u8);
+            let rgb_pixel_size = rgb.pixel_size() as usize;
+            convert_row!(rgb.row_mut(j)?, u8, rgb_pixel_size);
         } else {
-            convert_row!(rgb.row16_mut(j)?, u16);
+            convert_row!(rgb.row16_mut(j)?, u16, rgb_channel_count);
         }
     }
     Ok(())
@@ -939,6 +984,7 @@ fn yuv8_to_rgb_any(
     let g_offset = rgb.format.g_offset();
     let b_offset = rgb.format.b_offset();
     let rgb_channel_count = rgb.channel_count() as usize;
+    let rgb_565 = rgb.format == rgb::Format::Rgb565;
     let yuv_has_color = image.has_plane(Plane::U)
         && image.has_plane(Plane::V)
         && image.yuv_format != PixelFormat::Yuv400;
@@ -1013,13 +1059,13 @@ fn yuv8_to_rgb_any(
             &[]
         };
         macro_rules! convert_row {
-            ($dst_row:expr, $as_ty:ty) => {{
+            ($dst_row:expr, $as_ty:tt, $rgb_pixel_stride:expr) => {{
                 let dst = $dst_row
-                    .get_mut(..image_width * rgb_channel_count)
+                    .get_mut(..image_width * $rgb_pixel_stride)
                     .ok_or(AvifError::ReformatFailed)?;
                 for (i, (&y_sample, dst_pixel)) in y_row
                     .iter()
-                    .zip(dst.chunks_exact_mut(rgb_channel_count))
+                    .zip(dst.chunks_exact_mut($rgb_pixel_stride))
                     .enumerate()
                 {
                     let clamped_y = y_sample as u16;
@@ -1103,18 +1149,27 @@ fn yuv8_to_rgb_any(
                             }
                         }
                     }
-                    dst_pixel[r_offset] = (0.5 + (rc * rgb_max_channel_f)) as $as_ty;
-                    if rgb_has_color {
-                        dst_pixel[g_offset] = (0.5 + (gc * rgb_max_channel_f)) as $as_ty;
-                        dst_pixel[b_offset] = (0.5 + (bc * rgb_max_channel_f)) as $as_ty;
-                    }
+                    store_any_rgb_pixel!(
+                        $as_ty,
+                        dst_pixel,
+                        rgb_565,
+                        rgb_has_color,
+                        r_offset,
+                        g_offset,
+                        b_offset,
+                        rc,
+                        gc,
+                        bc,
+                        rgb_max_channel_f
+                    );
                 }
             }};
         }
         if rgb.depth == 8 {
-            convert_row!(rgb.row_mut(j)?, u8);
+            let rgb_pixel_size = rgb.pixel_size() as usize;
+            convert_row!(rgb.row_mut(j)?, u8, rgb_pixel_size);
         } else {
-            convert_row!(rgb.row16_mut(j)?, u16);
+            convert_row!(rgb.row16_mut(j)?, u16, rgb_channel_count);
         }
     }
     Ok(())
@@ -2094,6 +2149,144 @@ mod tests {
                 &[0, 20, 20, 0],
                 &[0, 0, 0, 0],
             ],
+        );
+    }
+
+    #[test]
+    fn yuv_to_rgb565() {
+        assert_eq!(rgb::Format::Rgb565.channel_count(), 3);
+
+        fn check_rgb565_matches_rgb(
+            yuv: &image::Image,
+            chroma_upsampling: ChromaUpsampling,
+            use_any_directly: bool,
+        ) {
+            let mut rgb8 = rgb::Image::create_from_yuv(yuv);
+            rgb8.depth = 8;
+            rgb8.format = rgb::Format::Rgb;
+            rgb8.chroma_upsampling = chroma_upsampling;
+            assert!(rgb8.allocate().is_ok());
+
+            let mut rgb565 = rgb::Image::create_from_yuv(yuv);
+            rgb565.depth = 8;
+            rgb565.format = rgb::Format::Rgb565;
+            rgb565.chroma_upsampling = chroma_upsampling;
+            assert!(rgb565.allocate().is_ok());
+
+            if use_any_directly {
+                assert!(yuv_to_rgb_any(yuv, &mut rgb8, AlphaMultiplyMode::NoOp).is_ok());
+                assert!(yuv_to_rgb_any(yuv, &mut rgb565, AlphaMultiplyMode::NoOp).is_ok());
+            } else {
+                assert!(rgb8.convert_from_yuv(yuv).is_ok());
+                assert!(rgb565.convert_from_yuv(yuv).is_ok());
+            }
+
+            let mut non_zero = false;
+            for y in 0..yuv.height {
+                let row8 = rgb8.row(y).unwrap();
+                let row565 = rgb565.row(y).unwrap();
+                assert_eq!(row8.len(), yuv.width as usize * 3);
+                assert_eq!(row565.len(), yuv.width as usize * 2);
+                for x in 0..yuv.width as usize {
+                    let r = row8[x * 3];
+                    let g = row8[x * 3 + 1];
+                    let b = row8[x * 3 + 2];
+                    let expected =
+                        (((r >> 3) as u16) << 11) | (((g >> 2) as u16) << 5) | ((b >> 3) as u16);
+                    let actual = u16::from_le_bytes([row565[x * 2], row565[x * 2 + 1]]);
+                    assert_eq!(actual, expected, "mismatch at ({x}, {y})");
+                    if expected != 0 {
+                        non_zero = true;
+                    }
+                }
+            }
+            assert!(non_zero);
+        }
+
+        let mut yuv8 = image::Image {
+            width: 3,
+            height: 3,
+            depth: 8,
+            yuv_format: PixelFormat::Yuv420,
+            matrix_coefficients: MatrixCoefficients::Bt601,
+            yuv_range: YuvRange::Limited,
+            alpha_present: true,
+            ..Default::default()
+        };
+        assert!(yuv8.allocate_planes(Category::Color).is_ok());
+        assert!(yuv8.allocate_planes(Category::Alpha).is_ok());
+        let y8_samples: [&[u8]; 3] = [&[0, 100, 200], &[10, 110, 210], &[50, 150, 250]];
+        let u8_samples: [&[u8]; 2] = [&[0, 100], &[10, 110]];
+        let v8_samples: [&[u8]; 2] = [&[57, 200], &[57, 200]];
+        let a8_samples: [&[u8]; 3] = [&[255, 128, 64], &[200, 255, 128], &[64, 200, 255]];
+        for y in 0..3 {
+            yuv8.row_mut(Plane::Y, y).unwrap()[..3].copy_from_slice(y8_samples[y as usize]);
+            yuv8.row_mut(Plane::A, y).unwrap()[..3].copy_from_slice(a8_samples[y as usize]);
+        }
+        for y in 0..2 {
+            yuv8.row_mut(Plane::U, y).unwrap()[..2].copy_from_slice(u8_samples[y as usize]);
+            yuv8.row_mut(Plane::V, y).unwrap()[..2].copy_from_slice(v8_samples[y as usize]);
+        }
+        check_rgb565_matches_rgb(&yuv8, ChromaUpsampling::Bilinear, true);
+        check_rgb565_matches_rgb(&yuv8, ChromaUpsampling::Nearest, true);
+        check_rgb565_matches_rgb(&yuv8, ChromaUpsampling::Bilinear, false);
+        check_rgb565_matches_rgb(&yuv8, ChromaUpsampling::Nearest, false);
+
+        let mut yuv10 = image::Image {
+            width: 3,
+            height: 3,
+            depth: 10,
+            yuv_format: PixelFormat::Yuv420,
+            matrix_coefficients: MatrixCoefficients::Bt709,
+            yuv_range: YuvRange::Limited,
+            alpha_present: true,
+            ..Default::default()
+        };
+        assert!(yuv10.allocate_planes(Category::Color).is_ok());
+        assert!(yuv10.allocate_planes(Category::Alpha).is_ok());
+        let y10_samples: [&[u16]; 3] = [&[64, 400, 800], &[100, 512, 900], &[200, 700, 940]];
+        let u10_samples: [&[u16]; 2] = [&[200, 600], &[300, 700]];
+        let v10_samples: [&[u16]; 2] = [&[800, 400], &[700, 300]];
+        let a10_samples: [&[u16]; 3] = [&[1023, 512, 256], &[800, 1023, 512], &[256, 800, 1023]];
+        for y in 0..3 {
+            yuv10.row16_mut(Plane::Y, y).unwrap()[..3].copy_from_slice(y10_samples[y as usize]);
+            yuv10.row16_mut(Plane::A, y).unwrap()[..3].copy_from_slice(a10_samples[y as usize]);
+        }
+        for y in 0..2 {
+            yuv10.row16_mut(Plane::U, y).unwrap()[..2].copy_from_slice(u10_samples[y as usize]);
+            yuv10.row16_mut(Plane::V, y).unwrap()[..2].copy_from_slice(v10_samples[y as usize]);
+        }
+        check_rgb565_matches_rgb(&yuv10, ChromaUpsampling::Bilinear, true);
+        check_rgb565_matches_rgb(&yuv10, ChromaUpsampling::Nearest, true);
+        check_rgb565_matches_rgb(&yuv10, ChromaUpsampling::Bilinear, false);
+        check_rgb565_matches_rgb(&yuv10, ChromaUpsampling::Nearest, false);
+
+        let mut yuv_mono = image::Image {
+            width: 3,
+            height: 1,
+            depth: 8,
+            yuv_format: PixelFormat::Yuv400,
+            matrix_coefficients: MatrixCoefficients::Bt601,
+            yuv_range: YuvRange::Limited,
+            alpha_present: true,
+            ..Default::default()
+        };
+        assert!(yuv_mono.allocate_planes(Category::Color).is_ok());
+        assert!(yuv_mono.allocate_planes(Category::Alpha).is_ok());
+        yuv_mono.row_mut(Plane::Y, 0).unwrap()[..3].copy_from_slice(&[16, 128, 235]);
+        yuv_mono.row_mut(Plane::A, 0).unwrap()[..3].copy_from_slice(&[255, 255, 255]);
+        let mut rgb_mono = rgb::Image::create_from_yuv(&yuv_mono);
+        rgb_mono.depth = 8;
+        rgb_mono.format = rgb::Format::Rgb565;
+        assert!(rgb_mono.allocate().is_ok());
+        assert!(rgb_mono.convert_from_yuv(&yuv_mono).is_ok());
+        assert_eq!(
+            rgb_mono.row(0).unwrap(),
+            &[
+                0x00, 0x00, // black (0, 0, 0) -> 0x0000 LE
+                0x10, 0x84, // gray (130, 130, 130) -> 0x8410 LE
+                0xff, 0xff, // white (255, 255, 255) -> 0xFFFF LE
+            ]
         );
     }
 }
