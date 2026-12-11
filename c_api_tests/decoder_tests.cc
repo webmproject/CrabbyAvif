@@ -3041,6 +3041,95 @@ TEST_P(DecoderTest, DecodeScaleGainMapAnimatedStateAndErrors) {
   }
 }
 
+TEST(DecoderTest, AnimatedImageTkhdV0IndefiniteAndLargeDuration) {
+  const auto base_data =
+      testutil::read_file(GetFilename("colors-animated-8bpc.avif").c_str());
+  // Locate the 104-byte tkhd v1 box and 44-byte edts/elst v1 box.
+  const uint8_t tkhd_tag[4] = {'t', 'k', 'h', 'd'};
+  const uint8_t edts_tag[4] = {'e', 'd', 't', 's'};
+  auto tkhd_it = std::search(base_data.begin(), base_data.end(),
+                             std::begin(tkhd_tag), std::end(tkhd_tag));
+  ASSERT_NE(tkhd_it, base_data.end());
+  const size_t tkhd_offset =
+      static_cast<size_t>(tkhd_it - base_data.begin()) - 4;
+  ASSERT_EQ(base_data[tkhd_offset + 3], 104);
+  ASSERT_EQ(base_data[tkhd_offset + 8], 1);  // tkhd version 1
+
+  auto edts_it = std::search(base_data.begin(), base_data.end(),
+                             std::begin(edts_tag), std::end(edts_tag));
+  ASSERT_NE(edts_it, base_data.end());
+  const size_t edts_offset =
+      static_cast<size_t>(edts_it - base_data.begin()) - 4;
+  ASSERT_EQ(base_data[edts_offset + 3], 44);
+  ASSERT_EQ(base_data[edts_offset + 16], 1);  // elst version 1
+
+  auto make_tkhd_v0_variant = [&](uint32_t tkhd_duration,
+                                  uint8_t elst_segment_duration) {
+    std::vector<uint8_t> data = base_data;
+    // Replace the 104-byte tkhd v1 box with a 92-byte tkhd v0 box followed by
+    // a 12-byte free box so container sizes and mdat offsets remain unchanged.
+    data[tkhd_offset + 3] = 92;
+    data[tkhd_offset + 8] = 0;                   // tkhd version 0
+    std::fill_n(&data[tkhd_offset + 12], 8, 0);  // creation/modification time
+    // track_ID (bytes 20..24) and reserved (bytes 24..28):
+    data[tkhd_offset + 20] = 0;
+    data[tkhd_offset + 21] = 0;
+    data[tkhd_offset + 22] = 0;
+    data[tkhd_offset + 23] = 1;
+    std::fill_n(&data[tkhd_offset + 24], 4, 0);
+    // duration (bytes 28..32):
+    data[tkhd_offset + 28] = static_cast<uint8_t>((tkhd_duration >> 24) & 0xff);
+    data[tkhd_offset + 29] = static_cast<uint8_t>((tkhd_duration >> 16) & 0xff);
+    data[tkhd_offset + 30] = static_cast<uint8_t>((tkhd_duration >> 8) & 0xff);
+    data[tkhd_offset + 31] = static_cast<uint8_t>(tkhd_duration & 0xff);
+    // Shift the remaining 60 bytes of tkhd back by 12 bytes.
+    std::copy(base_data.begin() + tkhd_offset + 44,
+              base_data.begin() + tkhd_offset + 104,
+              data.begin() + tkhd_offset + 32);
+    // Fill the trailing 12 bytes with a 'free' box.
+    const uint8_t free_box[12] = {0, 0, 0, 12, 'f', 'r', 'e', 'e', 0, 0, 0, 0};
+    std::copy(std::begin(free_box), std::end(free_box),
+              data.begin() + tkhd_offset + 92);
+
+    // Enable repeating in elst (flags = 1) and set segment_duration.
+    data[edts_offset + 19] = 1;
+    data[edts_offset + 31] = elst_segment_duration;
+    return data;
+  };
+
+  struct TestCase {
+    uint32_t tkhd_duration;
+    uint8_t segment_duration;
+    int32_t expected_repetition_count;
+  };
+  const TestCase cases[] = {
+      // tkhd v0 indefinite duration (0xFFFFFFFF) must map to infinite (-1),
+      // regardless of segment_duration (not finite or -2 = UNKNOWN).
+      {0xFFFFFFFFu, 1, AVIF_REPETITION_COUNT_INFINITE},
+      {0xFFFFFFFFu, 5, AVIF_REPETITION_COUNT_INFINITE},
+      // Large finite durations yielding repetition_count > INT32_MAX must
+      // clamp to infinite (-1) instead of wrapping negative.
+      {0xFFFFFFFEu, 1, AVIF_REPETITION_COUNT_INFINITE},
+      {static_cast<uint32_t>(INT32_MAX) + 2u, 1,
+       AVIF_REPETITION_COUNT_INFINITE},
+      // Exact INT32_MAX boundary remains representable as finite.
+      {static_cast<uint32_t>(INT32_MAX) + 1u, 1, INT32_MAX},
+  };
+  for (const TestCase& tc : cases) {
+    SCOPED_TRACE(testing::Message()
+                 << "tkhd_duration=" << tc.tkhd_duration
+                 << " segment_duration=" << int(tc.segment_duration));
+    std::vector<uint8_t> data =
+        make_tkhd_v0_variant(tc.tkhd_duration, tc.segment_duration);
+    DecoderPtr decoder(avifDecoderCreate());
+    ASSERT_NE(decoder, nullptr);
+    ASSERT_EQ(avifDecoderSetIOMemory(decoder.get(), data.data(), data.size()),
+              AVIF_RESULT_OK);
+    ASSERT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_OK);
+    EXPECT_EQ(decoder->repetitionCount, tc.expected_repetition_count);
+  }
+}
+
 }  // namespace
 }  // namespace avif
 

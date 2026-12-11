@@ -1761,7 +1761,9 @@ fn parse_tkhd(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
             return AvifError::bmff_parse_failed("Invalid reserved bits in tkhd");
         }
         // unsigned int(32) duration;
-        track.track_duration = stream.read_u32()? as u64;
+        let duration = stream.read_u32()?;
+        // Section 8.3.2.2 of ISO/IEC 14496-12: all-1s indicates unknown/indefinite duration.
+        track.track_duration = if duration == u32::MAX { u64::MAX } else { duration as u64 };
     } else {
         return AvifError::bmff_parse_failed(format!("unsupported version ({version}) in trak"));
     }
@@ -3025,6 +3027,58 @@ mod tests {
                 assert!(Arc::ptr_eq(a, b));
             }
             _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_tkhd_v0_and_v1_duration() -> AvifResult<()> {
+        use crate::decoder::track::Track;
+
+        let make_tkhd_v0 = |duration: u32| {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&[0u8, 0, 0, 1]); // version=0, flags=1
+            payload.extend_from_slice(&0u32.to_be_bytes()); // creation_time
+            payload.extend_from_slice(&0u32.to_be_bytes()); // modification_time
+            payload.extend_from_slice(&1u32.to_be_bytes()); // track_ID
+            payload.extend_from_slice(&0u32.to_be_bytes()); // reserved
+            payload.extend_from_slice(&duration.to_be_bytes()); // duration
+            payload.extend_from_slice(&[0u8; 52]); // reserved/layer/group/volume/matrix
+            payload.extend_from_slice(&(150u32 << 16).to_be_bytes()); // width
+            payload.extend_from_slice(&(150u32 << 16).to_be_bytes()); // height
+            payload
+        };
+        let make_tkhd_v1 = |duration: u64| {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&[1u8, 0, 0, 1]); // version=1, flags=1
+            payload.extend_from_slice(&0u64.to_be_bytes()); // creation_time
+            payload.extend_from_slice(&0u64.to_be_bytes()); // modification_time
+            payload.extend_from_slice(&1u32.to_be_bytes()); // track_ID
+            payload.extend_from_slice(&0u32.to_be_bytes()); // reserved
+            payload.extend_from_slice(&duration.to_be_bytes()); // duration
+            payload.extend_from_slice(&[0u8; 52]); // reserved/layer/group/volume/matrix
+            payload.extend_from_slice(&(150u32 << 16).to_be_bytes()); // width
+            payload.extend_from_slice(&(150u32 << 16).to_be_bytes()); // height
+            payload
+        };
+
+        for (duration, expected) in [
+            (0u32, 0u64),
+            (42, 42),
+            (u32::MAX - 1, u64::from(u32::MAX - 1)),
+            (u32::MAX, u64::MAX),
+        ] {
+            let payload = make_tkhd_v0(duration);
+            let mut track = Track::default();
+            mp4box::parse_tkhd(&mut IStream::create(&payload), &mut track)?;
+            assert_eq!(track.track_duration, expected, "v0 duration={duration:#x}");
+        }
+
+        for duration in [0u64, 42, u64::from(u32::MAX), u64::MAX] {
+            let payload = make_tkhd_v1(duration);
+            let mut track = Track::default();
+            mp4box::parse_tkhd(&mut IStream::create(&payload), &mut track)?;
+            assert_eq!(track.track_duration, duration, "v1 duration={duration:#x}");
         }
         Ok(())
     }

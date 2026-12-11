@@ -102,9 +102,10 @@ impl Track {
                     return AvifError::bmff_parse_failed("invalid track duration 0");
                 }
                 let repetition_count: u64 = self.track_duration.div_ceil(self.segment_duration) - 1;
-                return match u32_from_u64(repetition_count) {
-                    Ok(value) => Ok(RepetitionCount::Finite(value)),
-                    Err(_) => Ok(RepetitionCount::Infinite),
+                return if repetition_count > i32::MAX as u64 {
+                    Ok(RepetitionCount::Infinite)
+                } else {
+                    Ok(RepetitionCount::Finite(repetition_count as u32))
                 };
             }
         }
@@ -507,5 +508,46 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn repetition_count_indefinite_and_large_duration() -> AvifResult<()> {
+        let mut track = Track {
+            elst_seen: true,
+            is_repeating: true,
+            segment_duration: 1,
+            track_duration: u64::MAX,
+            ..Track::default()
+        };
+        assert_eq!(track.repetition_count()?, RepetitionCount::Infinite);
+
+        // Largest finite value representable in C API's int32_t repetitionCount.
+        track.track_duration = (i32::MAX as u64) + 1;
+        assert_eq!(
+            track.repetition_count()?,
+            RepetitionCount::Finite(i32::MAX as u32)
+        );
+
+        // Values > i32::MAX must clamp to Infinite instead of wrapping negative in C API.
+        for track_duration in [
+            (i32::MAX as u64) + 2,
+            u64::from(u32::MAX) - 1,
+            u64::from(u32::MAX),
+            u64::from(u32::MAX) + 1,
+            u64::MAX - 1,
+        ] {
+            track.track_duration = track_duration;
+            assert_eq!(
+                track.repetition_count()?,
+                RepetitionCount::Infinite,
+                "track_duration={track_duration:#x}"
+            );
+        }
+
+        // CBMC counterexample: track_dur=18446744073709547392, seg_dur=8589934464.
+        track.track_duration = 18_446_744_073_709_547_392;
+        track.segment_duration = 8_589_934_464;
+        assert_eq!(track.repetition_count()?, RepetitionCount::Infinite);
+        Ok(())
     }
 }
