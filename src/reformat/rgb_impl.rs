@@ -585,9 +585,9 @@ pub(crate) fn yuv_to_rgb_fast(
         },
         Mode::YuvCoefficients(kr, kg, kb) => {
             let has_color = image.yuv_format != PixelFormat::Yuv400;
-            if !cfg!(feature = "android_mediacodec") {
+            if !cfg!(feature = "android_mediacodec") && image.yuv_format.chroma_shift_x().1 != 0 {
                 // In this case, P010 and NV12 formats are not supported.
-                assert_eq!(image.yuv_format.chroma_shift_x().1, 0);
+                return AvifError::reformat_failed();
             }
             Some(match (image.depth == 8, rgb.depth == 8, has_color) {
                 (true, true, true) => yuv8_to_rgb8_color(image, rgb, kr, kg, kb),

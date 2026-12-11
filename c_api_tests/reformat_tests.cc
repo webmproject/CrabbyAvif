@@ -1337,6 +1337,37 @@ TEST(ReformatTest, RGBToYUVIgnoreAlphaUnsupportedFormats) {
   EXPECT_EQ(avifImageRGBToYUV(image.get(), &rgb), AVIF_RESULT_NOT_IMPLEMENTED);
 }
 
+TEST(ReformatTest, AndroidFormatsFastestNearest) {
+  char codec_versions[256];
+  avifCodecVersions(codec_versions);
+  const bool has_android_mediacodec =
+      std::strstr(codec_versions, "android_mediacodec") != nullptr;
+
+  for (avifPixelFormat yuv_format :
+       {AVIF_PIXEL_FORMAT_ANDROID_NV12, AVIF_PIXEL_FORMAT_ANDROID_P010}) {
+    const uint32_t depth =
+        yuv_format == AVIF_PIXEL_FORMAT_ANDROID_P010 ? 16 : 8;
+    const uint32_t sample_bytes = depth > 8 ? 2 : 1;
+    ImagePtr image(avifImageCreate(kWidth, kHeight, depth, yuv_format));
+    ASSERT_NE(image, nullptr);
+    std::vector<uint8_t> y_plane(kWidth * kHeight * sample_bytes, 0);
+    std::vector<uint8_t> uv_plane(kWidth * (kHeight / 2) * sample_bytes, 0);
+    image->yuvPlanes[AVIF_CHAN_Y] = y_plane.data();
+    image->yuvRowBytes[AVIF_CHAN_Y] = kWidth * sample_bytes;
+    image->yuvPlanes[AVIF_CHAN_U] = uv_plane.data();
+    image->yuvRowBytes[AVIF_CHAN_U] = kWidth * sample_bytes;
+
+    for (avifChromaUpsampling upsampling :
+         {AVIF_CHROMA_UPSAMPLING_FASTEST, AVIF_CHROMA_UPSAMPLING_NEAREST}) {
+      AvifRgbImage rgb(image.get(), 8, AVIF_RGB_FORMAT_RGB);
+      rgb.chromaUpsampling = upsampling;
+      EXPECT_EQ(avifImageYUVToRGB(image.get(), &rgb),
+                has_android_mediacodec ? AVIF_RESULT_OK
+                                       : AVIF_RESULT_REFORMAT_FAILED);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace avif
 
