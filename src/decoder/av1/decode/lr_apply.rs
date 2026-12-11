@@ -18,8 +18,6 @@
 #[cfg(feature = "native_av1_simd")]
 use crate::decoder::av1::dsp::lr::LR_MAX_W;
 use crate::decoder::av1::dsp::lr::{LR_BORDER, LR_MAX_H, LR_SRC_SLACK};
-#[cfg(feature = "native_av1_simd")]
-use crate::decoder::av1::dsp::simd::lr::sgr_filter_units;
 use crate::decoder::av1::headers::RestorationType;
 use crate::decoder::av1::pixel::Pixel;
 
@@ -247,7 +245,7 @@ pub fn lr_stripe<T: Pixel>(
                         gx1 = cx1;
                         unit_col += 1;
                     }
-                    sgr_filter_units(
+                    (dsp.sgr_units)(
                         &mut out[x0..],
                         out_stride,
                         &rows[..srows],

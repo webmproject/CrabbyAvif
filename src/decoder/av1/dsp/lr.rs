@@ -464,6 +464,46 @@ pub fn sgr_filter<T: Pixel>(
     }
 }
 
+/// Self guided filter of a run of adjacent restoration units with the
+/// same parameter set: `units` holds the width and `xqd` of each unit,
+/// `w` their total width (at most `LR_MAX_W`).
+#[cfg(feature = "native_av1_simd")]
+#[allow(clippy::too_many_arguments)]
+pub fn sgr_filter_units<T: Pixel>(
+    dst: &mut [T],
+    dst_stride: usize,
+    src: &[&[T]],
+    w: usize,
+    h: usize,
+    set: usize,
+    units: &[(usize, [i32; 2])],
+    bd: u32,
+) {
+    check_rect(w, h);
+    let srows = h + 2 * LR_BORDER;
+    assert!(src.len() >= srows);
+    let mut unit_src: [&[T]; LR_MAX_H + 2 * LR_BORDER] = [&[]; LR_MAX_H + 2 * LR_BORDER];
+    let mut x = 0;
+    for &(uw, xqd) in units {
+        assert!(uw <= w - x);
+        for (dst_row, src_row) in unit_src[..srows].iter_mut().zip(&src[..srows]) {
+            *dst_row = &src_row[x..];
+        }
+        sgr_filter(
+            &mut dst[x..],
+            dst_stride,
+            &unit_src[..srows],
+            uw,
+            h,
+            set,
+            xqd,
+            bd,
+        );
+        x += uw;
+    }
+    assert_eq!(x, w);
+}
+
 #[cfg(test)]
 #[allow(clippy::needless_range_loop)]
 mod tests {
@@ -943,5 +983,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "native_av1_simd")]
+    #[test]
+    fn sgr_units_match_per_unit() {
+        let mut rng = Rng(0x7234_5678_9abc_def1);
+        let units = [(16, [-32, 31]), (24, [10, -12]), (13, [-5, 40])];
+        let w: usize = units.iter().map(|u| u.0).sum();
+        let h = 10;
+        let stride = w + 2 * LR_BORDER;
+        let src: Vec<u16> = (0..stride * (h + 2 * LR_BORDER))
+            .map(|_| rng.range(0, 1023) as u16)
+            .collect();
+        let rows: Vec<&[u16]> = src.chunks(stride).collect();
+        let dst_stride = w + 7;
+        let mut got = vec![0x5a5au16; (h - 1) * dst_stride + w];
+        let mut want = got.clone();
+        sgr_filter_units(&mut got, dst_stride, &rows, w, h, 0, &units, 10);
+        let mut x = 0;
+        for &(uw, xqd) in &units {
+            let urows: Vec<&[u16]> = rows.iter().map(|r| &r[x..]).collect();
+            sgr_filter(&mut want[x..], dst_stride, &urows, uw, h, 0, xqd, 10);
+            x += uw;
+        }
+        assert_eq!(got, want);
     }
 }

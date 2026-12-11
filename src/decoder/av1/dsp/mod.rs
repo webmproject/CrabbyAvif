@@ -72,6 +72,12 @@ pub type CdefUnitFn<T> = fn(&mut cdef::CdefUnit<'_, T>);
 pub type WienerFn<T> = fn(&mut [T], usize, &[&[T]], usize, usize, &[[i32; 3]; 2], u32);
 /// Self guided filter, see [`lr::sgr_filter`].
 pub type SgrFn<T> = fn(&mut [T], usize, &[&[T]], usize, usize, usize, [i32; 2], u32);
+/// Self guided filter of a run of adjacent units with the same parameter
+/// set, see [`lr::sgr_filter_units`] and [`simd::lr::sgr_filter_units`].
+/// Every unit width in `units` except the last must be a multiple of 16.
+#[cfg(feature = "native_av1_simd")]
+pub type SgrUnitsFn<T> =
+    fn(&mut [T], usize, &[&[T]], usize, usize, usize, &[(usize, [i32; 2])], u32);
 
 /// Table of the kernels used by the decoder for one pixel type.
 ///
@@ -89,6 +95,8 @@ pub struct Dsp<T: Pixel> {
     pub cdef_unit: CdefUnitFn<T>,
     pub wiener: WienerFn<T>,
     pub sgr: SgrFn<T>,
+    #[cfg(feature = "native_av1_simd")]
+    pub sgr_units: SgrUnitsFn<T>,
     /// Per `[tx_size][tx_type]` inverse transform entries for `eob >= 1`
     /// and not lossless (see [`simd::itx::itx_table`]), if available;
     /// [`Dsp::inv_txfm_add`] is used otherwise.
@@ -146,6 +154,7 @@ impl<T: Pixel> Dsp<T> {
             cdef_unit: cdef::cdef_unit::<T, simd::cdef::SimdCdef<BD>>,
             wiener: simd::lr::wiener_filter_bd::<T, BD>,
             sgr: simd::lr::sgr_filter_bd::<T, BD>,
+            sgr_units: simd::lr::sgr_filter_units::<T>,
             itx: const {
                 if BD == 8 && std::mem::size_of::<T>() == 1 {
                     None
@@ -169,6 +178,8 @@ impl<T: Pixel> Dsp<T> {
             cdef_unit: cdef::cdef_unit::<T, cdef::PortableCdef>,
             wiener: lr::wiener_filter::<T>,
             sgr: lr::sgr_filter::<T>,
+            #[cfg(feature = "native_av1_simd")]
+            sgr_units: lr::sgr_filter_units::<T>,
             #[cfg(feature = "native_av1_simd")]
             itx: None,
             #[cfg(feature = "native_av1_simd")]
