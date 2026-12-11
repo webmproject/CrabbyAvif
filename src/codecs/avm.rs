@@ -69,6 +69,7 @@ pub struct Avm {
     // Decoder.
     decoder_config: Option<DecoderConfig>,
     decoder_iter: avm_codec_iter_t,
+    config_obus_sent: bool,
 }
 
 // Functions mapping from CrabbyAvif structures to AV2 or libavm constants.
@@ -122,14 +123,13 @@ fn av2_profile(image: &Image, category: Category) -> AvifResult<&Av2Profile> {
                 PixelFormat::Yuv422,
             ],
         },
-        // Main_444_10_IP1
+        // Main_444_10_IP1 (Table A.1 allows 4:0:0, 4:2:0, and 4:4:4; not 4:2:2).
         Av2Profile {
             seq_profile: 4,
             depths: &[8, 10], // bit_depth_idc 1 or 0
             formats: &[
                 PixelFormat::Yuv400,
                 PixelFormat::Yuv420,
-                PixelFormat::Yuv422,
                 PixelFormat::Yuv444,
             ],
         },
@@ -419,15 +419,33 @@ impl Encoder for Avm {
                         avme_enc_control_id_AV2E_SET_COLOR_RANGE,
                         avm_color_range_AVM_CR_FULL_RANGE,
                     )?;
-                    // Keep the default AVM_CSP_UNKNOWN value.
+                    // Keep the default AVM_CSP_UNSPECIFIED value.
 
                     // CICP (CP/TC/MC) does not apply to the alpha auxiliary image.
                     // Keep default Unspecified (2) colour primaries, transfer characteristics,
                     // and matrix coefficients.
                 }
                 _ => {
-                    // libavm's defaults are AVM_CSP_UNKNOWN and 0 (studio/limited range).
+                    // libavm's defaults are AVM_CSP_UNSPECIFIED and 0 (studio/limited range).
                     // Call avm_codec_control() only if the values are not the defaults.
+                    // AV2 only defines AVM_CSP_TOPLEFT (2) for 4:2:0; for 4:2:2 it is N/A.
+                    if image.yuv_format == PixelFormat::Yuv420 {
+                        let avm_csp = match image.chroma_sample_position {
+                            ChromaSamplePosition::Vertical => {
+                                Some(avm_chroma_sample_position_AVM_CSP_LEFT)
+                            }
+                            ChromaSamplePosition::Colocated => {
+                                Some(avm_chroma_sample_position_AVM_CSP_TOPLEFT)
+                            }
+                            ChromaSamplePosition::Unknown | ChromaSamplePosition::Reserved => None,
+                        };
+                        if let Some(csp) = avm_csp {
+                            self.codec_control(
+                                avme_enc_control_id_AV2E_SET_CHROMA_SAMPLE_POSITION,
+                                csp as i32,
+                            )?;
+                        }
+                    }
                     // AV1-ISOBMFF specification, Section 2.3.4:
                     //   The value of full_range_flag in the 'colr' box SHALL match the color_range
                     //   flag in the Sequence Header OBU.
@@ -893,6 +911,14 @@ fn copy_avm_planes_impl(
     Ok(())
 }
 
+fn avm_yuv_range(range: avm_color_range_t) -> AvifResult<YuvRange> {
+    match range {
+        avm_color_range_AVM_CR_STUDIO_RANGE => Ok(YuvRange::Limited),
+        avm_color_range_AVM_CR_FULL_RANGE => Ok(YuvRange::Full),
+        range => AvifError::bmff_parse_failed(format!("Invalid AVM range {range}")),
+    }
+}
+
 fn assign_avm_alpha_plane(image: &mut Image, avm_alpha_image: &avm_image_t) -> AvifResult<()> {
     if avm_alpha_image.d_w != image.width
         || avm_alpha_image.d_h != image.height
@@ -946,8 +972,7 @@ impl Decoder for Avm {
         {
             image.free_planes(&A_PLANE);
         }
-        let mut first_time = self.context.is_none();
-        if first_time {
+        if self.context.is_none() {
             let decoder_config = self
                 .decoder_config
                 .as_ref()
@@ -980,7 +1005,7 @@ impl Decoder for Avm {
             }
             self.context = Some(context);
 
-            self.codec_control(
+            if let Err(err) = self.codec_control(
                 avm_dec_control_id_AV2D_SET_OUTPUT_ALL_LAYERS,
                 if all_layers
                     || item.is_some_and(|item| item.has_native_alpha())
@@ -990,9 +1015,13 @@ impl Decoder for Avm {
                 } else {
                     0
                 },
-            )?;
+            ) {
+                self.destroy_context();
+                return Err(err);
+            }
 
             self.decoder_iter = std::ptr::null();
+            self.config_obus_sent = false;
         }
 
         let mut next_frame;
@@ -1024,8 +1053,7 @@ impl Decoder for Avm {
                 // TODO(b/437292541): Calling avm_codec_decode() twice fails.
                 //                    Add an API to avoid allocating a buffer.
                 let mut config_obus_then_av2_payload = Vec::new();
-                let av2_payload = if first_time {
-                    first_time = false;
+                let av2_payload = if !self.config_obus_sent {
                     let decoder_config = self
                         .decoder_config
                         .as_ref()
@@ -1074,6 +1102,7 @@ impl Decoder for Avm {
                         "avm_codec_decode() failed: {err}: {detail}"
                     ));
                 }
+                self.config_obus_sent = true;
                 target_spatial_id = spatial_id.into();
                 av2_payload_can_be_used = false;
             } else {
@@ -1112,6 +1141,7 @@ impl Decoder for Avm {
                     }
                 }
             };
+            let yuv_range = avm_yuv_range(avm_image.range)?;
 
             if image.width != 0
                 && image.height != 0
@@ -1129,11 +1159,7 @@ impl Decoder for Avm {
                 .try_into()
                 .map_err(AvifError::map_unknown_error)?;
             image.yuv_format = yuv_format;
-            image.yuv_range = match avm_image.range {
-                avm_color_range_AVM_CR_STUDIO_RANGE => YuvRange::Limited,
-                avm_color_range_AVM_CR_FULL_RANGE => YuvRange::Full,
-                range => return AvifError::bmff_parse_failed(format!("Invalid AVM range {range}")),
-            };
+            image.yuv_range = yuv_range;
             image.chroma_sample_position = match avm_image.csp {
                 // Horizontal offset 0, vertical offset 0.5
                 avm_chroma_sample_position_AVM_CSP_LEFT => ChromaSamplePosition::Vertical,
@@ -1194,12 +1220,14 @@ impl Decoder for Avm {
                     image.depth, image.width, image.height, avm_image.bit_depth, avm_image.d_w, avm_image.d_h,
                 ));
             }
+            let yuv_range = avm_yuv_range(avm_image.range)?;
             image.width = avm_image.d_w;
             image.height = avm_image.d_h;
             image.depth = avm_image
                 .bit_depth
                 .try_into()
                 .map_err(AvifError::map_unknown_error)?;
+            image.yuv_range = yuv_range;
 
             assign_avm_alpha_plane(image, avm_image)?;
         }
@@ -1243,6 +1271,7 @@ impl Drop for Avm {
 impl Avm {
     fn destroy_context(&mut self) {
         self.decoder_iter = std::ptr::null();
+        self.config_obus_sent = false;
         if let Some(mut ctx) = self.context.take() {
             let ctx_ptr: *mut avm_codec_ctx_t = &mut ctx;
             // SAFETY: `ctx` was initialized by a successful `avm_codec_enc_init_ver` or
@@ -1814,5 +1843,206 @@ fn avm_alpha_dimension_depth_and_stride_checks() -> Result<(), AvifError> {
         assert_eq!(dst_image.row_bytes[Plane::Y.as_usize()], 0);
         assert!(dst_image.planes[Plane::Y.as_usize()].is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn avm_category_alpha_propagates_limited_range() -> Result<(), AvifError> {
+    // Decoding a limited-range monochrome AV2 stream as Category::Alpha must populate
+    // image.yuv_range = YuvRange::Limited so alpha_to_full_range() runs.
+    let mut image = Image {
+        width: 4,
+        height: 4,
+        depth: 8,
+        yuv_format: PixelFormat::Yuv400,
+        yuv_range: YuvRange::Limited,
+        ..Default::default()
+    };
+    image.allocate_planes(Category::Color)?;
+    for y in 0..4u32 {
+        image.row_mut(Plane::Y, y)?.fill(128);
+    }
+    let mut encoder = Avm::default();
+    let config = EncoderConfig {
+        is_single_image: true,
+        quality: 100.0,
+        speed: Some(9),
+        ..Default::default()
+    };
+    let mut output_samples = vec![];
+    encoder.encode_image(&image, Category::Color, &config, &mut output_samples)?;
+    encoder.finish(&mut output_samples)?;
+    let all_obus = output_samples[0].data_output_by_codec();
+    let config_obus = Av2CodecConfiguration::get_config_obus_range_and_count(all_obus)?;
+    let codec_config = Av2CodecConfiguration::from_av2_config_obus(
+        config_obus.count,
+        &all_obus[config_obus.range],
+    )?;
+
+    let mut decoder = Avm::default();
+    let mut decoded_alpha = Image::default();
+    decoder.initialize(&DecoderConfig {
+        operating_point: 0,
+        all_layers: false,
+        width: image.width,
+        height: image.height,
+        depth: image.depth,
+        max_threads: 0,
+        image_size_limit: None,
+        max_input_size: 0,
+        codec_config: CodecConfiguration::Av2(codec_config),
+        category: Category::Alpha,
+        android_mediacodec_output_color_format: AndroidMediaCodecOutputColorFormat::default(),
+    })?;
+    decoder.get_next_image(
+        output_samples[0].sample_data()?,
+        0xff,
+        &mut decoded_alpha,
+        Category::Alpha,
+        None,
+        false,
+    )?;
+    assert_eq!(decoded_alpha.yuv_range, YuvRange::Limited);
+    Ok(())
+}
+
+#[test]
+fn avm_failed_first_decode_retries_config_obus() -> Result<(), AvifError> {
+    // A failed first decode must still prepend config_obus on a subsequent call.
+    let mut image = Image {
+        width: 4,
+        height: 4,
+        depth: 8,
+        yuv_format: PixelFormat::Yuv444,
+        yuv_range: YuvRange::Full,
+        ..Default::default()
+    };
+    image.allocate_planes(Category::Color)?;
+    for plane in YUV_PLANES {
+        for y in 0..4u32 {
+            image.row_mut(plane, y)?.fill(64);
+        }
+    }
+    let mut encoder = Avm::default();
+    let config = EncoderConfig {
+        is_single_image: true,
+        quality: 100.0,
+        speed: Some(9),
+        ..Default::default()
+    };
+    let mut output_samples = vec![];
+    encoder.encode_image(&image, Category::Color, &config, &mut output_samples)?;
+    encoder.finish(&mut output_samples)?;
+    let all_obus = output_samples[0].data_output_by_codec();
+    let config_obus = Av2CodecConfiguration::get_config_obus_range_and_count(all_obus)?;
+    let codec_config = Av2CodecConfiguration::from_av2_config_obus(
+        config_obus.count,
+        &all_obus[config_obus.range],
+    )?;
+
+    let mut decoder = Avm::default();
+    let mut decoded = Image::default();
+    decoder.initialize(&DecoderConfig {
+        operating_point: 0,
+        all_layers: false,
+        width: image.width,
+        height: image.height,
+        depth: image.depth,
+        max_threads: 0,
+        image_size_limit: None,
+        max_input_size: 0,
+        codec_config: CodecConfiguration::Av2(codec_config),
+        category: Category::Color,
+        android_mediacodec_output_color_format: AndroidMediaCodecOutputColorFormat::default(),
+    })?;
+    assert!(decoder
+        .get_next_image(
+            &[0xFF, 0xFF],
+            0xff,
+            &mut decoded,
+            Category::Color,
+            None,
+            false
+        )
+        .is_err());
+    decoder.get_next_image(
+        output_samples[0].sample_data()?,
+        0xff,
+        &mut decoded,
+        Category::Color,
+        None,
+        false,
+    )?;
+    assert!(are_images_equal(&image, &decoded)?);
+    Ok(())
+}
+
+#[test]
+fn avm_yuv422_colocated_does_not_signal_topleft_csp() -> Result<(), AvifError> {
+    // AVM_CSP_TOPLEFT (2) is N/A for 4:2:2 in AV2; encoding 4:2:2 with Colocated must leave
+    // the bitstream chroma sample position unspecified.
+    let mut image = Image {
+        width: 4,
+        height: 4,
+        depth: 8,
+        yuv_format: PixelFormat::Yuv422,
+        yuv_range: YuvRange::Full,
+        chroma_sample_position: ChromaSamplePosition::Colocated,
+        ..Default::default()
+    };
+    image.allocate_planes(Category::Color)?;
+    for plane in YUV_PLANES {
+        for y in 0..4u32 {
+            image.row_mut(plane, y)?.fill(128);
+        }
+    }
+    let mut encoder = Avm::default();
+    let config = EncoderConfig {
+        is_single_image: true,
+        quality: 100.0,
+        speed: Some(9),
+        ..Default::default()
+    };
+    let mut output_samples = vec![];
+    encoder.encode_image(&image, Category::Color, &config, &mut output_samples)?;
+    encoder.finish(&mut output_samples)?;
+    let all_obus = output_samples[0].data_output_by_codec();
+    let config_obus = Av2CodecConfiguration::get_config_obus_range_and_count(all_obus)?;
+    let codec_config = Av2CodecConfiguration::from_av2_config_obus(
+        config_obus.count,
+        &all_obus[config_obus.range],
+    )?;
+    assert_eq!(
+        codec_config.chroma_sample_position,
+        ChromaSamplePosition::Unknown
+    );
+
+    let mut decoder = Avm::default();
+    let mut decoded = Image::default();
+    decoder.initialize(&DecoderConfig {
+        operating_point: 0,
+        all_layers: false,
+        width: image.width,
+        height: image.height,
+        depth: image.depth,
+        max_threads: 0,
+        image_size_limit: None,
+        max_input_size: 0,
+        codec_config: CodecConfiguration::Av2(codec_config),
+        category: Category::Color,
+        android_mediacodec_output_color_format: AndroidMediaCodecOutputColorFormat::default(),
+    })?;
+    decoder.get_next_image(
+        output_samples[0].sample_data()?,
+        0xff,
+        &mut decoded,
+        Category::Color,
+        None,
+        false,
+    )?;
+    assert_eq!(
+        decoded.chroma_sample_position,
+        ChromaSamplePosition::Unknown
+    );
     Ok(())
 }

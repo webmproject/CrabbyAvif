@@ -2345,6 +2345,13 @@ impl Decoder {
                 if tile.operating_point != operating_point || tile.input.all_layers != all_layers {
                     return Ok(false);
                 }
+                #[cfg(feature = "avm")]
+                if (matches!(first_tile.codec_config, CodecConfiguration::Av2(_))
+                    || matches!(tile.codec_config, CodecConfiguration::Av2(_)))
+                    && tile.codec_config != first_tile.codec_config
+                {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
@@ -5023,5 +5030,55 @@ mod tests {
             .image
             .has_plane(Plane::A));
         Ok(())
+    }
+
+    #[cfg(feature = "avm")]
+    #[test]
+    fn av2_heterogeneous_grid_disables_single_codec() {
+        let mut decoder = Decoder::default();
+        decoder.image_count = 1;
+        let color_cfg = CodecConfiguration::Av2(Av2CodecConfiguration {
+            config_obus_count: 1,
+            config_obus: vec![1, 2, 3],
+            seq_profile: 1,
+            pixel_format: PixelFormat::Yuv420,
+            depth: 8,
+            ..Default::default()
+        });
+        let alpha_cfg = CodecConfiguration::Av2(Av2CodecConfiguration {
+            config_obus_count: 1,
+            config_obus: vec![4, 5, 6],
+            seq_profile: 1,
+            pixel_format: PixelFormat::Yuv400,
+            depth: 8,
+            ..Default::default()
+        });
+        let make_tile = |cfg: &CodecConfiguration| Tile {
+            width: 64,
+            height: 64,
+            operating_point: 0,
+            image: Image::default(),
+            input: DecodeInput::default(),
+            codec_index: 0,
+            codec_config: cfg.try_clone().unwrap(),
+        };
+        // Homogeneous AV2 tiles can share a single codec instance.
+        decoder.tiles[DecodingItem::COLOR.usize()] =
+            vec![make_tile(&color_cfg), make_tile(&color_cfg)];
+        decoder.tile_info[DecodingItem::COLOR.usize()].tile_count = 2;
+        decoder.tiles[DecodingItem::ALPHA.usize()] =
+            vec![make_tile(&color_cfg), make_tile(&color_cfg)];
+        decoder.tile_info[DecodingItem::ALPHA.usize()].tile_count = 2;
+        assert_eq!(decoder.can_use_single_codec(), Ok(true));
+
+        // Distinct AV2 codec configurations cannot share a single codec instance.
+        decoder.tiles[DecodingItem::ALPHA.usize()] =
+            vec![make_tile(&alpha_cfg), make_tile(&alpha_cfg)];
+        assert_eq!(decoder.can_use_single_codec(), Ok(false));
+
+        // AV2 tiles cannot share a single codec instance with tiles of another format.
+        let av1_cfg = CodecConfiguration::Av1(Av1CodecConfiguration::default());
+        decoder.tiles[DecodingItem::ALPHA.usize()] = vec![make_tile(&av1_cfg), make_tile(&av1_cfg)];
+        assert_eq!(decoder.can_use_single_codec(), Ok(false));
     }
 }

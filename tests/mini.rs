@@ -204,6 +204,42 @@ fn encode_decode(
     Ok(())
 }
 
+#[cfg(feature = "avm")]
+#[test_matrix([ChromaSamplePosition::Vertical, ChromaSamplePosition::Colocated])]
+fn encode_decode_av2_chroma_sample_position(csp: ChromaSamplePosition) -> AvifResult<()> {
+    // 4:2:0 AV2 mini images with Vertical or Colocated chroma sample position must signal
+    // AV2E_SET_CHROMA_SAMPLE_POSITION so av2C matches the mini header.
+    if !HAS_ENCODER || !HAS_DECODER {
+        return Ok(());
+    }
+    let mut input_image =
+        generate_gradient_image(16, 16, 8, PixelFormat::Yuv420, YuvRange::Full, false)?;
+    input_image.chroma_sample_position = csp;
+    let settings = encoder::Settings {
+        codec_choice: CodecChoice::Avm,
+        speed: Some(9),
+        header_format: HeaderFormat::Mini,
+        mutable: encoder::MutableSettings {
+            quality: 90.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut encoder = encoder::Encoder::create_with_settings(&settings)?;
+    encoder.add_image(&input_image)?;
+    let edata = encoder.finish()?;
+    assert_eq!(str::from_utf8(&edata.as_slice()[8..12]).unwrap(), "mif3");
+    assert_eq!(str::from_utf8(&edata.as_slice()[12..16]).unwrap(), "av2f");
+
+    let mut decoder = decoder::Decoder::default();
+    decoder.set_io_vec(edata);
+    assert_eq!(decoder.parse(), Ok(()));
+    assert_eq!(decoder.image().unwrap().chroma_sample_position, csp);
+    assert_eq!(decoder.next_image(), Ok(()));
+    assert_eq!(decoder.image().unwrap().chroma_sample_position, csp);
+    Ok(())
+}
+
 #[test]
 fn encode_decode_exif() -> AvifResult<()> {
     if !HAS_ENCODER {
