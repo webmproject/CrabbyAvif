@@ -16,9 +16,9 @@
 //!
 //! [`Dsp::predict_intra`] is replaced by one entry per pixel type and bit
 //! depth. Blocks for which the `std::simd` predictor is as fast or faster
-//! (DC, V, H, filter intra) go straight to it; the others enter a
-//! `#[simd_entry]` AVX2 function that dispatches on the mode and block
-//! size to the kernels of the submodules. The heavier kernels are
+//! (DC, V, H, 4-wide 10-bit filter intra) go straight to it; the others
+//! enter a `#[simd_entry]` AVX2 function that dispatches on the mode and
+//! block size to the kernels of the submodules. The heavier kernels are
 //! `#[inline(never)]` so that the common small blocks do not pay for a
 //! large stack frame.
 //!
@@ -26,6 +26,7 @@
 //!   the 16-lane unit layout.
 //! * [`nondir`]: smooth, smooth vertical / horizontal and paeth.
 //! * [`dir`]: directional prediction with edge filter and upsampling.
+//! * [`filter`]: recursive filter intra.
 //! * [`small`]: directional prediction of blocks with `w + h <= 16` in
 //!   registers.
 //! * [`z2x`]: AVX-512 (256-bit registers) z2 prediction of larger blocks.
@@ -36,6 +37,7 @@
 
 mod common;
 mod dir;
+mod filter;
 mod nondir;
 mod small;
 mod z2x;
@@ -83,12 +85,12 @@ const D113_PRED: u8 = IntraMode::D113_PRED as u8;
 const D157_PRED: u8 = IntraMode::D157_PRED as u8;
 
 /// True for the blocks predicted by the `std::simd` predictor: DC, V and H
-/// (no faster AVX2 version), filter intra (latency bound) and, when `Z2`
+/// (no faster AVX2 version), 4-wide 10-bit filter intra and, when `Z2`
 /// is false (AVX2), large z2.
 #[inline(always)]
-fn use_simd<const Z2: bool>(p: &IntraPredParams) -> bool {
+fn use_simd<T: Pixel, const BD: u32, const Z2: bool>(p: &IntraPredParams) -> bool {
     if p.filter_intra_mode.is_some() {
-        return true;
+        return !common::is_u8::<T>() && BD <= 10 && p.w == 4;
     }
     let skip_z2 = !Z2 && (p.w > 8 || p.h > 8);
     match p.mode {
@@ -107,7 +109,7 @@ fn predict_intra_avx2<T: Pixel, const BD: u32>(
     e: &IntraEdges<T>,
     p: &IntraPredParams,
 ) {
-    if !use_simd::<false>(p) {
+    if !use_simd::<T, BD, false>(p) {
         if let Some(token) = Avx2Token::try_new() {
             if predict_avx2::<T, BD>(dst, stride, e, p, token) {
                 return;
@@ -117,8 +119,8 @@ fn predict_intra_avx2<T: Pixel, const BD: u32>(
     simd::ipred::predict_intra_bd::<T, BD>(dst, stride, e, p);
 }
 
-/// Predicts the smooth, paeth and directional modes. Returns `false` if
-/// the block is not handled here.
+/// Predicts the smooth, paeth, filter intra and directional modes. Returns
+/// `false` if the block is not handled here.
 #[simd_entry]
 #[target_feature(enable = "avx2")]
 fn predict_avx2<T: Pixel, const BD: u32>(
@@ -128,6 +130,18 @@ fn predict_avx2<T: Pixel, const BD: u32>(
     p: &IntraPredParams,
     _token: impl SimdToken,
 ) -> bool {
+    if let Some(fm) = p.filter_intra_mode {
+        return filter::predict::<T, BD>(
+            dst,
+            stride,
+            e.top_left,
+            &e.above,
+            &e.left,
+            p.w,
+            p.h,
+            fm as usize,
+        );
+    }
     if p.mode > D67_PRED {
         return nondir::predict::<T>(dst, stride, e, p);
     }
@@ -148,7 +162,7 @@ fn predict_intra_avx512<T: Pixel, const BD: u32>(
     e: &IntraEdges<T>,
     p: &IntraPredParams,
 ) {
-    if !use_simd::<true>(p) {
+    if !use_simd::<T, BD, true>(p) {
         if let Some(token) = Avx512Token::try_new() {
             if predict_avx512::<T, BD>(dst, stride, e, p, token, token) {
                 return;
@@ -171,6 +185,18 @@ fn predict_avx512<T: Pixel, const BD: u32>(
     avx512: Avx512Token,
     _token: impl SimdToken,
 ) -> bool {
+    if let Some(fm) = p.filter_intra_mode {
+        return filter::predict::<T, BD>(
+            dst,
+            stride,
+            e.top_left,
+            &e.above,
+            &e.left,
+            p.w,
+            p.h,
+            fm as usize,
+        );
+    }
     if p.mode > D67_PRED {
         return nondir::predict::<T>(dst, stride, e, p);
     }
@@ -328,7 +354,8 @@ mod tests {
                                 got[k]
                             );
                         }
-                        if avx2_for_bd && !use_simd::<false>(&p) && expect_avx2::<T, BD>(&p) {
+                        if avx2_for_bd && !use_simd::<T, BD, false>(&p) && expect_avx2::<T, BD>(&p)
+                        {
                             if let Some(token) = token {
                                 let mut direct = init.clone();
                                 assert!(
