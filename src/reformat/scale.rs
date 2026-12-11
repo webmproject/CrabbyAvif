@@ -39,69 +39,33 @@ fn scale_slope(
     (x, y, dx, dy)
 }
 
-fn scale_cols(dst: &mut [u8], src: &[u8], dst_width: u32, mut x: u64, dx: u64) {
-    if dst_width == 0 {
-        return;
+fn scale_cols<T: Copy>(dst: &mut [T], src: &[T], mut x: u64, dx: u64) -> AvifResult<()> {
+    for dst_pixel in dst {
+        *dst_pixel = *src
+            .get(usize_from_u64(x >> 16)?)
+            .ok_or(AvifError::NoContent)?;
+        x = x.checked_add(dx).ok_or(AvifError::NoContent)?;
     }
-    let mut j = 0;
-    let mut dst_idx = 0;
-    while j + 1 < dst_width {
-        dst[dst_idx] = src[(x >> 16) as usize];
-        x = x.saturating_add(dx);
-        dst[dst_idx + 1] = src[(x >> 16) as usize];
-        x = x.saturating_add(dx);
-        dst_idx += 2;
-        j += 2;
-    }
-    if (dst_width & 1) != 0 {
-        dst[dst_idx] = src[(x >> 16) as usize];
-    }
+    Ok(())
 }
 
-fn scale_cols16(dst: &mut [u16], src: &[u16], dst_width: u32, mut x: u64, dx: u64) {
-    if dst_width == 0 {
-        return;
+fn scale_uv_cols(dst: &mut [u8], src: &[u8], mut x: u64, dx: u64) -> AvifResult<()> {
+    let (dst_chunks, remainder) = dst.as_chunks_mut::<2>();
+    if !remainder.is_empty() {
+        return AvifError::no_content();
     }
-    let mut j = 0;
-    let mut dst_idx = 0;
-    while j + 1 < dst_width {
-        dst[dst_idx] = src[(x >> 16) as usize];
-        x = x.saturating_add(dx);
-        dst[dst_idx + 1] = src[(x >> 16) as usize];
-        x = x.saturating_add(dx);
-        dst_idx += 2;
-        j += 2;
+    for [d0, d1] in dst_chunks {
+        let src_idx = usize_from_u64(x >> 16)?
+            .checked_mul(2)
+            .ok_or(AvifError::NoContent)?;
+        let Some([s0, s1]) = src_idx.checked_add(2).and_then(|end| src.get(src_idx..end)) else {
+            return AvifError::no_content();
+        };
+        *d0 = *s0;
+        *d1 = *s1;
+        x = x.checked_add(dx).ok_or(AvifError::NoContent)?;
     }
-    if (dst_width & 1) != 0 {
-        dst[dst_idx] = src[(x >> 16) as usize];
-    }
-}
-
-fn scale_uv_cols(dst: &mut [u8], src: &[u8], dst_width: u32, mut x: u64, dx: u64) {
-    if dst_width == 0 {
-        return;
-    }
-    let mut j = 0;
-    let mut dst_idx = 0;
-    while j + 1 < dst_width {
-        let src_idx = ((x >> 16) as usize) * 2;
-        dst[dst_idx] = src[src_idx];
-        dst[dst_idx + 1] = src[src_idx + 1];
-        x = x.saturating_add(dx);
-
-        let src_idx = ((x >> 16) as usize) * 2;
-        dst[dst_idx + 2] = src[src_idx];
-        dst[dst_idx + 3] = src[src_idx + 1];
-        x = x.saturating_add(dx);
-
-        dst_idx += 4;
-        j += 2;
-    }
-    if (dst_width & 1) != 0 {
-        let src_idx = ((x >> 16) as usize) * 2;
-        dst[dst_idx] = src[src_idx];
-        dst[dst_idx + 1] = src[src_idx + 1];
-    }
+    Ok(())
 }
 
 impl Image {
@@ -121,14 +85,14 @@ impl Image {
             for i in 0..dst_height as u32 {
                 let src_row = src.row16(plane, u32_from_u64(y >> 16)?)?;
                 let dst_row = self.row16_mut(plane, i)?;
-                scale_cols16(dst_row, src_row, dst_width as u32, x, dx);
+                scale_cols(dst_row, src_row, x, dx)?;
                 y = y.checked_add(dy).ok_or(AvifError::NoContent)?;
             }
         } else {
             for i in 0..dst_height as u32 {
                 let src_row = src.row(plane, u32_from_u64(y >> 16)?)?;
                 let dst_row = self.row_mut(plane, i)?;
-                scale_cols(dst_row, src_row, dst_width as u32, x, dx);
+                scale_cols(dst_row, src_row, x, dx)?;
                 y = y.checked_add(dy).ok_or(AvifError::NoContent)?;
             }
         }
@@ -149,9 +113,9 @@ impl Image {
             }
             self.scale_plane_impl(src, Plane::Y)?;
             let plane = Plane::U;
-            // scale_slope and scale_uv_cols expect the width of one chroma plane whereas
-            // self.width(plane) will return the width of the interleaved chrome planes in case of
-            // Nv12/Nv21. So divide width by 2 when calling these functions.
+            // scale_slope expects the width of one chroma plane whereas self.width(plane)
+            // returns the width of the interleaved chroma planes in case of Nv12/Nv21. So divide
+            // width by 2 when calling it.
             let dst_width = self.width(plane) / 2;
             let dst_height = self.height(plane);
             let (x, mut y, dx, dy) = scale_slope(
@@ -163,7 +127,7 @@ impl Image {
             for i in 0..dst_height as u32 {
                 let src_row = src.row(plane, u32_from_u64(y >> 16)?)?;
                 let dst_row = self.row_mut(plane, i)?;
-                scale_uv_cols(dst_row, src_row, dst_width as u32, x, dx);
+                scale_uv_cols(dst_row, src_row, x, dx)?;
                 y = y.checked_add(dy).ok_or(AvifError::NoContent)?;
             }
             return Ok(());
@@ -995,6 +959,65 @@ mod tests {
         assert_eq!(image3.width, 2);
         assert_eq!(image3.height, 1);
         assert_eq!(image3.row(Plane::Y, 0)?, &[211, 211]);
+        Ok(())
+    }
+
+    #[test]
+    fn scale_cols_bounds_checked() {
+        let mut dst8 = [0u8; 2];
+        assert_eq!(
+            scale_cols(&mut dst8, &[10u8], 0, 1 << 16),
+            Err(AvifError::NoContent)
+        );
+        let mut dst16 = [0u16; 2];
+        assert_eq!(
+            scale_cols(&mut dst16, &[10u16], 0, 1 << 16),
+            Err(AvifError::NoContent)
+        );
+        let mut dst_uv = [0u8; 4];
+        assert_eq!(
+            scale_uv_cols(&mut dst_uv, &[10u8, 20u8], 0, 1 << 16),
+            Err(AvifError::NoContent)
+        );
+        let mut odd_dst_uv = [0u8; 3];
+        assert_eq!(
+            scale_uv_cols(&mut odd_dst_uv, &[10u8, 20u8, 30u8, 40u8], 0, 0),
+            Err(AvifError::NoContent)
+        );
+    }
+
+    #[test]
+    fn scale_large_android_nv12() -> AvifResult<()> {
+        let mut image = image::Image {
+            width: 16386,
+            height: 4,
+            depth: 8,
+            yuv_format: PixelFormat::AndroidNv12,
+            ..Default::default()
+        };
+        image.allocate_planes(Category::Color)?;
+        for y in 0..4 {
+            let row = image.row_mut(Plane::Y, y)?;
+            row.fill(10);
+            row[2731] = 11;
+            row[8193] = 22;
+            row[13655] = 33;
+        }
+        for y in 0..2 {
+            let row = image.row_mut(Plane::U, y)?;
+            row.fill(50);
+            row[4096] = 61;
+            row[4097] = 62;
+            row[12288] = 71;
+            row[12289] = 72;
+        }
+        image.scale(3, 2)?;
+        assert_eq!(image.width, 3);
+        assert_eq!(image.height, 2);
+        for y in 0..2 {
+            assert_eq!(image.row(Plane::Y, y)?, &[11, 22, 33]);
+        }
+        assert_eq!(image.row(Plane::U, 0)?, &[61, 62, 71, 72]);
         Ok(())
     }
 }
