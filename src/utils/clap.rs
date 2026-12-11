@@ -73,14 +73,8 @@ impl CropRect {
         image_height: u32,
         pixel_format: PixelFormat,
     ) -> bool {
-        if !self.is_within(image_width, image_height) {
-            return false;
-        }
-        match pixel_format {
-            PixelFormat::Yuv420 => self.x % 2 == 0 && self.y % 2 == 0,
-            PixelFormat::Yuv422 => self.x % 2 == 0,
-            _ => true,
-        }
+        self.is_within(image_width, image_height)
+            && self.align_to_pixel_format(pixel_format) == *self
     }
 
     // Returns true if self is not empty and fits within an image of the given dimensions.
@@ -296,6 +290,54 @@ mod tests {
             height: 2
         })
         .is_within(u32::MAX, 10));
+    }
+
+    #[test]
+    fn crop_rect_is_valid() {
+        let even = CropRect {
+            x: 2,
+            y: 4,
+            width: 4,
+            height: 4,
+        };
+        let odd_x = CropRect { x: 1, ..even };
+        let odd_y = CropRect { y: 1, ..even };
+        for format in [
+            PixelFormat::Yuv420,
+            PixelFormat::AndroidNv12,
+            PixelFormat::AndroidNv21,
+            PixelFormat::AndroidP010,
+        ] {
+            assert!(even.is_valid(10, 10, format));
+            assert!(!odd_x.is_valid(10, 10, format));
+            assert!(!odd_y.is_valid(10, 10, format));
+        }
+        assert!(even.is_valid(10, 10, PixelFormat::Yuv422));
+        assert!(!odd_x.is_valid(10, 10, PixelFormat::Yuv422));
+        assert!(odd_y.is_valid(10, 10, PixelFormat::Yuv422));
+        for format in [PixelFormat::Yuv444, PixelFormat::Yuv400] {
+            assert!(even.is_valid(10, 10, format));
+            assert!(odd_x.is_valid(10, 10, format));
+            assert!(odd_y.is_valid(10, 10, format));
+        }
+        assert!(!even.is_valid(5, 8, PixelFormat::Yuv444));
+        assert!(!even.is_valid(6, 7, PixelFormat::Yuv444));
+
+        // Chimera_8bit_cropped_480x256.avif clap box yields odd y = 7.
+        let clap = CleanAperture {
+            width: UFraction(480, 1),
+            height: UFraction(256, 1),
+            horiz_off: UFraction(0, 1),
+            vert_off: UFraction(0, 1),
+        };
+        for format in [
+            PixelFormat::Yuv420,
+            PixelFormat::AndroidNv12,
+            PixelFormat::AndroidNv21,
+            PixelFormat::AndroidP010,
+        ] {
+            assert!(CropRect::create_from(&clap, 480, 270, format).is_err());
+        }
     }
 
     #[test]
