@@ -1,0 +1,294 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! x86-64 entry points of the entropy / coefficient decoding loops.
+//!
+//! The symbol decoder is a serial scalar dependency chain: every symbol
+//! renormalizes with a `leading_zeros` and variable shifts. Compiling the
+//! hot loops with `avx2,bmi1,bmi2,lzcnt` lets LLVM use `lzcnt` (no zero
+//! check), `shlx` / `shrx` (no `cl` constraint, single uop) and `andn`, and
+//! gives the inlined `std::simd` CDF code AVX2 encodings. The bodies are the
+//! portable `#[inline(always)]` ones, so the output is identical.
+
+use simd_tokens::{simd_entry, Avx2Token, SimdToken};
+
+use super::{BlockResult, SbDecoder, TxLoop, TxPlan};
+use crate::decoder::av1::pixel::Pixel;
+use crate::decoder::av1::types::BlockSize;
+
+#[cfg(test)]
+std::thread_local! {
+    /// Test-only switch forcing the portable entropy entry points, so that the
+    /// unit tests can compare both paths on CPUs with AVX2.
+    static FORCE_PORTABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Token for the AVX2 entropy entry points, or `None` to use the portable
+/// ones.
+#[inline(always)]
+pub(super) fn avx2() -> Option<Avx2Token> {
+    #[cfg(test)]
+    if FORCE_PORTABLE.with(std::cell::Cell::get) {
+        return None;
+    }
+    Avx2Token::try_new()
+}
+
+impl<T: Pixel> SbDecoder<'_, '_, '_, T> {
+    /// [`SbDecoder::coef_tokens`] compiled for AVX2 + BMI1/2 + LZCNT.
+    #[simd_entry]
+    #[inline(never)]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    pub(super) fn coef_tokens_avx2<const CLS: usize, const BWL: usize, const UPD: bool>(
+        &mut self,
+        scan: &[u16],
+        tx_sz_ctx: usize,
+        ptype: usize,
+        height: usize,
+        _token: impl SimdToken,
+    ) -> (u32, usize) {
+        self.coef_tokens_body::<CLS, BWL, UPD>(scan, tx_sz_ctx, ptype, height)
+    }
+
+    /// [`SbDecoder::coeffs_nz`] compiled for AVX2 + BMI1/2 + LZCNT.
+    #[simd_entry]
+    #[inline(never)]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    pub(super) fn coeffs_nz_avx2<const PARSE: bool>(
+        &mut self,
+        plane: usize,
+        plan: TxPlan,
+        ax0: usize,
+        ly: usize,
+        y4: usize,
+        _token: impl SimdToken,
+    ) -> u32 {
+        self.coeffs_nz_body::<PARSE>(plane, plan, ax0, ly, y4)
+    }
+
+    /// [`SbDecoder::coeffs_ac`] compiled for AVX2 + BMI1/2 + LZCNT.
+    #[simd_entry]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    pub(super) fn coeffs_ac_avx2<const PARSE: bool>(
+        &mut self,
+        plane: usize,
+        plan: TxPlan,
+        ax0: usize,
+        ly: usize,
+        y4: usize,
+        eob: usize,
+        tx_cls: usize,
+        _token: impl SimdToken,
+    ) -> u32 {
+        self.coeffs_ac_body::<PARSE>(plane, plan, ax0, ly, y4, eob, tx_cls)
+    }
+
+    /// [`SbDecoder::coeffs_ac_no_qm`] compiled for AVX2 + BMI1/2 + LZCNT.
+    #[simd_entry]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    pub(super) fn coeffs_ac_no_qm_avx2<const PARSE: bool, const CLS0: bool>(
+        &mut self,
+        n_ac: usize,
+        ac_q: u32,
+        dq_shift: u32,
+        cf_max: u64,
+        lbwl: usize,
+        dc_dq: i32,
+        eob_has_dc: usize,
+        _token: impl SimdToken,
+    ) -> Option<u32> {
+        self.coeffs_ac_no_qm_body::<PARSE, CLS0>(
+            n_ac, ac_q, dq_shift, cf_max, lbwl, dc_dq, eob_has_dc,
+        )
+    }
+
+    /// [`SbDecoder::residual_luma_multi`] compiled for AVX2 + BMI1/2 + LZCNT.
+    #[simd_entry]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    pub(super) fn residual_luma_multi_avx2(
+        &mut self,
+        lc: TxLoop,
+        y_base_x: usize,
+        y_base_y: usize,
+        y_plan: TxPlan,
+        y_n4w: usize,
+        y_n4h: usize,
+        y_step_x: usize,
+        y_step_y: usize,
+        _token: impl SimdToken,
+    ) -> BlockResult {
+        self.residual_luma_multi_body(
+            lc, y_base_x, y_base_y, y_plan, y_n4w, y_n4h, y_step_x, y_step_y,
+        )
+    }
+
+    /// [`SbDecoder::residual_fused_slow`] compiled for AVX2 + BMI1/2 + LZCNT.
+    #[simd_entry]
+    #[cold]
+    #[inline(never)]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    pub(super) fn residual_fused_slow_avx2(&mut self, _token: impl SimdToken) -> BlockResult {
+        self.residual_fused_slow_body()
+    }
+
+    /// [`SbDecoder::decode_partition`] compiled for AVX2 + BMI1/2 + LZCNT.
+    #[simd_entry]
+    #[inline(never)]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    pub(super) fn decode_partition_avx2(
+        &mut self,
+        r: usize,
+        c: usize,
+        bsize: BlockSize,
+        _token: impl SimdToken,
+    ) -> BlockResult {
+        self.decode_partition_body(r, c, bsize)
+    }
+
+    /// [`SbDecoder::decode_block`] compiled for AVX2 + BMI1/2 + LZCNT.
+    #[simd_entry]
+    #[inline(never)]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    pub(super) fn decode_block_avx2(
+        &mut self,
+        r: usize,
+        c: usize,
+        bsize: BlockSize,
+        _token: impl SimdToken,
+    ) -> BlockResult {
+        self.decode_block_body(r, c, bsize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decoder::av1::{decode, DecodeOptions, Frame, Result};
+
+    // Temporal delimiter + sequence header (150x150, 8-bit 4:2:0) of the
+    // OBU_150X150 stream in decode/mod.rs tests.
+    const TD_SEQ: [u8; 18] = [
+        18, 0, 10, 14, 0, 0, 0, 3, 188, 172, 169, 181, 242, 32, 33, 160, 208, 128,
+    ];
+    // Payload of its OBU_FRAME (frame header followed by the tile data).
+    const FRAME: [u8; 19] = [
+        16, 0, 131, 128, 0, 0, 128, 0, 0, 0, 235, 197, 166, 46, 12, 13, 209, 81, 64,
+    ];
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    struct ForcePortableGuard(bool);
+
+    impl ForcePortableGuard {
+        fn new(portable: bool) -> Self {
+            let prev = FORCE_PORTABLE.with(|cell| cell.replace(portable));
+            Self(prev)
+        }
+    }
+
+    impl Drop for ForcePortableGuard {
+        fn drop(&mut self) {
+            FORCE_PORTABLE.with(|cell| cell.set(self.0));
+        }
+    }
+
+    fn decode_with(data: &[u8], portable: bool) -> Result<Frame> {
+        let _guard = ForcePortableGuard::new(portable);
+        decode(
+            data,
+            &DecodeOptions {
+                max_frame_pixels: 512 * 512,
+                threads: 1,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Decodes streams whose tile data (and, for some, header bits) are
+    /// random, so that the symbol decoder reads random partitions, modes and
+    /// coefficients of every size and magnitude, with the AVX2 and the
+    /// portable entropy entry points, and checks that the frames match.
+    #[test]
+    fn avx2_entropy_matches_portable_on_random_tiles() {
+        if Avx2Token::try_new().is_none() {
+            return;
+        }
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut decoded = 0;
+        let mut high_bd = 0;
+        for iter in 0..256 {
+            // Frame header bytes kept from FRAME; the rest is random tile data.
+            let keep = 10 + (iter % 3);
+            let extra = 64 + (rng.next() % 6000) as usize;
+            let mut data = TD_SEQ.to_vec();
+            if iter % 8 == 1 {
+                // Toggle sequence header high_bitdepth (byte 13, MSB) to
+                // exercise the 10-bit (`u16`) entropy decoding instantiations.
+                data[13] ^= 0x80;
+            }
+            let mut frame = FRAME[..keep].to_vec();
+            if iter % 4 == 3 {
+                // Flip a random bit of the sequence or frame header to reach
+                // other bit depths, layouts, tools and quantizers.
+                let bit = (rng.next() % ((TD_SEQ.len() - 4 + keep) as u64 * 8)) as usize;
+                let byte = 4 + bit / 8;
+                if byte < TD_SEQ.len() {
+                    data[byte] ^= 1 << (bit % 8);
+                } else {
+                    frame[byte - TD_SEQ.len()] ^= 1 << (bit % 8);
+                }
+            }
+            for _ in 0..extra {
+                frame.push(rng.next() as u8);
+            }
+            data.push(50);
+            let mut size = frame.len();
+            while size >= 0x80 {
+                data.push((size as u8 & 0x7f) | 0x80);
+                size >>= 7;
+            }
+            data.push(size as u8);
+            data.extend_from_slice(&frame);
+
+            let avx2 = decode_with(&data, false);
+            let portable = decode_with(&data, true);
+            assert_eq!(avx2, portable, "iteration {iter}");
+            if let Ok(f) = avx2 {
+                decoded += 1;
+                high_bd += usize::from(f.bit_depth > 8);
+            }
+        }
+        // Most streams must decode (and some must hit >8-bit), so that the
+        // comparison is meaningful.
+        assert!(
+            decoded >= 48 && high_bd > 0,
+            "only {decoded} streams decoded ({high_bd} high bit depth)"
+        );
+    }
+}

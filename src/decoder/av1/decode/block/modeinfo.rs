@@ -461,7 +461,27 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn decode_partition(&mut self, r: usize, c: usize, bsize: BlockSize) -> BlockResult {
+        #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+        if let Some(token) = super::x86::avx2() {
+            return self.decode_partition_avx2(r, c, bsize, token);
+        }
+        self.decode_partition_base(r, c, bsize)
+    }
+
+    #[inline(never)]
+    fn decode_partition_base(&mut self, r: usize, c: usize, bsize: BlockSize) -> BlockResult {
+        self.decode_partition_body(r, c, bsize)
+    }
+
+    #[inline(always)]
+    pub(super) fn decode_partition_body(
+        &mut self,
+        r: usize,
+        c: usize,
+        bsize: BlockSize,
+    ) -> BlockResult {
         let f = self.f;
         if r >= f.mi_rows || c >= f.mi_cols {
             return Ok(());
@@ -622,7 +642,27 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn decode_block(&mut self, r: usize, c: usize, bsize: BlockSize) -> BlockResult {
+        #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+        if let Some(token) = super::x86::avx2() {
+            return self.decode_block_avx2(r, c, bsize, token);
+        }
+        self.decode_block_base(r, c, bsize)
+    }
+
+    #[inline(never)]
+    fn decode_block_base(&mut self, r: usize, c: usize, bsize: BlockSize) -> BlockResult {
+        self.decode_block_body(r, c, bsize)
+    }
+
+    #[inline(always)]
+    pub(super) fn decode_block_body(
+        &mut self,
+        r: usize,
+        c: usize,
+        bsize: BlockSize,
+    ) -> BlockResult {
         let f = self.f;
         let bw = bw4(bsize);
         let bh = bh4(bsize);

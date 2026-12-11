@@ -905,8 +905,50 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[inline(never)]
+    #[inline(always)]
     fn residual_luma_multi(
+        &mut self,
+        lc: TxLoop,
+        y_base_x: usize,
+        y_base_y: usize,
+        y_plan: TxPlan,
+        y_n4w: usize,
+        y_n4h: usize,
+        y_step_x: usize,
+        y_step_y: usize,
+    ) -> BlockResult {
+        #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+        if let Some(token) = x86::avx2() {
+            return self.residual_luma_multi_avx2(
+                lc, y_base_x, y_base_y, y_plan, y_n4w, y_n4h, y_step_x, y_step_y, token,
+            );
+        }
+        self.residual_luma_multi_base(
+            lc, y_base_x, y_base_y, y_plan, y_n4w, y_n4h, y_step_x, y_step_y,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn residual_luma_multi_base(
+        &mut self,
+        lc: TxLoop,
+        y_base_x: usize,
+        y_base_y: usize,
+        y_plan: TxPlan,
+        y_n4w: usize,
+        y_n4h: usize,
+        y_step_x: usize,
+        y_step_y: usize,
+    ) -> BlockResult {
+        self.residual_luma_multi_body(
+            lc, y_base_x, y_base_y, y_plan, y_n4w, y_n4h, y_step_x, y_step_y,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn residual_luma_multi_body(
         &mut self,
         lc: TxLoop,
         y_base_x: usize,
@@ -985,6 +1027,15 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
     #[cold]
     #[inline(never)]
     fn residual_fused_slow(&mut self) -> BlockResult {
+        #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+        if let Some(token) = x86::avx2() {
+            return self.residual_fused_slow_avx2(token);
+        }
+        self.residual_fused_slow_body()
+    }
+
+    #[inline(always)]
+    fn residual_fused_slow_body(&mut self) -> BlockResult {
         let f = self.f;
         let b = &self.b;
         if b.skip && !self.recon && !f.fh.allow_intrabc {
@@ -1752,8 +1803,36 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         }
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn coeffs_nz<const PARSE: bool>(
+        &mut self,
+        plane: usize,
+        plan: TxPlan,
+        ax0: usize,
+        ly: usize,
+        y4: usize,
+    ) -> u32 {
+        #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+        if let Some(token) = x86::avx2() {
+            return self.coeffs_nz_avx2::<PARSE>(plane, plan, ax0, ly, y4, token);
+        }
+        self.coeffs_nz_base::<PARSE>(plane, plan, ax0, ly, y4)
+    }
+
+    #[inline(never)]
+    fn coeffs_nz_base<const PARSE: bool>(
+        &mut self,
+        plane: usize,
+        plan: TxPlan,
+        ax0: usize,
+        ly: usize,
+        y4: usize,
+    ) -> u32 {
+        self.coeffs_nz_body::<PARSE>(plane, plan, ax0, ly, y4)
+    }
+
+    #[inline(always)]
+    fn coeffs_nz_body<const PARSE: bool>(
         &mut self,
         plane: usize,
         plan: TxPlan,
@@ -1912,9 +1991,49 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         Some((q, 2u8.wrapping_sub(sign as u8), dq))
     }
 
-    #[inline(never)]
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn coeffs_ac_no_qm<const PARSE: bool, const CLS0: bool>(
+        &mut self,
+        n_ac: usize,
+        ac_q: u32,
+        dq_shift: u32,
+        cf_max: u64,
+        lbwl: usize,
+        dc_dq: i32,
+        eob_has_dc: usize,
+    ) -> Option<u32> {
+        #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+        if let Some(token) = x86::avx2() {
+            return self.coeffs_ac_no_qm_avx2::<PARSE, CLS0>(
+                n_ac, ac_q, dq_shift, cf_max, lbwl, dc_dq, eob_has_dc, token,
+            );
+        }
+        self.coeffs_ac_no_qm_base::<PARSE, CLS0>(
+            n_ac, ac_q, dq_shift, cf_max, lbwl, dc_dq, eob_has_dc,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn coeffs_ac_no_qm_base<const PARSE: bool, const CLS0: bool>(
+        &mut self,
+        n_ac: usize,
+        ac_q: u32,
+        dq_shift: u32,
+        cf_max: u64,
+        lbwl: usize,
+        dc_dq: i32,
+        eob_has_dc: usize,
+    ) -> Option<u32> {
+        self.coeffs_ac_no_qm_body::<PARSE, CLS0>(
+            n_ac, ac_q, dq_shift, cf_max, lbwl, dc_dq, eob_has_dc,
+        )
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn coeffs_ac_no_qm_body<const PARSE: bool, const CLS0: bool>(
         &mut self,
         n_ac: usize,
         ac_q: u32,
@@ -2082,9 +2201,43 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
     /// `coeffs_nz` for `eob > 1`: coefficient tokens, then signs, golomb
     /// remainders and dequantization (spec 7.12.3 step 1) in scan order
     /// over the non-zero coefficients.
-    #[inline(never)]
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn coeffs_ac<const PARSE: bool>(
+        &mut self,
+        plane: usize,
+        plan: TxPlan,
+        ax0: usize,
+        ly: usize,
+        y4: usize,
+        eob: usize,
+        tx_cls: usize,
+    ) -> u32 {
+        #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+        if let Some(token) = x86::avx2() {
+            return self.coeffs_ac_avx2::<PARSE>(plane, plan, ax0, ly, y4, eob, tx_cls, token);
+        }
+        self.coeffs_ac_base::<PARSE>(plane, plan, ax0, ly, y4, eob, tx_cls)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn coeffs_ac_base<const PARSE: bool>(
+        &mut self,
+        plane: usize,
+        plan: TxPlan,
+        ax0: usize,
+        ly: usize,
+        y4: usize,
+        eob: usize,
+        tx_cls: usize,
+    ) -> u32 {
+        self.coeffs_ac_body::<PARSE>(plane, plan, ax0, ly, y4, eob, tx_cls)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn coeffs_ac_body<const PARSE: bool>(
         &mut self,
         plane: usize,
         plan: TxPlan,
@@ -2734,8 +2887,35 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
     /// 11.. with bit 10 set to `1` for rounding (see `coef_scan`).
     ///
     /// Returns the DC token and the number of non-zero AC tokens in `nz`.
-    #[inline(never)]
+    #[inline(always)]
     fn coef_tokens<const CLS: usize, const BWL: usize, const UPD: bool>(
+        &mut self,
+        scan: &[u16],
+        tx_sz_ctx: usize,
+        ptype: usize,
+        height: usize,
+    ) -> (u32, usize) {
+        #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+        if let Some(token) = x86::avx2() {
+            return self.coef_tokens_avx2::<CLS, BWL, UPD>(scan, tx_sz_ctx, ptype, height, token);
+        }
+        self.coef_tokens_base::<CLS, BWL, UPD>(scan, tx_sz_ctx, ptype, height)
+    }
+
+    #[inline(never)]
+    fn coef_tokens_base<const CLS: usize, const BWL: usize, const UPD: bool>(
+        &mut self,
+        scan: &[u16],
+        tx_sz_ctx: usize,
+        ptype: usize,
+        height: usize,
+    ) -> (u32, usize) {
+        self.coef_tokens_body::<CLS, BWL, UPD>(scan, tx_sz_ctx, ptype, height)
+    }
+
+    /// Body of [`Self::coef_tokens`], inlined into the per-ISA entry points.
+    #[inline(always)]
+    fn coef_tokens_body<const CLS: usize, const BWL: usize, const UPD: bool>(
         &mut self,
         scan: &[u16],
         tx_sz_ctx: usize,
@@ -3369,6 +3549,8 @@ fn hi_ctx(hi: u32) -> usize {
 }
 
 mod modeinfo;
+#[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+mod x86;
 
 #[cfg(test)]
 mod tests {
