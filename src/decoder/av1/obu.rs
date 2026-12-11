@@ -40,7 +40,9 @@ struct Obu<'a> {
 /// Splits the next OBU off `data`. Returns the OBU and the remaining data.
 fn next_obu(data: &[u8]) -> Result<(Obu<'_>, &[u8])> {
     let mut r = BitReader::new(data);
-    let _obu_forbidden_bit = r.bit()?;
+    if r.bit()? != 0 {
+        return Err(Error::Invalid("obu_forbidden_bit"));
+    }
     let obu_type = r.f(4)?;
     let has_extension = r.flag()?;
     let has_size = r.flag()?;
@@ -275,4 +277,43 @@ pub fn parse_first_frame(mut data: &[u8]) -> Result<FrameData<'_>> {
         single_tile,
         tiles,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_nonzero_obu_forbidden_bit() {
+        // Temporal delimiter OBU with obu_has_size_field = 1 and size = 0.
+        let valid = [((OBU_TEMPORAL_DELIMITER as u8) << 3) | 0x02, 0x00];
+        assert!(next_obu(&valid).is_ok());
+
+        let invalid = [0x80 | valid[0], valid[1]];
+        assert_eq!(
+            next_obu(&invalid).err(),
+            Some(Error::Invalid("obu_forbidden_bit"))
+        );
+
+        // Also check through parse_first_frame with a minimal valid bitstream.
+        let bitstream = [
+            18, 0, 10, 14, 0, 0, 0, 3, 188, 172, 169, 181, 242, 32, 33, 160, 208, 128, 50, 19, 16,
+            0, 131, 128, 0, 0, 128, 0, 0, 0, 235, 197, 166, 46, 12, 13, 209, 81, 64,
+        ];
+        assert!(parse_first_frame(&bitstream).is_ok());
+
+        let mut bad_first = bitstream;
+        bad_first[0] |= 0x80;
+        assert_eq!(
+            parse_first_frame(&bad_first).err(),
+            Some(Error::Invalid("obu_forbidden_bit"))
+        );
+
+        let mut bad_trailing = bitstream.to_vec();
+        bad_trailing.extend_from_slice(&invalid);
+        assert_eq!(
+            parse_first_frame(&bad_trailing).err(),
+            Some(Error::Invalid("obu_forbidden_bit"))
+        );
+    }
 }
