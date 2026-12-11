@@ -529,10 +529,7 @@ fn sgr_a2(z: I32s) -> I32s {
 
 /// Computes `256 - SGR_A2[z]` from `p`, `pmax`, and `sv` via one `f32`
 /// Newton-Raphson reciprocal step without `divps` or `-(d >> 8)` fixup.
-#[cfg(any(
-    all(target_arch = "x86_64", target_feature = "sse4.1"),
-    all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
-))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
 #[inline(always)]
 fn x_from_p_nr<const BD: u32, const M: usize>(
     p: Simd<i32, M>,
@@ -754,7 +751,7 @@ fn vsum_slide2_w<T: Pixel, const TAIL: bool>(
 ///   `255 * 9 * 4095 * 455` (`R = 1`), both below `2^32 - 2^11`, so
 ///   these are computed modulo 2^32 in `u32` lanes.
 #[inline(always)]
-fn ab_from_vsum_w<const R: usize, const AVX2: bool>(
+fn ab_from_vsum_w<const R: usize>(
     sums: &[u16],
     sqs: &[i32],
     w: usize,
@@ -863,21 +860,19 @@ fn ab_from_vsum_w<const R: usize, const AVX2: bool>(
             );
         }
     }
-    #[cfg(any(
-        all(target_arch = "x86_64", target_feature = "sse4.1"),
-        all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
-    ))]
-    if AVX2 || cfg!(target_feature = "sse4.1") {
-        let pmax = I32s::splat(pmax_s);
-        let sv = I32s::splat(s_s);
-        let pmax4 = Simd::<i32, 4>::splat(pmax_s);
-        let sv4 = Simd::<i32, 4>::splat(s_s);
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    {
+        #[cfg(target_feature = "avx2")]
+        let (pmax, sv) = (I32s::splat(pmax_s), I32s::splat(s_s));
+        #[cfg(not(target_feature = "avx2"))]
+        let (pmax4, sv4) = (Simd::<i32, 4>::splat(pmax_s), Simd::<i32, 4>::splat(s_s));
         for k in 0..steps {
             let j = k * N;
             let (bsum, p) = step_bp(j);
-            let x = if AVX2 {
-                x_from_p_nr::<12, N>(p, pmax, sv).cast::<i16>()
-            } else {
+            #[cfg(target_feature = "avx2")]
+            let x = x_from_p_nr::<12, N>(p, pmax, sv).cast::<i16>();
+            #[cfg(not(target_feature = "avx2"))]
+            let x = {
                 let p0: Simd<i32, 4> = simd_swizzle!(p, [0, 1, 2, 3]);
                 let p1: Simd<i32, 4> = simd_swizzle!(p, [4, 5, 6, 7]);
                 narrow_sat8(
@@ -1069,12 +1064,43 @@ fn sgr_finish_row_w<T: Pixel, const P0: u8, const P1: bool>(
     }
 }
 
+/// Pluggable 12-bit wide `ab_from_vsum_w` row kernel (see [`BaseWideAb`]).
+trait WideAb: Copy {
+    fn ab_w<const R: usize>(
+        self,
+        sums: &[u16],
+        sqs: &[i32],
+        w: usize,
+        s: u32,
+        bd: u32,
+        ab: &mut WideAbRow,
+    );
+}
+
+#[derive(Clone, Copy)]
+struct BaseWideAb;
+
+impl WideAb for BaseWideAb {
+    #[inline(always)]
+    fn ab_w<const R: usize>(
+        self,
+        sums: &[u16],
+        sqs: &[i32],
+        w: usize,
+        s: u32,
+        bd: u32,
+        ab: &mut WideAbRow,
+    ) {
+        ab_from_vsum_w::<R>(sums, sqs, w, s, bd, ab);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(
     all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
     inline(always)
 )]
-fn sgr_filter_both_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
+fn sgr_filter_both_w_impl<T: Pixel, const TAIL: bool, A: WideAb>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1085,6 +1111,7 @@ fn sgr_filter_both_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
     s1: u32,
     bd: u32,
     wts: &WideChunkWeights,
+    ab_k: A,
 ) {
     assert!(w <= LR_MAX_W);
     let max_px = I16s::splat(((1i32 << bd) - 1) as i16);
@@ -1100,14 +1127,14 @@ fn sgr_filter_both_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
     let mut cur0 = 0usize;
 
     vsum_init3_w::<T, TAIL>(src, 1, 0, ncols, bs3);
-    ab_from_vsum_w::<1, AVX2>(&bs3.sum[1..], &bs3.sq[1..], w, s1, bd, ab);
+    ab_k.ab_w::<1>(&bs3.sum[1..], &bs3.sq[1..], w, s1, bd, ab);
     weigh_row_w::<3, 4>(ab, w, &mut p343[0]);
     vsum_add2_w::<T, TAIL>(src, 0, 4, ncols, bs3, bs5);
-    ab_from_vsum_w::<2, AVX2>(&bs5.sum, &bs5.sq, w, s0, bd, ab);
+    ab_k.ab_w::<2>(&bs5.sum, &bs5.sq, w, s0, bd, ab);
     weigh_row_w::<5, 6>(ab, w, &mut p0[0]);
 
     vsum_slide1_w::<T, TAIL>(src, 1, 4, 0, ncols, bs3);
-    ab_from_vsum_w::<1, AVX2>(&bs3.sum[1..], &bs3.sq[1..], w, s1, bd, ab);
+    ab_k.ab_w::<1>(&bs3.sum[1..], &bs3.sq[1..], w, s1, bd, ab);
     {
         let (tm0, out1) = two_mut_w(p343, 0, 1);
         weigh_r1_w(ab, w, tm0, out1);
@@ -1121,12 +1148,12 @@ fn sgr_filter_both_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
         if !odd {
             vsum_slide1_and_5_w::<T, TAIL>(src, i + 2, i + 5, i + 6, ncols, bs3, bs5);
             cur0 ^= 1;
-            ab_from_vsum_w::<2, AVX2>(&bs5.sum, &bs5.sq, w, s0, bd, ab);
+            ab_k.ab_w::<2>(&bs5.sum, &bs5.sq, w, s0, bd, ab);
             weigh_row_w::<5, 6>(ab, w, &mut p0[cur0]);
         } else {
             vsum_slide1_w::<T, TAIL>(src, i + 2, i + 5, 0, ncols, bs3);
         }
-        ab_from_vsum_w::<1, AVX2>(&bs3.sum[1..], &bs3.sq[1..], w, s1, bd, ab);
+        ab_k.ab_w::<1>(&bs3.sum[1..], &bs3.sq[1..], w, s1, bd, ab);
         {
             let (tm_next, out_d) = two_mut_w(p343, m_idx, d_idx);
             weigh_r1_w(ab, w, tm_next, out_d);
@@ -1153,7 +1180,7 @@ fn sgr_filter_both_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
     all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
     inline(always)
 )]
-fn sgr_filter_both_w<T: Pixel, const AVX2: bool>(
+fn sgr_filter_both_w<T: Pixel, A: WideAb>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1164,14 +1191,15 @@ fn sgr_filter_both_w<T: Pixel, const AVX2: bool>(
     s1: u32,
     bd: u32,
     wts: &WideChunkWeights,
+    ab_k: A,
 ) {
-    sgr_filter_both_w_impl::<T, false, AVX2>(dst, dst_stride, src, w, h, ncols, s0, s1, bd, wts);
+    sgr_filter_both_w_impl::<T, false, A>(dst, dst_stride, src, w, h, ncols, s0, s1, bd, wts, ab_k);
 }
 
 #[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
-fn sgr_filter_both_w_tail<T: Pixel>(
+fn sgr_filter_both_w_tail<T: Pixel, A: WideAb>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1182,10 +1210,9 @@ fn sgr_filter_both_w_tail<T: Pixel>(
     s1: u32,
     bd: u32,
     wts: &WideChunkWeights,
+    ab_k: A,
 ) {
-    sgr_filter_both_w_impl::<T, true, { cfg!(target_feature = "avx2") }>(
-        dst, dst_stride, src, w, h, ncols, s0, s1, bd, wts,
-    );
+    sgr_filter_both_w_impl::<T, true, A>(dst, dst_stride, src, w, h, ncols, s0, s1, bd, wts, ab_k);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1193,7 +1220,7 @@ fn sgr_filter_both_w_tail<T: Pixel>(
     all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
     inline(always)
 )]
-fn sgr_filter_r1_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
+fn sgr_filter_r1_w_impl<T: Pixel, const TAIL: bool, A: WideAb>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1203,6 +1230,7 @@ fn sgr_filter_r1_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
     s1: u32,
     bd: u32,
     wts: &WideChunkWeights,
+    ab_k: A,
 ) {
     assert!(w <= LR_MAX_W);
     let col0 = LR_BORDER - 2;
@@ -1211,11 +1239,11 @@ fn sgr_filter_r1_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
     let WideScratch { bs3, ab, p343, .. } = &mut *scratch;
 
     vsum_init3_w::<T, TAIL>(src, 1, col0, ncols, bs3);
-    ab_from_vsum_w::<1, AVX2>(&bs3.sum, &bs3.sq, w, s1, bd, ab);
+    ab_k.ab_w::<1>(&bs3.sum, &bs3.sq, w, s1, bd, ab);
     weigh_row_w::<3, 4>(ab, w, &mut p343[0]);
 
     vsum_slide1_w::<T, TAIL>(src, 1, 4, col0, ncols, bs3);
-    ab_from_vsum_w::<1, AVX2>(&bs3.sum, &bs3.sq, w, s1, bd, ab);
+    ab_k.ab_w::<1>(&bs3.sum, &bs3.sq, w, s1, bd, ab);
     {
         let (tm0, out1) = two_mut_w(p343, 0, 1);
         weigh_r1_w(ab, w, tm0, out1);
@@ -1226,7 +1254,7 @@ fn sgr_filter_r1_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
     let mut d_idx = 2usize;
     for i in 0..h {
         vsum_slide1_w::<T, TAIL>(src, i + 2, i + 5, col0, ncols, bs3);
-        ab_from_vsum_w::<1, AVX2>(&bs3.sum, &bs3.sq, w, s1, bd, ab);
+        ab_k.ab_w::<1>(&bs3.sum, &bs3.sq, w, s1, bd, ab);
         {
             let (tm_next, out_d) = two_mut_w(p343, m_idx, d_idx);
             weigh_r1_w(ab, w, tm_next, out_d);
@@ -1246,7 +1274,7 @@ fn sgr_filter_r1_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
     all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
     inline(always)
 )]
-fn sgr_filter_r1_w<T: Pixel, const AVX2: bool>(
+fn sgr_filter_r1_w<T: Pixel, A: WideAb>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1256,14 +1284,15 @@ fn sgr_filter_r1_w<T: Pixel, const AVX2: bool>(
     s1: u32,
     bd: u32,
     wts: &WideChunkWeights,
+    ab_k: A,
 ) {
-    sgr_filter_r1_w_impl::<T, false, AVX2>(dst, dst_stride, src, w, h, ncols, s1, bd, wts);
+    sgr_filter_r1_w_impl::<T, false, A>(dst, dst_stride, src, w, h, ncols, s1, bd, wts, ab_k);
 }
 
 #[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
-fn sgr_filter_r1_w_tail<T: Pixel>(
+fn sgr_filter_r1_w_tail<T: Pixel, A: WideAb>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1273,10 +1302,9 @@ fn sgr_filter_r1_w_tail<T: Pixel>(
     s1: u32,
     bd: u32,
     wts: &WideChunkWeights,
+    ab_k: A,
 ) {
-    sgr_filter_r1_w_impl::<T, true, { cfg!(target_feature = "avx2") }>(
-        dst, dst_stride, src, w, h, ncols, s1, bd, wts,
-    );
+    sgr_filter_r1_w_impl::<T, true, A>(dst, dst_stride, src, w, h, ncols, s1, bd, wts, ab_k);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1284,7 +1312,7 @@ fn sgr_filter_r1_w_tail<T: Pixel>(
     all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
     inline(always)
 )]
-fn sgr_filter_r2_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
+fn sgr_filter_r2_w_impl<T: Pixel, const TAIL: bool, A: WideAb>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1294,6 +1322,7 @@ fn sgr_filter_r2_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
     s0: u32,
     bd: u32,
     wts: &WideChunkWeights,
+    ab_k: A,
 ) {
     assert!(w <= LR_MAX_W);
     let max_px = I16s::splat(((1i32 << bd) - 1) as i16);
@@ -1305,7 +1334,7 @@ fn sgr_filter_r2_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
 
     vsum_init3_w::<T, TAIL>(src, 1, 0, ncols, bs3);
     vsum_add2_w::<T, TAIL>(src, 0, 4, ncols, bs3, bs5);
-    ab_from_vsum_w::<2, AVX2>(&bs5.sum, &bs5.sq, w, s0, bd, ab);
+    ab_k.ab_w::<2>(&bs5.sum, &bs5.sq, w, s0, bd, ab);
     weigh_row_w::<5, 6>(ab, w, &mut p0[0]);
 
     for i in 0..h {
@@ -1313,7 +1342,7 @@ fn sgr_filter_r2_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
         if !odd {
             vsum_slide2_w::<T, TAIL>(src, i, i + 1, i + 5, i + 6, ncols, bs5);
             cur0 ^= 1;
-            ab_from_vsum_w::<2, AVX2>(&bs5.sum, &bs5.sq, w, s0, bd, ab);
+            ab_k.ab_w::<2>(&bs5.sum, &bs5.sq, w, s0, bd, ab);
             weigh_row_w::<5, 6>(ab, w, &mut p0[cur0]);
         }
         let (prev, next) = (&p0[cur0 ^ 1], &p0[cur0]);
@@ -1335,7 +1364,7 @@ fn sgr_filter_r2_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
     all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
     inline(always)
 )]
-fn sgr_filter_r2_w<T: Pixel, const AVX2: bool>(
+fn sgr_filter_r2_w<T: Pixel, A: WideAb>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1345,14 +1374,15 @@ fn sgr_filter_r2_w<T: Pixel, const AVX2: bool>(
     s0: u32,
     bd: u32,
     wts: &WideChunkWeights,
+    ab_k: A,
 ) {
-    sgr_filter_r2_w_impl::<T, false, AVX2>(dst, dst_stride, src, w, h, ncols, s0, bd, wts);
+    sgr_filter_r2_w_impl::<T, false, A>(dst, dst_stride, src, w, h, ncols, s0, bd, wts, ab_k);
 }
 
 #[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
-fn sgr_filter_r2_w_tail<T: Pixel>(
+fn sgr_filter_r2_w_tail<T: Pixel, A: WideAb>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1362,15 +1392,14 @@ fn sgr_filter_r2_w_tail<T: Pixel>(
     s0: u32,
     bd: u32,
     wts: &WideChunkWeights,
+    ab_k: A,
 ) {
-    sgr_filter_r2_w_impl::<T, true, { cfg!(target_feature = "avx2") }>(
-        dst, dst_stride, src, w, h, ncols, s0, bd, wts,
-    );
+    sgr_filter_r2_w_impl::<T, true, A>(dst, dst_stride, src, w, h, ncols, s0, bd, wts, ab_k);
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn sgr_filter_units_w<T: Pixel, const AVX2: bool>(
+fn sgr_filter_units_w<T: Pixel, A: WideAb>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1379,6 +1408,7 @@ fn sgr_filter_units_w<T: Pixel, const AVX2: bool>(
     set: usize,
     units: &[(usize, [i32; 2])],
     bd: u32,
+    ab_k: A,
 ) {
     check_rect(w, h);
     let r0 = SGR_PARAMS[set][0] as usize;
@@ -1411,25 +1441,29 @@ fn sgr_filter_units_w<T: Pixel, const AVX2: bool>(
         (true, true) => {
             let ncols = box_cols(src, h, 0, w + 6);
             if ncols & 7 == 0 {
-                sgr_filter_both_w::<T, AVX2>(dst, dst_stride, src, w, h, ncols, s0, s1, bd, &wts);
+                sgr_filter_both_w::<T, A>(
+                    dst, dst_stride, src, w, h, ncols, s0, s1, bd, &wts, ab_k,
+                );
             } else {
-                sgr_filter_both_w_tail(dst, dst_stride, src, w, h, ncols, s0, s1, bd, &wts);
+                sgr_filter_both_w_tail::<T, A>(
+                    dst, dst_stride, src, w, h, ncols, s0, s1, bd, &wts, ab_k,
+                );
             }
         }
         (false, true) => {
             let ncols = box_cols(src, h, LR_BORDER - 2, w + 4);
             if ncols & 7 == 0 {
-                sgr_filter_r1_w::<T, AVX2>(dst, dst_stride, src, w, h, ncols, s1, bd, &wts);
+                sgr_filter_r1_w::<T, A>(dst, dst_stride, src, w, h, ncols, s1, bd, &wts, ab_k);
             } else {
-                sgr_filter_r1_w_tail(dst, dst_stride, src, w, h, ncols, s1, bd, &wts);
+                sgr_filter_r1_w_tail::<T, A>(dst, dst_stride, src, w, h, ncols, s1, bd, &wts, ab_k);
             }
         }
         (true, false) => {
             let ncols = box_cols(src, h, 0, w + 6);
             if ncols & 7 == 0 {
-                sgr_filter_r2_w::<T, AVX2>(dst, dst_stride, src, w, h, ncols, s0, bd, &wts);
+                sgr_filter_r2_w::<T, A>(dst, dst_stride, src, w, h, ncols, s0, bd, &wts, ab_k);
             } else {
-                sgr_filter_r2_w_tail(dst, dst_stride, src, w, h, ncols, s0, bd, &wts);
+                sgr_filter_r2_w_tail::<T, A>(dst, dst_stride, src, w, h, ncols, s0, bd, &wts, ab_k);
             }
         }
         (false, false) => {}
@@ -1452,16 +1486,7 @@ pub fn sgr_filter<T: Pixel>(
     xqd: [i32; 2],
     bd: u32,
 ) {
-    sgr_filter_units_w::<T, { cfg!(target_feature = "avx2") }>(
-        dst,
-        dst_stride,
-        src,
-        w,
-        h,
-        set,
-        &[(w, xqd)],
-        bd,
-    );
+    sgr_filter_units_w::<T, _>(dst, dst_stride, src, w, h, set, &[(w, xqd)], bd, BaseWideAb);
 }
 
 // ---------------------------------------------------------------------------
@@ -3623,7 +3648,7 @@ mod narrow {
     /// Storing `x = 256 - a2` instead of `a2` lets [`box_out`] compute `f - u`
     /// (`u = px << 4`) directly as `Round2(b - x * px, shift)`.
     #[inline(always)]
-    fn ab_from_vsum_impl<const BD: u32, const R: usize, const AVX2: bool>(
+    fn ab_from_vsum_impl<const BD: u32, const R: usize>(
         sums: &[i16],
         sqs: &[i32],
         w: usize,
@@ -3701,39 +3726,6 @@ mod narrow {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            #[cfg(any(
-                all(target_arch = "x86_64", target_feature = "sse4.1"),
-                all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
-            ))]
-            enum XCalc {
-                Avx2 {
-                    pmax: I32s,
-                    sv: I32s,
-                    pmax4: I32x4,
-                    sv4: I32x4,
-                },
-                Fallback(XFromP),
-            }
-            #[cfg(any(
-                all(target_arch = "x86_64", target_feature = "sse4.1"),
-                all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
-            ))]
-            let xc = if AVX2 {
-                let pmax = ((255u32 << SGRPROJ_MTABLE_BITS) - (1 << (SGRPROJ_MTABLE_BITS - 1)))
-                    .div_ceil(s) as i32;
-                XCalc::Avx2 {
-                    pmax: I32s::splat(pmax),
-                    sv: I32s::splat(s as i32),
-                    pmax4: I32x4::splat(pmax),
-                    sv4: I32x4::splat(s as i32),
-                }
-            } else {
-                XCalc::Fallback(XFromP::new(s))
-            };
-            #[cfg(not(any(
-                all(target_arch = "x86_64", target_feature = "sse4.1"),
-                all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
-            )))]
             let xc = XFromP::new(s);
             let d = 2 * R + 1;
             let mut j = 0;
@@ -3760,7 +3752,7 @@ mod narrow {
                     mul_const::<9>(a)
                 } else if BD == 8 {
                     mul_const::<25>(a)
-                } else if AVX2 || cfg!(all(target_arch = "x86_64", target_feature = "sse4.1")) {
+                } else if cfg!(all(target_arch = "x86_64", target_feature = "sse4.1")) {
                     a * I32s::splat(25)
                 } else {
                     // `16 * a = (asum + 8) & !15`; keeping `16 * a` as a bitwise mask
@@ -3769,25 +3761,7 @@ mod narrow {
                     ((asum + I32s::splat(8)) & I32s::splat(-16)) + mul_const::<9>(a)
                 };
                 let p = an - mul_wide(dd, dd);
-                let x = {
-                    #[cfg(any(
-                        all(target_arch = "x86_64", target_feature = "sse4.1"),
-                        all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
-                    ))]
-                    match xc {
-                        XCalc::Avx2 { pmax, sv, .. } => {
-                            narrow_sat(x_from_p_nr::<BD, N>(p, pmax, sv))
-                        }
-                        XCalc::Fallback(xc) => xc.x::<BD>(p),
-                    }
-                    #[cfg(not(any(
-                        all(target_arch = "x86_64", target_feature = "sse4.1"),
-                        all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
-                    )))]
-                    {
-                        xc.x::<BD>(p)
-                    }
-                };
+                let x = xc.x::<BD>(p);
                 let b2 = if R == 2 {
                     const { assert!(one_over_n(2) == 41 * 4) };
                     const SH: i32 = SGRPROJ_RECIP_BITS as i32 - 2;
@@ -3826,31 +3800,13 @@ mod narrow {
                     mul_const4::<9>(a)
                 } else if BD == 8 {
                     mul_const4::<25>(a)
-                } else if AVX2 || cfg!(all(target_arch = "x86_64", target_feature = "sse4.1")) {
+                } else if cfg!(all(target_arch = "x86_64", target_feature = "sse4.1")) {
                     a * I32x4::splat(25)
                 } else {
                     ((asum + I32x4::splat(8)) & I32x4::splat(-16)) + mul_const4::<9>(a)
                 };
                 let p = an - dd.cast::<i32>() * dd.cast::<i32>();
-                let x = {
-                    #[cfg(any(
-                        all(target_arch = "x86_64", target_feature = "sse4.1"),
-                        all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
-                    ))]
-                    match xc {
-                        XCalc::Avx2 { pmax4, sv4, .. } => {
-                            narrow_sat4(x_from_p_nr::<BD, 4>(p, pmax4, sv4))
-                        }
-                        XCalc::Fallback(xc) => xc.x4::<BD>(p),
-                    }
-                    #[cfg(not(any(
-                        all(target_arch = "x86_64", target_feature = "sse4.1"),
-                        all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
-                    )))]
-                    {
-                        xc.x4::<BD>(p)
-                    }
-                };
+                let x = xc.x4::<BD>(p);
                 let b2 = if R == 2 {
                     const SH: i32 = SGRPROJ_RECIP_BITS as i32 - 2;
                     ((x * I16x4::splat(41)).cast::<i32>() * bsum.cast::<i32>()
@@ -3877,7 +3833,24 @@ mod narrow {
         s: u32,
         ab: &mut AbRow,
     ) {
-        ab_from_vsum_impl::<BD, R, { cfg!(target_feature = "avx2") }>(sums, sqs, w, s, ab)
+        ab_from_vsum_impl::<BD, R>(sums, sqs, w, s, ab)
+    }
+
+    #[cfg(all(test, feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+    pub(super) fn ab_row_for_test<const BD: u32, const R: usize>(
+        sums: &[i16],
+        sqs: &[i32],
+        w: usize,
+        s: u32,
+        out_a: &mut [i16],
+        out_b: &mut [i32],
+    ) {
+        let mut ab = AbRow::new();
+        ab_from_vsum_impl::<BD, R>(sums, sqs, w, s, &mut ab);
+        let na = out_a.len().min(ab.a.len());
+        out_a[..na].copy_from_slice(&ab.a[..na]);
+        let nb = out_b.len().min(ab.b.len());
+        out_b[..nb].copy_from_slice(&ab.b[..nb]);
     }
 
     /// Weights the raw `A`/`B` row in `ab` horizontally (see [`WeightedRow`])
@@ -4617,11 +4590,39 @@ mod narrow {
 
         use super::*;
 
-        /// The AVX2 row kernels (see [`RowKernels`]).
-        #[derive(Clone, Copy)]
-        struct Avx2(Avx2Token);
+        /// Custom 8/10-bit `ab_from_vsum` row kernel plugged into
+        /// [`sgr_filter_units_with`].
+        pub trait AbKernel: Copy {
+            fn ab<const BD: u32, const R: usize>(
+                self,
+                sums: &[i16],
+                sqs: &[i32],
+                w: usize,
+                s: u32,
+                out_a: &mut [i16],
+                out_b: &mut [i32],
+            );
+        }
 
-        impl RowKernels for Avx2 {
+        impl AbKernel for () {
+            #[inline(always)]
+            fn ab<const BD: u32, const R: usize>(
+                self,
+                _sums: &[i16],
+                _sqs: &[i32],
+                _w: usize,
+                _s: u32,
+                _out_a: &mut [i16],
+                _out_b: &mut [i32],
+            ) {
+            }
+        }
+
+        /// The AVX2 row kernels (see [`RowKernels`]) with pluggable `ab` kernel `A`.
+        #[derive(Clone, Copy)]
+        struct Avx2<A>(Avx2Token, A);
+
+        impl<A: AbKernel> RowKernels for Avx2<A> {
             #[inline(always)]
             fn wiener_hpass_row<T: Pixel, const BD: u32, const TAP5: bool>(
                 self,
@@ -4663,7 +4664,7 @@ mod narrow {
                 s: u32,
                 ab: &mut AbRow,
             ) {
-                ab_row::<BD, R>(sums, sqs, w, s, ab, self.0)
+                self.1.ab::<BD, R>(sums, sqs, w, s, &mut ab.a, &mut ab.b)
             }
             #[inline(always)]
             fn sgr_finish_row<T: Pixel, const BD: u32, const P0: u8, const P1: bool>(
@@ -4722,20 +4723,6 @@ mod narrow {
         #[simd_entry]
         #[target_feature(enable = "avx2")]
         #[inline(never)]
-        fn ab_row<const BD: u32, const R: usize>(
-            sums: &[i16],
-            sqs: &[i32],
-            w: usize,
-            s: u32,
-            ab: &mut AbRow,
-            _token: impl SimdToken,
-        ) {
-            ab_from_vsum_impl::<BD, R, true>(sums, sqs, w, s, ab)
-        }
-
-        #[simd_entry]
-        #[target_feature(enable = "avx2")]
-        #[inline(never)]
         fn finish<T: Pixel, const BD: u32, const P0: u8, const P1: bool>(
             px_row: &[T],
             out: &mut [T],
@@ -4759,13 +4746,13 @@ mod narrow {
             token: Avx2Token,
             _token: impl SimdToken,
         ) {
-            wiener_filter_k::<T, BD, _>(dst, dst_stride, src, w, h, coeffs, Avx2(token))
+            wiener_filter_k::<T, BD, _>(dst, dst_stride, src, w, h, coeffs, Avx2(token, ()))
         }
 
         #[simd_entry]
         #[target_feature(enable = "avx2")]
         #[allow(clippy::too_many_arguments)]
-        fn sgr_filter_units_entry<T: Pixel, const BD: u32>(
+        fn sgr_filter_units_with_entry<T: Pixel, const BD: u32, A: AbKernel>(
             dst: &mut [T],
             dst_stride: usize,
             src: &[&[T]],
@@ -4773,10 +4760,11 @@ mod narrow {
             h: usize,
             set: usize,
             units: &[(usize, [i32; 2])],
+            ab: A,
             token: Avx2Token,
             _token: impl SimdToken,
         ) {
-            sgr_filter_units_k::<T, BD, _>(dst, dst_stride, src, w, h, set, units, Avx2(token))
+            sgr_filter_units_k::<T, BD, _>(dst, dst_stride, src, w, h, set, units, Avx2(token, ab))
         }
 
         /// [`super::wiener_filter`] compiled for AVX2.
@@ -4793,9 +4781,10 @@ mod narrow {
             wiener_filter_entry::<T, BD>(dst, dst_stride, src, w, h, coeffs, token, token)
         }
 
-        /// [`super::sgr_filter_units`] compiled for AVX2.
+        /// [`super::sgr_filter_units`] compiled for AVX2 with a pluggable
+        /// `ab_from_vsum` row kernel `ab`.
         #[allow(clippy::too_many_arguments)]
-        pub fn sgr_filter_units<T: Pixel, const BD: u32>(
+        pub fn sgr_filter_units_with<T: Pixel, const BD: u32, A: AbKernel>(
             dst: &mut [T],
             dst_stride: usize,
             src: &[&[T]],
@@ -4803,9 +4792,12 @@ mod narrow {
             h: usize,
             set: usize,
             units: &[(usize, [i32; 2])],
+            ab: A,
             token: Avx2Token,
         ) {
-            sgr_filter_units_entry::<T, BD>(dst, dst_stride, src, w, h, set, units, token, token)
+            sgr_filter_units_with_entry::<T, BD, A>(
+                dst, dst_stride, src, w, h, set, units, ab, token, token,
+            )
         }
     }
 
@@ -4820,13 +4812,48 @@ pub mod avx2 {
 
     use super::*;
 
-    pub use super::narrow::avx2::{sgr_filter_units, wiener_filter};
+    pub use super::narrow::avx2::{sgr_filter_units_with, wiener_filter, AbKernel};
 
-    /// [`sgr_filter_units_w`] (12-bit self guided filter) compiled for AVX2.
+    /// Custom 12-bit wide `ab_from_vsum` row kernel plugged into
+    /// [`sgr_filter_units_w_with`].
+    pub trait WideAbKernel: Copy {
+        #[allow(clippy::too_many_arguments)]
+        fn ab_w<const R: usize>(
+            self,
+            sums: &[u16],
+            sqs: &[i32],
+            w: usize,
+            s: u32,
+            bd: u32,
+            out_a: &mut [i16],
+            out_b: &mut [i32],
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    struct WideAbAdapter<A>(A);
+
+    impl<A: WideAbKernel> WideAb for WideAbAdapter<A> {
+        #[inline(always)]
+        fn ab_w<const R: usize>(
+            self,
+            sums: &[u16],
+            sqs: &[i32],
+            w: usize,
+            s: u32,
+            bd: u32,
+            ab: &mut WideAbRow,
+        ) {
+            self.0.ab_w::<R>(sums, sqs, w, s, bd, &mut ab.a, &mut ab.b);
+        }
+    }
+
+    /// [`sgr_filter_units_w`] (12-bit self guided filter) compiled for AVX2
+    /// with a pluggable `ab_from_vsum` row kernel `ab`.
     #[simd_entry]
     #[target_feature(enable = "avx2")]
     #[allow(clippy::too_many_arguments)]
-    pub fn sgr_filter_units_w<T: Pixel>(
+    pub fn sgr_filter_units_w_with<T: Pixel, A: WideAbKernel>(
         dst: &mut [T],
         dst_stride: usize,
         src: &[&[T]],
@@ -4835,9 +4862,20 @@ pub mod avx2 {
         set: usize,
         units: &[(usize, [i32; 2])],
         bd: u32,
+        ab: A,
         _token: impl SimdToken,
     ) {
-        super::sgr_filter_units_w::<T, true>(dst, dst_stride, src, w, h, set, units, bd)
+        super::sgr_filter_units_w::<T, _>(
+            dst,
+            dst_stride,
+            src,
+            w,
+            h,
+            set,
+            units,
+            bd,
+            WideAbAdapter(ab),
+        )
     }
 }
 
@@ -4912,9 +4950,7 @@ pub fn sgr_filter_units<T: Pixel>(
         10 if T::MAX_BITDEPTH != 8 => {
             narrow::sgr_filter_units::<T, 10>(dst, dst_stride, src, w, h, set, units)
         }
-        _ => sgr_filter_units_w::<T, { cfg!(target_feature = "avx2") }>(
-            dst, dst_stride, src, w, h, set, units, bd,
-        ),
+        _ => sgr_filter_units_w::<T, _>(dst, dst_stride, src, w, h, set, units, bd, BaseWideAb),
     }
 }
 
@@ -5529,14 +5565,50 @@ mod tests {
                 assert!(got == want, "avx2 sgr bd={bd} set={set}");
             }
         }
+        #[derive(Clone, Copy)]
+        struct SimdAb;
+        impl avx2::AbKernel for SimdAb {
+            fn ab<const BD: u32, const R: usize>(
+                self,
+                sums: &[i16],
+                sqs: &[i32],
+                w: usize,
+                s: u32,
+                out_a: &mut [i16],
+                out_b: &mut [i32],
+            ) {
+                narrow::ab_row_for_test::<BD, R>(sums, sqs, w, s, out_a, out_b);
+            }
+        }
+        #[derive(Clone, Copy)]
+        struct SimdWideAb;
+        impl avx2::WideAbKernel for SimdWideAb {
+            fn ab_w<const R: usize>(
+                self,
+                sums: &[u16],
+                sqs: &[i32],
+                w: usize,
+                s: u32,
+                bd: u32,
+                out_a: &mut [i16],
+                out_b: &mut [i32],
+            ) {
+                let mut row = WideAbRow::new();
+                BaseWideAb.ab_w::<R>(sums, sqs, w, s, bd, &mut row);
+                let na = out_a.len().min(row.a.len());
+                out_a[..na].copy_from_slice(&row.a[..na]);
+                let nb = out_b.len().min(row.b.len());
+                out_b[..nb].copy_from_slice(&row.b[..nb]);
+            }
+        }
         check_sgr_units::<u8>(&mut rng, 8, &|d, ds, r, w, h, set, u| {
-            avx2::sgr_filter_units::<u8, 8>(d, ds, r, w, h, set, u, token);
+            avx2::sgr_filter_units_with::<u8, 8, _>(d, ds, r, w, h, set, u, SimdAb, token);
         });
         check_sgr_units::<u16>(&mut rng, 10, &|d, ds, r, w, h, set, u| {
-            avx2::sgr_filter_units::<u16, 10>(d, ds, r, w, h, set, u, token);
+            avx2::sgr_filter_units_with::<u16, 10, _>(d, ds, r, w, h, set, u, SimdAb, token);
         });
         check_sgr_units::<u16>(&mut rng, 12, &|d, ds, r, w, h, set, u| {
-            avx2::sgr_filter_units_w::<u16>(d, ds, r, w, h, set, u, 12, token);
+            avx2::sgr_filter_units_w_with::<u16, _>(d, ds, r, w, h, set, u, 12, SimdWideAb, token);
         });
     }
 }

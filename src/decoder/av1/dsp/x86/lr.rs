@@ -12,19 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! AVX2 kernels for loop restoration (Wiener and self guided filters).
+//! AVX2+FMA kernels for loop restoration (Wiener and self guided filters).
 //!
-//! 8 and 10-bit Wiener and all bit depths of self guided filtering run the
-//! `std::simd` kernels compiled for AVX2 (`simd::lr::avx2`); 12-bit Wiener
-//! uses a dedicated AVX2 column-strip kernel ([`wiener12`]) that keeps
-//! intermediates in registers and cuts kernel time by ~2x over AVX2
-//! `std::simd`.
+//! 8 and 10-bit Wiener run the `std::simd` kernels compiled for AVX2
+//! (`simd::lr::avx2`); 12-bit Wiener uses a dedicated AVX2 column-strip kernel
+//! ([`wiener12`]) that keeps intermediates in registers and cuts kernel time by
+//! ~2x over AVX2 `std::simd`. Self guided filtering runs the AVX2 `std::simd`
+//! box-sum/weighting/finish drivers paired with dedicated AVX2+FMA `A`/`B` row
+//! kernels ([`sgr_ab`]) using FMA Newton-Raphson reciprocals and `vpmulld`-free
+//! `b2` arithmetic on 8 and 10-bit.
 //!
 //! The AVX2 kernels are also used at [`Tier::Avx512`]: on Ice Lake-SP, 512-bit
 //! versions of these kernels were faster in isolation but made whole decodes
 //! about 4% slower because 512-bit instructions lower the clock speed of the
 //! rest of the decoder.
 
+mod sgr_ab;
 mod wiener12;
 
 use simd_tokens::{simd_entry, Avx2Token, SimdToken};
@@ -177,7 +180,7 @@ fn sgr_u8_avx2(
     bd: u32,
 ) {
     match Avx2Token::try_new() {
-        Some(token) => simd::lr::avx2::sgr_filter_units::<u8, 8>(
+        Some(token) => simd::lr::avx2::sgr_filter_units_with::<u8, 8, _>(
             dst,
             dst_stride,
             src,
@@ -185,6 +188,7 @@ fn sgr_u8_avx2(
             h,
             set,
             &[(w, xqd)],
+            sgr_ab::Avx2Ab(token),
             token,
         ),
         None => simd::lr::sgr_filter_bd::<u8, 8>(dst, dst_stride, src, w, h, set, xqd, bd),
@@ -203,9 +207,17 @@ fn sgr_units_u8_avx2(
     bd: u32,
 ) {
     match Avx2Token::try_new() {
-        Some(token) => {
-            simd::lr::avx2::sgr_filter_units::<u8, 8>(dst, dst_stride, src, w, h, set, units, token)
-        }
+        Some(token) => simd::lr::avx2::sgr_filter_units_with::<u8, 8, _>(
+            dst,
+            dst_stride,
+            src,
+            w,
+            h,
+            set,
+            units,
+            sgr_ab::Avx2Ab(token),
+            token,
+        ),
         None => simd::lr::sgr_filter_units::<u8>(dst, dst_stride, src, w, h, set, units, bd),
     }
 }
@@ -222,7 +234,7 @@ fn sgr_u16_10_avx2(
     bd: u32,
 ) {
     match Avx2Token::try_new() {
-        Some(token) => simd::lr::avx2::sgr_filter_units::<u16, 10>(
+        Some(token) => simd::lr::avx2::sgr_filter_units_with::<u16, 10, _>(
             dst,
             dst_stride,
             src,
@@ -230,6 +242,7 @@ fn sgr_u16_10_avx2(
             h,
             set,
             &[(w, xqd)],
+            sgr_ab::Avx2Ab(token),
             token,
         ),
         None => simd::lr::sgr_filter_bd::<u16, 10>(dst, dst_stride, src, w, h, set, xqd, bd),
@@ -248,8 +261,16 @@ fn sgr_units_u16_10_avx2(
     bd: u32,
 ) {
     match Avx2Token::try_new() {
-        Some(token) => simd::lr::avx2::sgr_filter_units::<u16, 10>(
-            dst, dst_stride, src, w, h, set, units, token,
+        Some(token) => simd::lr::avx2::sgr_filter_units_with::<u16, 10, _>(
+            dst,
+            dst_stride,
+            src,
+            w,
+            h,
+            set,
+            units,
+            sgr_ab::Avx2Ab(token),
+            token,
         ),
         None => simd::lr::sgr_filter_units::<u16>(dst, dst_stride, src, w, h, set, units, bd),
     }
@@ -267,7 +288,7 @@ fn sgr_u16_12_avx2(
     bd: u32,
 ) {
     match Avx2Token::try_new() {
-        Some(token) => simd::lr::avx2::sgr_filter_units_w::<u16>(
+        Some(token) if bd == 12 => simd::lr::avx2::sgr_filter_units_w_with::<u16, _>(
             dst,
             dst_stride,
             src,
@@ -276,9 +297,10 @@ fn sgr_u16_12_avx2(
             set,
             &[(w, xqd)],
             bd,
+            sgr_ab::Avx2Ab(token),
             token,
         ),
-        None => simd::lr::sgr_filter_bd::<u16, 12>(dst, dst_stride, src, w, h, set, xqd, bd),
+        _ => simd::lr::sgr_filter_bd::<u16, 12>(dst, dst_stride, src, w, h, set, xqd, bd),
     }
 }
 
@@ -294,10 +316,19 @@ fn sgr_units_u16_12_avx2(
     bd: u32,
 ) {
     match Avx2Token::try_new() {
-        Some(token) => simd::lr::avx2::sgr_filter_units_w::<u16>(
-            dst, dst_stride, src, w, h, set, units, bd, token,
+        Some(token) if bd == 12 => simd::lr::avx2::sgr_filter_units_w_with::<u16, _>(
+            dst,
+            dst_stride,
+            src,
+            w,
+            h,
+            set,
+            units,
+            bd,
+            sgr_ab::Avx2Ab(token),
+            token,
         ),
-        None => simd::lr::sgr_filter_units::<u16>(dst, dst_stride, src, w, h, set, units, bd),
+        _ => simd::lr::sgr_filter_units::<u16>(dst, dst_stride, src, w, h, set, units, bd),
     }
 }
 
@@ -595,10 +626,12 @@ mod tests {
             &|x, y| if (x / 2 + y / 3) & 1 == 0 { max / 2 } else { max },
         ];
         for pat in patterns {
-            let src: Vec<T> = (0..stride * rows)
+            let src: Vec<T> = (0..stride * rows + LR_SRC_SLACK)
                 .map(|k| T::from_i32(pat(k % stride, k / stride)))
                 .collect();
-            let src_rows: Vec<&[T]> = src.chunks(stride).collect();
+            let src_rows: Vec<&[T]> = (0..rows)
+                .map(|r| &src[r * stride..(r + 1) * stride + LR_SRC_SLACK])
+                .collect();
             for set in 0..SGR_PARAMS.len() {
                 for xqd in [[-96, 95], [31, -32], [0, 0], [-96, -32]] {
                     let mut got = vec![T::default(); w * h];
