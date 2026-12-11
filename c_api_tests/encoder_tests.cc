@@ -1298,6 +1298,10 @@ TEST(CodecVersions, Test) {
 
 TEST(VersionTest, Test) { EXPECT_STREQ(avifVersion(), "0.1.0"); }
 
+TEST(ResultToStringTest, Ok) {
+  EXPECT_STREQ(avifResultToString(AVIF_RESULT_OK), "OK");
+}
+
 }  // namespace
 }  // namespace avif
 
