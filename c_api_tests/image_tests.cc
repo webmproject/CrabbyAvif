@@ -437,6 +437,64 @@ TEST(ImageTest, SetViewRectEmptyRect) {
   }
 }
 
+TEST(ImageTest, SetViewRectPreservesMetadataAndGainMap) {
+  ImagePtr src(avifImageCreate(4, 4, /*depth=*/8, AVIF_PIXEL_FORMAT_YUV444));
+  ASSERT_NE(src, nullptr);
+  ASSERT_EQ(avifImageAllocatePlanes(src.get(), AVIF_PLANES_ALL),
+            AVIF_RESULT_OK);
+  const uint8_t kSrcIcc[] = {0x99, 0x88};
+  ASSERT_EQ(avifImageSetProfileICC(src.get(), kSrcIcc, sizeof(kSrcIcc)),
+            AVIF_RESULT_OK);
+
+  ImagePtr dst(avifImageCreate(2, 2, /*depth=*/8, AVIF_PIXEL_FORMAT_YUV444));
+  ASSERT_NE(dst, nullptr);
+  ASSERT_EQ(avifImageAllocatePlanes(dst.get(), AVIF_PLANES_ALL),
+            AVIF_RESULT_OK);
+  const uint8_t kDstIcc[] = {1, 2, 3, 4};
+  const uint8_t kDstExif[] = {5, 6, 7, 8, 9};
+  const uint8_t kDstXmp[] = {10, 11, 12};
+  const uint8_t kDstAltIcc[] = {13, 14};
+  ASSERT_EQ(avifImageSetProfileICC(dst.get(), kDstIcc, sizeof(kDstIcc)),
+            AVIF_RESULT_OK);
+  ASSERT_EQ(avifImageSetMetadataExif(dst.get(), kDstExif, sizeof(kDstExif)),
+            AVIF_RESULT_OK);
+  ASSERT_EQ(avifImageSetMetadataXMP(dst.get(), kDstXmp, sizeof(kDstXmp)),
+            AVIF_RESULT_OK);
+  dst->gainMap = avifGainMapCreate();
+  ASSERT_NE(dst->gainMap, nullptr);
+  dst->gainMap->baseHdrHeadroom = {3, 1};
+  ASSERT_EQ(
+      avifRWDataSet(&dst->gainMap->altICC, kDstAltIcc, sizeof(kDstAltIcc)),
+      AVIF_RESULT_OK);
+  dst->gainMap->image =
+      avifImageCreate(2, 2, /*depth=*/8, AVIF_PIXEL_FORMAT_YUV400);
+  ASSERT_NE(dst->gainMap->image, nullptr);
+  const avifGainMap* expected_gain_map = dst->gainMap;
+
+  const avifCropRect rect = {/*x=*/1, /*y=*/1, /*width=*/2, /*height=*/2};
+  ASSERT_EQ(avifImageSetViewRect(dst.get(), src.get(), &rect), AVIF_RESULT_OK);
+  EXPECT_EQ(dst->width, 2u);
+  EXPECT_EQ(dst->height, 2u);
+  EXPECT_EQ(dst->imageOwnsYUVPlanes, AVIF_FALSE);
+  EXPECT_EQ(dst->imageOwnsAlphaPlane, AVIF_FALSE);
+
+  ASSERT_EQ(dst->icc.size, sizeof(kDstIcc));
+  EXPECT_EQ(memcmp(dst->icc.data, kDstIcc, sizeof(kDstIcc)), 0);
+  ASSERT_EQ(dst->exif.size, sizeof(kDstExif));
+  EXPECT_EQ(memcmp(dst->exif.data, kDstExif, sizeof(kDstExif)), 0);
+  ASSERT_EQ(dst->xmp.size, sizeof(kDstXmp));
+  EXPECT_EQ(memcmp(dst->xmp.data, kDstXmp, sizeof(kDstXmp)), 0);
+
+  EXPECT_EQ(dst->gainMap, expected_gain_map);
+  ASSERT_NE(dst->gainMap, nullptr);
+  EXPECT_EQ(dst->gainMap->baseHdrHeadroom.n, 3u);
+  EXPECT_EQ(dst->gainMap->baseHdrHeadroom.d, 1u);
+  ASSERT_EQ(dst->gainMap->altICC.size, sizeof(kDstAltIcc));
+  EXPECT_EQ(memcmp(dst->gainMap->altICC.data, kDstAltIcc, sizeof(kDstAltIcc)),
+            0);
+  EXPECT_NE(dst->gainMap->image, nullptr);
+}
+
 TEST(ImageTest, NullCases) {
   ImagePtr src(avifImageCreateEmpty());
   ImagePtr dst(avifImageCreateEmpty());

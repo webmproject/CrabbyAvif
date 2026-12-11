@@ -426,6 +426,25 @@ impl avifImage {
             self.imageOwnsAlphaPlane = AVIF_FALSE;
         }
     }
+
+    pub(crate) fn copy_no_alloc(&mut self, src: &avifImage) {
+        self.width = src.width;
+        self.height = src.height;
+        self.depth = src.depth;
+        self.yuvFormat = src.yuvFormat;
+        self.yuvRange = src.yuvRange;
+        self.yuvChromaSamplePosition = src.yuvChromaSamplePosition;
+        self.alphaPremultiplied = src.alphaPremultiplied;
+        self.colorPrimaries = src.colorPrimaries;
+        self.transferCharacteristics = src.transferCharacteristics;
+        self.matrixCoefficients = src.matrixCoefficients;
+        self.clli = src.clli;
+        self.transformFlags = src.transformFlags;
+        self.pasp = src.pasp;
+        self.clap = src.clap;
+        self.irot = src.irot;
+        self.imir = src.imir;
+    }
 }
 
 #[no_mangle]
@@ -496,22 +515,7 @@ pub unsafe extern "C" fn crabby_avifImageCopy(
     let dst = deref_mut!(dstImage);
     let src = deref_const!(srcImage);
     dst.free_planes(avifPlanesFlag::AvifPlanesAll as u32);
-    dst.width = src.width;
-    dst.height = src.height;
-    dst.depth = src.depth;
-    dst.yuvFormat = src.yuvFormat;
-    dst.yuvRange = src.yuvRange;
-    dst.yuvChromaSamplePosition = src.yuvChromaSamplePosition;
-    dst.alphaPremultiplied = src.alphaPremultiplied;
-    dst.colorPrimaries = src.colorPrimaries;
-    dst.transferCharacteristics = src.transferCharacteristics;
-    dst.matrixCoefficients = src.matrixCoefficients;
-    dst.clli = src.clli;
-    dst.transformFlags = src.transformFlags;
-    dst.pasp = src.pasp;
-    dst.clap = src.clap;
-    dst.irot = src.irot;
-    dst.imir = src.imir;
+    dst.copy_no_alloc(src);
     for (dst_metadata, src_metadata) in [
         (&mut dst.icc, &src.icc),
         (&mut dst.exif, &src.exif),
@@ -947,25 +951,9 @@ pub unsafe extern "C" fn crabby_avifImageSetViewRect(
         (rect.x, rect.y)
     };
     dst.free_planes(avifPlanesFlag::AvifPlanesAll as u32);
-    *dst = avifImage {
-        width: rect.width,
-        height: rect.height,
-        depth: src.depth,
-        yuvFormat: src.yuvFormat,
-        yuvRange: src.yuvRange,
-        yuvChromaSamplePosition: src.yuvChromaSamplePosition,
-        alphaPremultiplied: src.alphaPremultiplied,
-        colorPrimaries: src.colorPrimaries,
-        transferCharacteristics: src.transferCharacteristics,
-        matrixCoefficients: src.matrixCoefficients,
-        clli: src.clli,
-        transformFlags: src.transformFlags,
-        pasp: src.pasp,
-        clap: src.clap,
-        irot: src.irot,
-        imir: src.imir,
-        ..avifImage::default()
-    };
+    dst.copy_no_alloc(src);
+    dst.width = rect.width;
+    dst.height = rect.height;
     let pixel_size: u32 = if src.depth == 8 { 1 } else { 2 };
     for channel in 0usize..4 {
         let (src_plane, src_row_bytes) = if channel < AVIF_PLANE_COUNT_YUV {
