@@ -134,8 +134,7 @@ itx_idct64!("avx2");
 /// 1D DCT / ADST of length `N` with only the first `nz` inputs non-zero.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn tx1d<const N: usize>(kind: Tx1d, t: &mut [V; N], nz: usize) {
-    let t = t.as_mut_slice();
+fn tx1d<const N: usize>(kind: Tx1d, t: &mut [V], nz: usize) {
     match (kind, N) {
         (Tx1d::Adst, 16) => {
             if let Some(t) = t.first_chunk_mut() {
@@ -302,6 +301,20 @@ fn reverse(v: V) -> V {
         4, 5, 2, 3, 0, 1,
     );
     _mm256_permute4x64_epi64::<0x4e>(_mm256_shuffle_epi8(v, m))
+}
+
+/// Zeroes `coeffs[..n]` (`n` a multiple of 8) with 256-bit stores to
+/// avoid a `memset` call and `vzeroupper`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn zero_coeffs(coeffs: &mut [i32], n: usize) {
+    debug_assert!(n % 8 == 0 && n <= coeffs.len());
+    let z = _mm256_set1_epi32(std::hint::black_box(0));
+    if let Some(s) = coeffs.get_mut(..n) {
+        for chunk in s.as_chunks_mut::<8>().0 {
+            _mm256_storeu_si256(chunk, z);
+        }
+    }
 }
 
 /// Adds the 16 residuals `v` to `d` with clipping to `[0, max]`.

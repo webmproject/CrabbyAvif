@@ -31,7 +31,9 @@
 
 use std::arch::x86_64::*;
 
-use safe_unaligned_simd::x86_64::{_mm256_loadu_si256, _mm_loadu_si128, _mm_storeu_si128};
+use safe_unaligned_simd::x86_64::{
+    _mm256_loadu_si256, _mm256_storeu_si256, _mm_loadu_si128, _mm_storeu_si128,
+};
 use simd_tokens::{simd_entry, SimdToken};
 
 use super::kernels::{itx_iadst16, itx_iadst8, itx_idct16, itx_idct32, itx_idct64, itx_idct8};
@@ -394,7 +396,16 @@ pub(super) fn transform<const BD: u32, const W: usize, const H: usize, const NV:
             }
         }
     }
-    coeffs[..eob_rows * tw].fill(0);
+    // Zero `coeffs[..eob_rows * tw]` (`tw` is a multiple of 8) without
+    // calling libc `memset` + `vzeroupper`.
+    let n = eob_rows * tw;
+    debug_assert!(n % 8 == 0 && n <= coeffs.len());
+    if let Some(s) = coeffs.get_mut(..n) {
+        let z = _mm256_set1_epi32(std::hint::black_box(0));
+        for chunk in s.as_chunks_mut::<8>().0 {
+            _mm256_storeu_si256(chunk, z);
+        }
+    }
     if nz_rows == 0 {
         return true;
     }
@@ -409,16 +420,26 @@ pub(super) fn transform<const BD: u32, const W: usize, const H: usize, const NV:
             *v = buf[i * wv + g];
         }
         tx1d::<H>(b.col_kind, &mut c, nz_rows, col_clamp);
-        let gx = if b.flip_lr { wv - 1 - g } else { g };
-        for (i, &v) in c[..nrows].iter().enumerate() {
-            let y = if b.flip_ud { H - 1 - i } else { i };
-            let mut v = rnd::<4>(v);
-            if b.flip_lr {
-                v = _mm256_permutevar8x32_epi32(v, rev);
+        if !b.flip_ud && !b.flip_lr {
+            let mut off = 8 * g;
+            for &v in &c[..nrows] {
+                if let Some(d) = dst.get_mut(off..).and_then(|s| s.first_chunk_mut::<8>()) {
+                    add_px(d, rnd::<4>(v), max);
+                }
+                off += stride;
             }
-            let off = y * stride + 8 * gx;
-            if let Some(d) = dst.get_mut(off..).and_then(|s| s.first_chunk_mut::<8>()) {
-                add_px(d, v, max);
+        } else {
+            let gx = if b.flip_lr { wv - 1 - g } else { g };
+            for (i, &v) in c[..nrows].iter().enumerate() {
+                let y = if b.flip_ud { H - 1 - i } else { i };
+                let mut v = rnd::<4>(v);
+                if b.flip_lr {
+                    v = _mm256_permutevar8x32_epi32(v, rev);
+                }
+                let off = y * stride + 8 * gx;
+                if let Some(d) = dst.get_mut(off..).and_then(|s| s.first_chunk_mut::<8>()) {
+                    add_px(d, v, max);
+                }
             }
         }
     }

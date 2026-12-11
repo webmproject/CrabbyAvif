@@ -158,7 +158,7 @@ fn run_case<T: Pixel>(
     let (coeffs, eob) = gen_coeffs(rng, dist, tw, th, bd);
     let stride = w + rng.range(0, 9) as usize;
     let pix_max = (1i64 << bd) - 1;
-    let frame: Vec<T> = (0..stride * h)
+    let frame: Vec<T> = (0..(h - 1) * stride + w)
         .map(|_| T::from_i32(rng.range(0, pix_max) as i32))
         .collect();
     let mut want = frame.clone();
@@ -517,6 +517,38 @@ fn s16_dc_only_extreme() {
             }
         }
     }
+}
+
+/// Square-path column-L1 overflow fallback: every row has L1 sum <=
+/// `S16_ROW_L1_MAX` while the transposed column L1 exceeds it, so the
+/// 16-bit kernel must return `false` leaving `dst` and `coeffs` intact.
+#[test]
+fn s16_square_col_l1_overflow_falls_back() {
+    let Some(token) = Tier::detect().avx2() else {
+        return;
+    };
+    fn check<const S: usize, const L: usize>(
+        f: &dyn Fn(&mut [u16], usize, &mut [i32; 1024], &BlockInfo) -> bool,
+    ) {
+        let Some(b) = block_info((L * L) | (TxType::DCT_DCT as usize) << 16, S) else {
+            panic!("no block info");
+        };
+        let mut coeffs = [0i32; 1024];
+        for y in 0..L {
+            coeffs[y * L] = 15_000;
+        }
+        let orig_coeffs = coeffs;
+        let stride = L + 5;
+        let orig_dst: Vec<u16> = (0..(L - 1) * stride + L)
+            .map(|i| ((i * 131) & 4095) as u16)
+            .collect();
+        let mut dst = orig_dst.clone();
+        assert!(!f(&mut dst, stride, &mut coeffs, &b));
+        assert_eq!(dst, orig_dst);
+        assert_eq!(coeffs, orig_coeffs);
+    }
+    check::<1, 8>(&|d, st, c, b| avx2_x128::transform::<8, 8, 8>(d, st, c, b, token));
+    check::<2, 16>(&|d, st, c, b| avx2_x256::transform::<16, 16, 16>(d, st, c, b, token));
 }
 
 /// Benchmark on real blocks dumped from a corpus (`ITX_SAMPLES=<dir>` of

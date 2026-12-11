@@ -18,10 +18,10 @@
 //!
 //! Rows are transformed `L` at a time (one row per lane; `L x L` tiles of
 //! the coefficients transposed on load, all-zero tiles skipped), rounded,
-//! transposed back into a block buffer, then the columns are transformed
-//! `L` at a time and added to the frame. Only the rows / columns that can
-//! be non-zero (from `eob` and the coefficients themselves) are
-//! transformed.
+//! transposed back into a block buffer (skipped for `L x L` square
+//! blocks, which stay in registers), then the columns are transformed `L`
+//! at a time and added to the frame. Only the rows / columns that can be
+//! non-zero (from `eob` and the coefficients themselves) are transformed.
 //!
 //! Exactness: a row (column) group is transformed on 16 bits only if
 //! every row (column) has an absolute input sum of at most
@@ -38,9 +38,9 @@
 //! kernels and `tx1d` (dispatch to them): `L`, `zero`, `splat`, `or`,
 //! `is_zero`, `last_lane` (one more than the highest non-zero lane),
 //! `transpose`, `load_i32` (`L` coefficients narrowed with saturation),
-//! `widen_i16` (`L` values as two `i32` halves), `narrow` (inverse of the
-//! widening, saturating), `col_identity32_rnd4`, `rnd16`, `reverse`,
-//! `l1_add` / `l1_ok` / `l1_fits` and `add_px`.
+//! `zero_coeffs`, `widen_i16` (`L` values as two `i32` halves), `narrow`
+//! (inverse of the widening, saturating), `col_identity32_rnd4`, `rnd16`,
+//! `reverse`, `l1_add` / `l1_ok` / `l1_fits` and `add_px`.
 
 macro_rules! s16_driver {
     ($feat:literal) => {
@@ -51,6 +51,52 @@ macro_rules! s16_driver {
         fn add_at(dst: &mut [u16], off: usize, v: V) {
             if let Some(d) = dst.get_mut(off..).and_then(|s| s.first_chunk_mut::<L>()) {
                 add_px(d, v, (1 << 12) - 1);
+            }
+        }
+
+        /// Runs the column transform + add on column group `g` held in
+        /// `c` (first `nz_rows` entries populated).
+        #[inline]
+        #[target_feature(enable = $feat)]
+        fn col_add<const W: usize, const H: usize>(
+            dst: &mut [u16],
+            stride: usize,
+            c: &mut [V],
+            nz_rows: usize,
+            g: usize,
+            b: &BlockInfo,
+        ) {
+            let wv = W / L;
+            let nrows = if b.col_kind == Tx1d::Identity {
+                for v in &mut c[..nz_rows] {
+                    let (lo, hi) = widen_i16(*v);
+                    *v = narrow(
+                        col_identity32_rnd4(lo, b.log2h),
+                        col_identity32_rnd4(hi, b.log2h),
+                    );
+                }
+                nz_rows
+            } else {
+                tx1d::<H>(b.col_kind, c, nz_rows);
+                for v in c.iter_mut().take(H) {
+                    *v = rnd16(*v, 4);
+                }
+                H
+            };
+            if !b.flip_ud && !b.flip_lr {
+                let mut off = L * g;
+                for &v in &c[..nrows] {
+                    add_at(dst, off, v);
+                    off += stride;
+                }
+            } else {
+                let gx = if b.flip_lr { wv - 1 - g } else { g };
+                let xoff = L * gx;
+                for (i, &v) in c[..nrows].iter().enumerate() {
+                    let y = if b.flip_ud { H - 1 - i } else { i };
+                    let v = if b.flip_lr { reverse(v) } else { v };
+                    add_at(dst, y * stride + xoff, v);
+                }
             }
         }
 
@@ -83,15 +129,17 @@ macro_rules! s16_driver {
                 // handles out-of-range `coeffs[0]` and preserves
                 // `(p + dc).clamp(0, 4095)` for all 12-bit pixels `p`.
                 let v = splat(dc.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
-                for y in 0..h {
+                for row in dst.chunks_mut(stride.max(1)).take(h) {
                     if w == 1 {
-                        if let Some(p) = dst.get_mut(y * stride) {
+                        if let Some(p) = row.first_mut() {
                             *p = (*p as i32 + dc).clamp(0, (1 << 12) - 1) as u16;
                         }
                         continue;
                     }
-                    for x in (0..W).step_by(L) {
-                        add_at(dst, y * stride + x, v);
+                    if let Some(r) = row.get_mut(..W) {
+                        for d in r.as_chunks_mut::<L>().0 {
+                            add_px(d, v, (1 << 12) - 1);
+                        }
                     }
                 }
                 return true;
@@ -100,13 +148,56 @@ macro_rules! s16_driver {
                 // The outputs can exceed 16 bits without being clamped.
                 return false;
             }
-            let wv = W / L;
-            let mut buf = [zero(); NV];
             // Clamped so that the indexing below is provably in bounds.
             let (eob_rows, eob_cols) = (b.eob_rows.min(H.min(32)), b.eob_cols.min(tw));
+            let row_shift = b.row_shift;
+
+            // `L x L` square block (8x8 in `avx2_x128`, 16x16 in
+            // `avx2_x256`): single row and column group, no `buf` needed.
+            if W == L && H == L {
+                let rows: [V; L] = std::array::from_fn(|l| {
+                    if l < eob_rows {
+                        load_i32(coeffs, l * L)
+                    } else {
+                        zero()
+                    }
+                });
+                let tile = rows.iter().fold(zero(), |a, &v| or(a, v));
+                if is_zero(tile) {
+                    return true;
+                }
+                let mut t = transpose(&rows);
+                let mut nzc = 0;
+                let mut any = zero();
+                for (k, &v) in t[..eob_cols].iter().enumerate() {
+                    if !is_zero(v) {
+                        nzc = k + 1;
+                    }
+                    any = or(any, v);
+                }
+                if nzc == 0 {
+                    zero_coeffs(coeffs, eob_rows * L);
+                    return true;
+                }
+                if !l1_fits(&t[..nzc]) {
+                    return false;
+                }
+                let nz_rows = last_lane(any);
+                tx1d::<W>(b.row_kind, &mut t, nzc);
+                let o: [V; L] = std::array::from_fn(|k| rnd16(t[k], row_shift));
+                let mut c = transpose(&o);
+                if b.col_kind != Tx1d::Identity && !l1_fits(&c[..nz_rows]) {
+                    return false;
+                }
+                col_add::<W, H>(dst, stride, &mut c, nz_rows, 0, b);
+                zero_coeffs(coeffs, eob_rows * L);
+                return true;
+            }
+
+            let wv = W / L;
+            let mut buf = [zero(); NV];
             let ncols = eob_cols.div_ceil(L);
             let rect2 = b.rect2;
-            let row_shift = b.row_shift;
             let mut nz_rows = 0;
             let mut col_l1 = [zero(); 4];
 
@@ -159,40 +250,18 @@ macro_rules! s16_driver {
                     }
                 }
             }
-            coeffs[..eob_rows * tw].fill(0);
+            zero_coeffs(coeffs, eob_rows * tw);
             if nz_rows == 0 {
                 return true;
             }
 
             // Column pass and add.
-            let log2h = b.log2h;
             for g in 0..wv {
                 let mut c = [zero(); H];
                 for (i, v) in c[..nz_rows].iter_mut().enumerate() {
                     *v = buf[i * wv + g];
                 }
-                let nrows = if b.col_kind == Tx1d::Identity {
-                    for v in &mut c[..nz_rows] {
-                        let (lo, hi) = widen_i16(*v);
-                        *v = narrow(
-                            col_identity32_rnd4(lo, log2h),
-                            col_identity32_rnd4(hi, log2h),
-                        );
-                    }
-                    nz_rows
-                } else {
-                    tx1d::<H>(b.col_kind, &mut c, nz_rows);
-                    for v in &mut c {
-                        *v = rnd16(*v, 4);
-                    }
-                    H
-                };
-                let gx = if b.flip_lr { wv - 1 - g } else { g };
-                for (i, &v) in c[..nrows].iter().enumerate() {
-                    let y = if b.flip_ud { H - 1 - i } else { i };
-                    let v = if b.flip_lr { reverse(v) } else { v };
-                    add_at(dst, y * stride + L * gx, v);
-                }
+                col_add::<W, H>(dst, stride, &mut c, nz_rows, g, b);
             }
             true
         }
