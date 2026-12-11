@@ -19,11 +19,11 @@ use crate::*;
 
 use libyuv_sys::bindings::*;
 
-fn fixed_div(num: u32, div: u32) -> u32 {
+fn fixed_div(num: u32, div: u32) -> u64 {
     if div == 0 {
         return 0;
     }
-    (((num as u64) << 16) / div as u64) as u32
+    ((num as u64) << 16) / div as u64
 }
 
 fn scale_slope(
@@ -31,7 +31,7 @@ fn scale_slope(
     src_height: u32,
     dst_width: u32,
     dst_height: u32,
-) -> (u32, u32, u32, u32) {
+) -> (u64, u64, u64, u64) {
     let dx = fixed_div(src_width, dst_width);
     let dy = fixed_div(src_height, dst_height);
     let x = dx >> 1;
@@ -39,7 +39,7 @@ fn scale_slope(
     (x, y, dx, dy)
 }
 
-fn scale_cols(dst: &mut [u8], src: &[u8], dst_width: u32, mut x: u32, dx: u32) {
+fn scale_cols(dst: &mut [u8], src: &[u8], dst_width: u32, mut x: u64, dx: u64) {
     if dst_width == 0 {
         return;
     }
@@ -47,9 +47,9 @@ fn scale_cols(dst: &mut [u8], src: &[u8], dst_width: u32, mut x: u32, dx: u32) {
     let mut dst_idx = 0;
     while j + 1 < dst_width {
         dst[dst_idx] = src[(x >> 16) as usize];
-        x += dx;
+        x = x.saturating_add(dx);
         dst[dst_idx + 1] = src[(x >> 16) as usize];
-        x += dx;
+        x = x.saturating_add(dx);
         dst_idx += 2;
         j += 2;
     }
@@ -58,7 +58,7 @@ fn scale_cols(dst: &mut [u8], src: &[u8], dst_width: u32, mut x: u32, dx: u32) {
     }
 }
 
-fn scale_cols16(dst: &mut [u16], src: &[u16], dst_width: u32, mut x: u32, dx: u32) {
+fn scale_cols16(dst: &mut [u16], src: &[u16], dst_width: u32, mut x: u64, dx: u64) {
     if dst_width == 0 {
         return;
     }
@@ -66,9 +66,9 @@ fn scale_cols16(dst: &mut [u16], src: &[u16], dst_width: u32, mut x: u32, dx: u3
     let mut dst_idx = 0;
     while j + 1 < dst_width {
         dst[dst_idx] = src[(x >> 16) as usize];
-        x += dx;
+        x = x.saturating_add(dx);
         dst[dst_idx + 1] = src[(x >> 16) as usize];
-        x += dx;
+        x = x.saturating_add(dx);
         dst_idx += 2;
         j += 2;
     }
@@ -77,7 +77,7 @@ fn scale_cols16(dst: &mut [u16], src: &[u16], dst_width: u32, mut x: u32, dx: u3
     }
 }
 
-fn scale_uv_cols(dst: &mut [u8], src: &[u8], dst_width: u32, mut x: u64, dx: u32) {
+fn scale_uv_cols(dst: &mut [u8], src: &[u8], dst_width: u32, mut x: u64, dx: u64) {
     if dst_width == 0 {
         return;
     }
@@ -87,12 +87,12 @@ fn scale_uv_cols(dst: &mut [u8], src: &[u8], dst_width: u32, mut x: u64, dx: u32
         let src_idx = ((x >> 16) as usize) * 2;
         dst[dst_idx] = src[src_idx];
         dst[dst_idx + 1] = src[src_idx + 1];
-        x += dx as u64;
+        x = x.saturating_add(dx);
 
         let src_idx = ((x >> 16) as usize) * 2;
         dst[dst_idx + 2] = src[src_idx];
         dst[dst_idx + 3] = src[src_idx + 1];
-        x += dx as u64;
+        x = x.saturating_add(dx);
 
         dst_idx += 4;
         j += 2;
@@ -119,17 +119,17 @@ impl Image {
         );
         if src.depth > 8 {
             for i in 0..dst_height as u32 {
-                let src_row = src.row16(plane, y >> 16)?;
+                let src_row = src.row16(plane, u32_from_u64(y >> 16)?)?;
                 let dst_row = self.row16_mut(plane, i)?;
                 scale_cols16(dst_row, src_row, dst_width as u32, x, dx);
-                y += dy;
+                y = y.checked_add(dy).ok_or(AvifError::NoContent)?;
             }
         } else {
             for i in 0..dst_height as u32 {
-                let src_row = src.row(plane, y >> 16)?;
+                let src_row = src.row(plane, u32_from_u64(y >> 16)?)?;
                 let dst_row = self.row_mut(plane, i)?;
                 scale_cols(dst_row, src_row, dst_width as u32, x, dx);
-                y += dy;
+                y = y.checked_add(dy).ok_or(AvifError::NoContent)?;
             }
         }
         Ok(())
@@ -161,10 +161,10 @@ impl Image {
                 dst_height as u32,
             );
             for i in 0..dst_height as u32 {
-                let src_row = src.row(plane, y >> 16)?;
+                let src_row = src.row(plane, u32_from_u64(y >> 16)?)?;
                 let dst_row = self.row_mut(plane, i)?;
-                scale_uv_cols(dst_row, src_row, dst_width as u32, x as u64, dx);
-                y += dy;
+                scale_uv_cols(dst_row, src_row, dst_width as u32, x, dx);
+                y = y.checked_add(dy).ok_or(AvifError::NoContent)?;
             }
             return Ok(());
         }
@@ -932,6 +932,69 @@ mod tests {
                     .all(|&p| p == expected));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn scale_limit_u64_slope_no_overflow() -> AvifResult<()> {
+        let mut image = image::Image {
+            width: 65536,
+            height: 4,
+            depth: 8,
+            yuv_format: PixelFormat::Yuv400,
+            ..Default::default()
+        };
+        image.allocate_planes(Category::Color)?;
+        for y in 0..4 {
+            let row = image.row_mut(Plane::Y, y)?;
+            row.fill(123);
+            row[32768] = 222;
+        }
+        image.scale(1, 2)?;
+        assert_eq!(image.width, 1);
+        assert_eq!(image.height, 2);
+        for y in 0..2 {
+            assert_eq!(image.row(Plane::Y, y)?[0], 222);
+        }
+
+        let mut image2 = image::Image {
+            width: 65536,
+            height: 4,
+            depth: 8,
+            yuv_format: PixelFormat::Yuv400,
+            ..Default::default()
+        };
+        image2.allocate_planes(Category::Color)?;
+        for y in 0..4 {
+            let row = image2.row_mut(Plane::Y, y)?;
+            row.fill(123);
+            row[16384] = 111;
+            row[49152] = 233;
+        }
+        image2.scale(2, 2)?;
+        assert_eq!(image2.width, 2);
+        assert_eq!(image2.height, 2);
+        for y in 0..2 {
+            assert_eq!(image2.row(Plane::Y, y)?[0], 111);
+            assert_eq!(image2.row(Plane::Y, y)?[1], 233);
+        }
+
+        let mut image3 = image::Image {
+            width: 4,
+            height: 65535,
+            depth: 8,
+            yuv_format: PixelFormat::Yuv400,
+            ..Default::default()
+        };
+        image3.allocate_planes(Category::Color)?;
+        for y in 0..65535 {
+            image3.row_mut(Plane::Y, y)?.fill(100);
+        }
+        image3.row_mut(Plane::Y, 32767)?.fill(211);
+        image3.scale(2, 1)?;
+        assert_eq!(image3.width, 2);
+        assert_eq!(image3.height, 1);
+        assert_eq!(image3.row(Plane::Y, 0)?, &[211, 211]);
         Ok(())
     }
 }
