@@ -529,7 +529,10 @@ fn sgr_a2(z: I32s) -> I32s {
 
 /// Computes `256 - SGR_A2[z]` from `p`, `pmax`, and `sv` via one `f32`
 /// Newton-Raphson reciprocal step without `divps` or `-(d >> 8)` fixup.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse4.1"),
+    all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
+))]
 #[inline(always)]
 fn x_from_p_nr<const BD: u32, const M: usize>(
     p: Simd<i32, M>,
@@ -557,7 +560,7 @@ fn x_from_p_nr<const BD: u32, const M: usize>(
     q.to_bits().cast::<i32>() - Simd::splat(MAGIC.to_bits() as i32)
 }
 
-#[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn narrow_sat8(lo: Simd<i32, 4>, hi: Simd<i32, 4>) -> Simd<i16, 8> {
     let v: Simd<i32, 8> = simd_swizzle!(lo, hi, [0, 1, 2, 3, 4, 5, 6, 7]);
@@ -751,7 +754,7 @@ fn vsum_slide2_w<T: Pixel, const TAIL: bool>(
 ///   `255 * 9 * 4095 * 455` (`R = 1`), both below `2^32 - 2^11`, so
 ///   these are computed modulo 2^32 in `u32` lanes.
 #[inline(always)]
-fn ab_from_vsum_w<const R: usize>(
+fn ab_from_vsum_w<const R: usize, const AVX2: bool>(
     sums: &[u16],
     sqs: &[i32],
     w: usize,
@@ -860,23 +863,21 @@ fn ab_from_vsum_w<const R: usize>(
             );
         }
     }
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
-    {
-        #[cfg(target_feature = "avx2")]
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse4.1"),
+        all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
+    ))]
+    if AVX2 || cfg!(target_feature = "sse4.1") {
         let pmax = I32s::splat(pmax_s);
-        #[cfg(target_feature = "avx2")]
         let sv = I32s::splat(s_s);
-        #[cfg(not(target_feature = "avx2"))]
         let pmax4 = Simd::<i32, 4>::splat(pmax_s);
-        #[cfg(not(target_feature = "avx2"))]
         let sv4 = Simd::<i32, 4>::splat(s_s);
         for k in 0..steps {
             let j = k * N;
             let (bsum, p) = step_bp(j);
-            #[cfg(target_feature = "avx2")]
-            let x = x_from_p_nr::<12, N>(p, pmax, sv).cast::<i16>();
-            #[cfg(not(target_feature = "avx2"))]
-            let x = {
+            let x = if AVX2 {
+                x_from_p_nr::<12, N>(p, pmax, sv).cast::<i16>()
+            } else {
                 let p0: Simd<i32, 4> = simd_swizzle!(p, [0, 1, 2, 3]);
                 let p1: Simd<i32, 4> = simd_swizzle!(p, [4, 5, 6, 7]);
                 narrow_sat8(
@@ -890,6 +891,7 @@ fn ab_from_vsum_w<const R: usize>(
                 .cast::<i32>()
                 .copy_to_slice(&mut ab.b[j..j + N]);
         }
+        return;
     }
     #[cfg(all(
         not(target_arch = "aarch64"),
@@ -1068,7 +1070,11 @@ fn sgr_finish_row_w<T: Pixel, const P0: u8, const P1: bool>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sgr_filter_both_w_impl<T: Pixel, const TAIL: bool>(
+#[cfg_attr(
+    all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
+    inline(always)
+)]
+fn sgr_filter_both_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1094,14 +1100,14 @@ fn sgr_filter_both_w_impl<T: Pixel, const TAIL: bool>(
     let mut cur0 = 0usize;
 
     vsum_init3_w::<T, TAIL>(src, 1, 0, ncols, bs3);
-    ab_from_vsum_w::<1>(&bs3.sum[1..], &bs3.sq[1..], w, s1, bd, ab);
+    ab_from_vsum_w::<1, AVX2>(&bs3.sum[1..], &bs3.sq[1..], w, s1, bd, ab);
     weigh_row_w::<3, 4>(ab, w, &mut p343[0]);
     vsum_add2_w::<T, TAIL>(src, 0, 4, ncols, bs3, bs5);
-    ab_from_vsum_w::<2>(&bs5.sum, &bs5.sq, w, s0, bd, ab);
+    ab_from_vsum_w::<2, AVX2>(&bs5.sum, &bs5.sq, w, s0, bd, ab);
     weigh_row_w::<5, 6>(ab, w, &mut p0[0]);
 
     vsum_slide1_w::<T, TAIL>(src, 1, 4, 0, ncols, bs3);
-    ab_from_vsum_w::<1>(&bs3.sum[1..], &bs3.sq[1..], w, s1, bd, ab);
+    ab_from_vsum_w::<1, AVX2>(&bs3.sum[1..], &bs3.sq[1..], w, s1, bd, ab);
     {
         let (tm0, out1) = two_mut_w(p343, 0, 1);
         weigh_r1_w(ab, w, tm0, out1);
@@ -1115,12 +1121,12 @@ fn sgr_filter_both_w_impl<T: Pixel, const TAIL: bool>(
         if !odd {
             vsum_slide1_and_5_w::<T, TAIL>(src, i + 2, i + 5, i + 6, ncols, bs3, bs5);
             cur0 ^= 1;
-            ab_from_vsum_w::<2>(&bs5.sum, &bs5.sq, w, s0, bd, ab);
+            ab_from_vsum_w::<2, AVX2>(&bs5.sum, &bs5.sq, w, s0, bd, ab);
             weigh_row_w::<5, 6>(ab, w, &mut p0[cur0]);
         } else {
             vsum_slide1_w::<T, TAIL>(src, i + 2, i + 5, 0, ncols, bs3);
         }
-        ab_from_vsum_w::<1>(&bs3.sum[1..], &bs3.sq[1..], w, s1, bd, ab);
+        ab_from_vsum_w::<1, AVX2>(&bs3.sum[1..], &bs3.sq[1..], w, s1, bd, ab);
         {
             let (tm_next, out_d) = two_mut_w(p343, m_idx, d_idx);
             weigh_r1_w(ab, w, tm_next, out_d);
@@ -1143,7 +1149,11 @@ fn sgr_filter_both_w_impl<T: Pixel, const TAIL: bool>(
 
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(target_arch = "aarch64", inline(never))]
-fn sgr_filter_both_w<T: Pixel>(
+#[cfg_attr(
+    all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
+    inline(always)
+)]
+fn sgr_filter_both_w<T: Pixel, const AVX2: bool>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1155,7 +1165,7 @@ fn sgr_filter_both_w<T: Pixel>(
     bd: u32,
     wts: &WideChunkWeights,
 ) {
-    sgr_filter_both_w_impl::<T, false>(dst, dst_stride, src, w, h, ncols, s0, s1, bd, wts);
+    sgr_filter_both_w_impl::<T, false, AVX2>(dst, dst_stride, src, w, h, ncols, s0, s1, bd, wts);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1173,11 +1183,17 @@ fn sgr_filter_both_w_tail<T: Pixel>(
     bd: u32,
     wts: &WideChunkWeights,
 ) {
-    sgr_filter_both_w_impl::<T, true>(dst, dst_stride, src, w, h, ncols, s0, s1, bd, wts);
+    sgr_filter_both_w_impl::<T, true, { cfg!(target_feature = "avx2") }>(
+        dst, dst_stride, src, w, h, ncols, s0, s1, bd, wts,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sgr_filter_r1_w_impl<T: Pixel, const TAIL: bool>(
+#[cfg_attr(
+    all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
+    inline(always)
+)]
+fn sgr_filter_r1_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1195,11 +1211,11 @@ fn sgr_filter_r1_w_impl<T: Pixel, const TAIL: bool>(
     let WideScratch { bs3, ab, p343, .. } = &mut *scratch;
 
     vsum_init3_w::<T, TAIL>(src, 1, col0, ncols, bs3);
-    ab_from_vsum_w::<1>(&bs3.sum, &bs3.sq, w, s1, bd, ab);
+    ab_from_vsum_w::<1, AVX2>(&bs3.sum, &bs3.sq, w, s1, bd, ab);
     weigh_row_w::<3, 4>(ab, w, &mut p343[0]);
 
     vsum_slide1_w::<T, TAIL>(src, 1, 4, col0, ncols, bs3);
-    ab_from_vsum_w::<1>(&bs3.sum, &bs3.sq, w, s1, bd, ab);
+    ab_from_vsum_w::<1, AVX2>(&bs3.sum, &bs3.sq, w, s1, bd, ab);
     {
         let (tm0, out1) = two_mut_w(p343, 0, 1);
         weigh_r1_w(ab, w, tm0, out1);
@@ -1210,7 +1226,7 @@ fn sgr_filter_r1_w_impl<T: Pixel, const TAIL: bool>(
     let mut d_idx = 2usize;
     for i in 0..h {
         vsum_slide1_w::<T, TAIL>(src, i + 2, i + 5, col0, ncols, bs3);
-        ab_from_vsum_w::<1>(&bs3.sum, &bs3.sq, w, s1, bd, ab);
+        ab_from_vsum_w::<1, AVX2>(&bs3.sum, &bs3.sq, w, s1, bd, ab);
         {
             let (tm_next, out_d) = two_mut_w(p343, m_idx, d_idx);
             weigh_r1_w(ab, w, tm_next, out_d);
@@ -1226,7 +1242,11 @@ fn sgr_filter_r1_w_impl<T: Pixel, const TAIL: bool>(
 
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(target_arch = "aarch64", inline(never))]
-fn sgr_filter_r1_w<T: Pixel>(
+#[cfg_attr(
+    all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
+    inline(always)
+)]
+fn sgr_filter_r1_w<T: Pixel, const AVX2: bool>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1237,7 +1257,7 @@ fn sgr_filter_r1_w<T: Pixel>(
     bd: u32,
     wts: &WideChunkWeights,
 ) {
-    sgr_filter_r1_w_impl::<T, false>(dst, dst_stride, src, w, h, ncols, s1, bd, wts);
+    sgr_filter_r1_w_impl::<T, false, AVX2>(dst, dst_stride, src, w, h, ncols, s1, bd, wts);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1254,11 +1274,17 @@ fn sgr_filter_r1_w_tail<T: Pixel>(
     bd: u32,
     wts: &WideChunkWeights,
 ) {
-    sgr_filter_r1_w_impl::<T, true>(dst, dst_stride, src, w, h, ncols, s1, bd, wts);
+    sgr_filter_r1_w_impl::<T, true, { cfg!(target_feature = "avx2") }>(
+        dst, dst_stride, src, w, h, ncols, s1, bd, wts,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sgr_filter_r2_w_impl<T: Pixel, const TAIL: bool>(
+#[cfg_attr(
+    all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
+    inline(always)
+)]
+fn sgr_filter_r2_w_impl<T: Pixel, const TAIL: bool, const AVX2: bool>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1279,7 +1305,7 @@ fn sgr_filter_r2_w_impl<T: Pixel, const TAIL: bool>(
 
     vsum_init3_w::<T, TAIL>(src, 1, 0, ncols, bs3);
     vsum_add2_w::<T, TAIL>(src, 0, 4, ncols, bs3, bs5);
-    ab_from_vsum_w::<2>(&bs5.sum, &bs5.sq, w, s0, bd, ab);
+    ab_from_vsum_w::<2, AVX2>(&bs5.sum, &bs5.sq, w, s0, bd, ab);
     weigh_row_w::<5, 6>(ab, w, &mut p0[0]);
 
     for i in 0..h {
@@ -1287,7 +1313,7 @@ fn sgr_filter_r2_w_impl<T: Pixel, const TAIL: bool>(
         if !odd {
             vsum_slide2_w::<T, TAIL>(src, i, i + 1, i + 5, i + 6, ncols, bs5);
             cur0 ^= 1;
-            ab_from_vsum_w::<2>(&bs5.sum, &bs5.sq, w, s0, bd, ab);
+            ab_from_vsum_w::<2, AVX2>(&bs5.sum, &bs5.sq, w, s0, bd, ab);
             weigh_row_w::<5, 6>(ab, w, &mut p0[cur0]);
         }
         let (prev, next) = (&p0[cur0 ^ 1], &p0[cur0]);
@@ -1305,7 +1331,11 @@ fn sgr_filter_r2_w_impl<T: Pixel, const TAIL: bool>(
 
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(target_arch = "aarch64", inline(never))]
-fn sgr_filter_r2_w<T: Pixel>(
+#[cfg_attr(
+    all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
+    inline(always)
+)]
+fn sgr_filter_r2_w<T: Pixel, const AVX2: bool>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1316,7 +1346,7 @@ fn sgr_filter_r2_w<T: Pixel>(
     bd: u32,
     wts: &WideChunkWeights,
 ) {
-    sgr_filter_r2_w_impl::<T, false>(dst, dst_stride, src, w, h, ncols, s0, bd, wts);
+    sgr_filter_r2_w_impl::<T, false, AVX2>(dst, dst_stride, src, w, h, ncols, s0, bd, wts);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1333,12 +1363,14 @@ fn sgr_filter_r2_w_tail<T: Pixel>(
     bd: u32,
     wts: &WideChunkWeights,
 ) {
-    sgr_filter_r2_w_impl::<T, true>(dst, dst_stride, src, w, h, ncols, s0, bd, wts);
+    sgr_filter_r2_w_impl::<T, true, { cfg!(target_feature = "avx2") }>(
+        dst, dst_stride, src, w, h, ncols, s0, bd, wts,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn sgr_filter_units_w<T: Pixel>(
+fn sgr_filter_units_w<T: Pixel, const AVX2: bool>(
     dst: &mut [T],
     dst_stride: usize,
     src: &[&[T]],
@@ -1379,7 +1411,7 @@ fn sgr_filter_units_w<T: Pixel>(
         (true, true) => {
             let ncols = box_cols(src, h, 0, w + 6);
             if ncols & 7 == 0 {
-                sgr_filter_both_w(dst, dst_stride, src, w, h, ncols, s0, s1, bd, &wts);
+                sgr_filter_both_w::<T, AVX2>(dst, dst_stride, src, w, h, ncols, s0, s1, bd, &wts);
             } else {
                 sgr_filter_both_w_tail(dst, dst_stride, src, w, h, ncols, s0, s1, bd, &wts);
             }
@@ -1387,7 +1419,7 @@ fn sgr_filter_units_w<T: Pixel>(
         (false, true) => {
             let ncols = box_cols(src, h, LR_BORDER - 2, w + 4);
             if ncols & 7 == 0 {
-                sgr_filter_r1_w(dst, dst_stride, src, w, h, ncols, s1, bd, &wts);
+                sgr_filter_r1_w::<T, AVX2>(dst, dst_stride, src, w, h, ncols, s1, bd, &wts);
             } else {
                 sgr_filter_r1_w_tail(dst, dst_stride, src, w, h, ncols, s1, bd, &wts);
             }
@@ -1395,7 +1427,7 @@ fn sgr_filter_units_w<T: Pixel>(
         (true, false) => {
             let ncols = box_cols(src, h, 0, w + 6);
             if ncols & 7 == 0 {
-                sgr_filter_r2_w(dst, dst_stride, src, w, h, ncols, s0, bd, &wts);
+                sgr_filter_r2_w::<T, AVX2>(dst, dst_stride, src, w, h, ncols, s0, bd, &wts);
             } else {
                 sgr_filter_r2_w_tail(dst, dst_stride, src, w, h, ncols, s0, bd, &wts);
             }
@@ -1420,7 +1452,16 @@ pub fn sgr_filter<T: Pixel>(
     xqd: [i32; 2],
     bd: u32,
 ) {
-    sgr_filter_units_w(dst, dst_stride, src, w, h, set, &[(w, xqd)], bd);
+    sgr_filter_units_w::<T, { cfg!(target_feature = "avx2") }>(
+        dst,
+        dst_stride,
+        src,
+        w,
+        h,
+        set,
+        &[(w, xqd)],
+        bd,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1443,6 +1484,111 @@ mod narrow {
     #[cfg(not(target_arch = "aarch64"))]
     type U32x4 = Simd<u32, 4>;
     type RingRow = [I16s; LR_CHUNKS];
+
+    /// Outlined row kernels used by the Wiener and self guided drivers.
+    /// Generic so that the drivers can also be compiled for AVX2 with AVX2
+    /// row kernels (see `avx2`); [`Base`] selects the kernels of this build.
+    trait RowKernels: Copy {
+        fn wiener_hpass_row<T: Pixel, const BD: u32, const TAP5: bool>(
+            self,
+            src_row: &[T],
+            w: usize,
+            hf: [i16; 4],
+            out: &mut RingRow,
+        );
+        fn wiener_vpass_row_u8<T: Pixel, const TAP5: bool>(
+            self,
+            rows: [&RingRow; 7],
+            vf32: [i16; 4],
+            out: &mut [T],
+            w: usize,
+        );
+        #[allow(clippy::too_many_arguments)]
+        fn wiener_vpass_row_10<T: Pixel, const TAP5: bool>(
+            self,
+            rows: [&RingRow; 7],
+            vf: [i16; 4],
+            rnd1_s: i32,
+            max_px_s: i16,
+            out: &mut [T],
+            w: usize,
+        );
+        fn ab_from_vsum<const BD: u32, const R: usize>(
+            self,
+            sums: &[i16],
+            sqs: &[i32],
+            w: usize,
+            s: u32,
+            ab: &mut AbRow,
+        );
+        fn sgr_finish_row<T: Pixel, const BD: u32, const P0: u8, const P1: bool>(
+            self,
+            px_row: &[T],
+            out: &mut [T],
+            rows: [&WeightedRow; 4],
+            wts: &ChunkWeights,
+        );
+    }
+
+    /// The row kernels of this build.
+    #[derive(Clone, Copy)]
+    struct Base;
+
+    impl RowKernels for Base {
+        #[inline(always)]
+        fn wiener_hpass_row<T: Pixel, const BD: u32, const TAP5: bool>(
+            self,
+            src_row: &[T],
+            w: usize,
+            hf: [i16; 4],
+            out: &mut RingRow,
+        ) {
+            wiener_hpass_row::<T, BD, TAP5>(src_row, w, hf, out)
+        }
+        #[inline(always)]
+        fn wiener_vpass_row_u8<T: Pixel, const TAP5: bool>(
+            self,
+            rows: [&RingRow; 7],
+            vf32: [i16; 4],
+            out: &mut [T],
+            w: usize,
+        ) {
+            wiener_vpass_row_u8::<T, TAP5>(rows, vf32, out, w)
+        }
+        #[inline(always)]
+        fn wiener_vpass_row_10<T: Pixel, const TAP5: bool>(
+            self,
+            rows: [&RingRow; 7],
+            vf: [i16; 4],
+            rnd1_s: i32,
+            max_px_s: i16,
+            out: &mut [T],
+            w: usize,
+        ) {
+            wiener_vpass_row_10::<T, TAP5>(rows, vf, rnd1_s, max_px_s, out, w)
+        }
+        #[inline(always)]
+        fn ab_from_vsum<const BD: u32, const R: usize>(
+            self,
+            sums: &[i16],
+            sqs: &[i32],
+            w: usize,
+            s: u32,
+            ab: &mut AbRow,
+        ) {
+            ab_from_vsum::<BD, R>(sums, sqs, w, s, ab)
+        }
+        #[inline(always)]
+        fn sgr_finish_row<T: Pixel, const BD: u32, const P0: u8, const P1: bool>(
+            self,
+            px_row: &[T],
+            out: &mut [T],
+            rows: [&WeightedRow; 4],
+            wts: &ChunkWeights,
+        ) {
+            sgr_finish_row::<T, BD, P0, P1>(px_row, out, rows, wts)
+        }
+    }
 
     /// Lane indices interleaving two `N` lane vectors.
     #[cfg(not(target_arch = "aarch64"))]
@@ -1514,19 +1660,11 @@ mod narrow {
     /// on 256-bit vectors leave the sums (they work within 128-bit lanes),
     /// and `packssdw` of the two halves restores the natural order, so the
     /// `vperm2i128` / `vpermq` fix-ups of [`madd`] + [`narrow_sat`] go away.
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        not(target_feature = "avx512bw")
-    ))]
+    #[cfg(target_arch = "x86_64")]
     const Q: [usize; N] = [0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15];
     /// In-lane interleave of two `N` lane vectors: `punpcklwd` then
     /// `punpckhwd` of every 128-bit lane.
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        not(target_feature = "avx512bw")
-    ))]
+    #[cfg(target_arch = "x86_64")]
     const INTERLEAVE_P: [usize; 2 * N] = {
         let mut t = [0; 2 * N];
         let mut i = 0;
@@ -1542,31 +1680,20 @@ mod narrow {
     /// with the result lanes in the order [`Q`] on 256-bit x86 (natural order
     /// on 128-bit SSE2, 512-bit AVX-512, and aarch64). Only combine the result
     /// with other `madd_p` results and splats, and narrow it with [`narrow_sat_p`].
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        not(target_feature = "avx512bw")
-    ))]
     #[inline(always)]
-    fn madd_p(a: I16s, b: I16s, fa: I16s, fb: I16s) -> I32s {
-        let x: Simd<i16, { 2 * N }> = simd_swizzle!(a, b, INTERLEAVE_P);
-        // `fa` and `fb` are splats, so `INTERLEAVE` and `INTERLEAVE_P` are
-        // equal, and `INTERLEAVE` lets LLVM fold the two splats into a
-        // single 32-bit pair broadcast.
-        let f: Simd<i16, { 2 * N }> = simd_swizzle!(fa, fb, INTERLEAVE);
-        let p = x.cast::<i32>() * f.cast::<i32>();
-        let even: I32s = simd_swizzle!(p, EVEN);
-        let odd: I32s = simd_swizzle!(p, ODD);
-        even + odd
-    }
-
-    #[cfg(not(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        not(target_feature = "avx512bw")
-    )))]
-    #[inline(always)]
-    fn madd_p(a: I16s, b: I16s, fa: I16s, fb: I16s) -> I32s {
+    fn madd_p<const AVX2: bool>(a: I16s, b: I16s, fa: I16s, fb: I16s) -> I32s {
+        #[cfg(target_arch = "x86_64")]
+        if AVX2 && !cfg!(target_feature = "avx512bw") {
+            let x: Simd<i16, { 2 * N }> = simd_swizzle!(a, b, INTERLEAVE_P);
+            // `fa` and `fb` are splats, so `INTERLEAVE` and `INTERLEAVE_P` are
+            // equal, and `INTERLEAVE` lets LLVM fold the two splats into a
+            // single 32-bit pair broadcast.
+            let f: Simd<i16, { 2 * N }> = simd_swizzle!(fa, fb, INTERLEAVE);
+            let p = x.cast::<i32>() * f.cast::<i32>();
+            let even: I32s = simd_swizzle!(p, EVEN);
+            let odd: I32s = simd_swizzle!(p, ODD);
+            return even + odd;
+        }
         madd(a, b, fa, fb)
     }
 
@@ -1575,18 +1702,14 @@ mod narrow {
     /// after `narrow_sat`, which keeps `narrow_sat`'s `clamp + trunc` intact
     /// for `packssdw` selection and then cancels its trailing `vpermq`.
     #[inline(always)]
-    fn narrow_sat_p(v: I32s) -> I16s {
+    fn narrow_sat_p<const AVX2: bool>(v: I32s) -> I16s {
         let n = narrow_sat(v);
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx2",
-            not(target_feature = "avx512bw")
-        ))]
-        let n = {
+        #[cfg(target_arch = "x86_64")]
+        if AVX2 && !cfg!(target_feature = "avx512bw") {
             let q = Simd::<u64, 4>::from_ne_bytes(n.to_ne_bytes());
             let q: Simd<u64, 4> = simd_swizzle!(q, [0, 2, 1, 3]);
-            I16s::from_ne_bytes(q.to_ne_bytes())
-        };
+            return I16s::from_ne_bytes(q.to_ne_bytes());
+        }
         n
     }
 
@@ -1667,8 +1790,10 @@ mod narrow {
     /// [`clip_px`] of a vector in [`madd_p`] order, giving natural order.
     #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
-    fn clip_px_p(v: I32s, max: I16s) -> I16s {
-        narrow_sat_p(v).simd_max(I16s::splat(0)).simd_min(max)
+    fn clip_px_p<const AVX2: bool>(v: I32s, max: I16s) -> I16s {
+        narrow_sat_p::<AVX2>(v)
+            .simd_max(I16s::splat(0))
+            .simd_min(max)
     }
 
     /// Loads the 7 overlapping `N`-lane windows of a short (`< N + 6`) tail
@@ -1770,13 +1895,13 @@ mod narrow {
         (a.cast::<u16>() + b.cast::<u16>()).cast::<i16>()
     }
 
-    #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
     fn pack_tap_pair8(fa: i16, fb: i16) -> Simd<i16, 8> {
         Simd::from_array([fa, fb, fa, fb, fa, fb, fa, fb])
     }
 
-    #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
     fn madd8_pair(
         a: Simd<i16, 8>,
@@ -1794,19 +1919,19 @@ mod narrow {
         )
     }
 
-    #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
     fn lo8(v: I16s) -> Simd<i16, 8> {
         simd_swizzle!(v, [0, 1, 2, 3, 4, 5, 6, 7])
     }
 
-    #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
     fn hi8(v: I16s) -> Simd<i16, 8> {
         simd_swizzle!(v, [8, 9, 10, 11, 12, 13, 14, 15])
     }
 
-    #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
     fn load_px8<T: Pixel>(src: &[T]) -> Simd<i16, 8> {
         if T::MAX_BITDEPTH == 8 {
@@ -1824,7 +1949,7 @@ mod narrow {
         }
     }
 
-    #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
     fn store_ring_slot(out_slot: &mut I16s, lo: Simd<i16, 8>, hi: Simd<i16, 8>) {
         *out_slot = simd_swizzle!(
@@ -1852,9 +1977,8 @@ mod narrow {
     /// `[-2^15, 2^15 - 1]` gives exactly the clamp bounds after `>> 3`.
     /// 8-bit rows are stored plus [`WIENER8_BIAS`] (see
     /// [`wiener_vpass_row_u8`]).
-    #[cfg_attr(target_arch = "x86_64", inline(never))]
-    #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
-    fn wiener_hpass_row<T: Pixel, const BD: u32, const TAP5: bool>(
+    #[inline(always)]
+    fn wiener_hpass_row_impl<T: Pixel, const BD: u32, const TAP5: bool, const AVX2: bool>(
         src_row: &[T],
         w: usize,
         hf: [i16; 4],
@@ -1871,8 +1995,8 @@ mod narrow {
         );
         let src_chunks = &src_row[..c_tail + 6];
         if BD == 8 {
-            #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
-            {
+            #[cfg(not(target_arch = "aarch64"))]
+            if !AVX2 {
                 let hf0 = Simd::<i16, 8>::splat(hf[0]);
                 let hf1 = Simd::<i16, 8>::splat(hf[1]);
                 let hf2 = Simd::<i16, 8>::splat(hf[2]);
@@ -1939,7 +2063,6 @@ mod narrow {
                 }
                 return;
             }
-            #[cfg(any(target_arch = "aarch64", target_feature = "avx2"))]
             {
                 let hf = hf.map(I16s::splat);
                 let bias8 = I16s::splat(4 - (1 << 14));
@@ -2018,8 +2141,8 @@ mod narrow {
         const {
             assert!(BD == 8 || BD == 10);
         }
-        #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
-        {
+        #[cfg(not(target_arch = "aarch64"))]
+        if !AVX2 {
             let fp01 = pack_tap_pair8(hf[0], hf[1]);
             let fp23 = pack_tap_pair8(hf[2], hf[3]);
             let fp12 = pack_tap_pair8(hf[1], hf[2]);
@@ -2088,8 +2211,8 @@ mod narrow {
                 );
                 store_ring_slot(&mut out[chunks], lo, hi);
             }
+            return;
         }
-        #[cfg(any(target_arch = "aarch64", target_feature = "avx2"))]
         {
             let hf = hf.map(I16s::splat);
             let rnd0 = I32s::splat(rnd0_s);
@@ -2104,19 +2227,21 @@ mod narrow {
                     #[cfg(target_arch = "aarch64")]
                     {
                         if TAP5 {
-                            rnd0 + madd_p(p1 + p5, p2 + p4, hf[1], hf[2]) + mul_wide(p3, hf[3])
+                            rnd0 + madd_p::<AVX2>(p1 + p5, p2 + p4, hf[1], hf[2])
+                                + mul_wide(p3, hf[3])
                         } else {
-                            rnd0 + madd_p(p0 + p6, p1 + p5, hf[0], hf[1])
-                                + madd_p(p2 + p4, p3, hf[2], hf[3])
+                            rnd0 + madd_p::<AVX2>(p0 + p6, p1 + p5, hf[0], hf[1])
+                                + madd_p::<AVX2>(p2 + p4, p3, hf[2], hf[3])
                         }
                     }
                     #[cfg(not(target_arch = "aarch64"))]
                     {
                         if TAP5 {
-                            madd_p(p1 + p5, p2 + p4, hf[1], hf[2]) + madd_p(p3, four, hf[3], rnd0_q)
+                            madd_p::<AVX2>(p1 + p5, p2 + p4, hf[1], hf[2])
+                                + madd_p::<AVX2>(p3, four, hf[3], rnd0_q)
                         } else {
-                            madd_p(p0 + p6, p1 + p5, hf[0], hf[1])
-                                + madd_p(p2 + p4, p3, hf[2], hf[3])
+                            madd_p::<AVX2>(p0 + p6, p1 + p5, hf[0], hf[1])
+                                + madd_p::<AVX2>(p2 + p4, p3, hf[2], hf[3])
                                 + rnd0
                         }
                     }
@@ -2136,14 +2261,26 @@ mod narrow {
                 let (p0, p6) =
                     if TAP5 { (p1, p5) } else { (load_px(&win[0..]), load_px(&win[6..])) };
                 let s = hsum(p0, p1, p2, p3, p4, p5, p6);
-                *out_slot = narrow_sat_p(s >> (ROUND0 as i32 - 1)) >> 1;
+                *out_slot = narrow_sat_p::<AVX2>(s >> (ROUND0 as i32 - 1)) >> 1;
             }
             if c_tail < w && chunks < LR_CHUNKS {
                 let [p0, p1, p2, p3, p4, p5, p6] = load_wiener_tail(&src_row[c_tail..]);
                 let s = hsum(p0, p1, p2, p3, p4, p5, p6);
-                out[chunks] = narrow_sat_p(s >> (ROUND0 as i32 - 1)) >> 1;
+                out[chunks] = narrow_sat_p::<AVX2>(s >> (ROUND0 as i32 - 1)) >> 1;
             }
         }
+    }
+
+    /// [`wiener_hpass_row_impl`] outlined (see [`RowKernels`]).
+    #[cfg_attr(target_arch = "x86_64", inline(never))]
+    #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
+    fn wiener_hpass_row<T: Pixel, const BD: u32, const TAP5: bool>(
+        src_row: &[T],
+        w: usize,
+        hf: [i16; 4],
+        out: &mut RingRow,
+    ) {
+        wiener_hpass_row_impl::<T, BD, TAP5, { cfg!(target_feature = "avx2") }>(src_row, w, hf, out)
     }
 
     /// Bias added to the 8-bit horizontal pass outputs: the midpoint
@@ -2170,7 +2307,7 @@ mod narrow {
     }
 
     /// `[a, b]` concatenation of two 16 lane vectors.
-    #[cfg(all(not(target_arch = "aarch64"), target_feature = "avx2"))]
+    #[cfg(not(target_arch = "aarch64"))]
     const CONCAT32: [usize; 32] = {
         let mut t = [0; 32];
         let mut i = 0;
@@ -2182,7 +2319,7 @@ mod narrow {
     };
 
     /// Stores 32 pixels `v` (`u8` lanes) to `dst[..32]`.
-    #[cfg(all(not(target_arch = "aarch64"), target_feature = "avx2"))]
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
     fn store_px32<T: Pixel>(dst: &mut [T], v: Simd<u8, 32>) {
         for (d, s) in dst[..32].iter_mut().zip(v.to_array()) {
@@ -2196,9 +2333,8 @@ mod narrow {
     /// `2^16` times the spec sum before `Round2(., 11)`, so the pixel is
     /// `clamp(sum >> 16, 0, 255)` (dav1d's `packuswb` / `psrlw` layout; here
     /// `psrad` + `packssdw` + `packuswb`).
-    #[cfg_attr(target_arch = "x86_64", inline(never))]
-    #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
-    fn wiener_vpass_row_u8<T: Pixel, const TAP5: bool>(
+    #[inline(always)]
+    fn wiener_vpass_row_u8_impl<T: Pixel, const TAP5: bool, const AVX2: bool>(
         rows: [&RingRow; 7],
         vf32: [i16; 4],
         out: &mut [T],
@@ -2223,10 +2359,10 @@ mod narrow {
                         v6: I16s|
              -> Simd<u8, N> {
                 let s = if TAP5 {
-                    madd_p(v1 + v5, v2 + v4, vf32[1], vf32[2]) + mul_wide(v3, vf32[3])
+                    madd_p::<AVX2>(v1 + v5, v2 + v4, vf32[1], vf32[2]) + mul_wide(v3, vf32[3])
                 } else {
-                    madd_p(v0 + v6, v1 + v5, vf32[0], vf32[1])
-                        + madd_p(v2 + v4, v3, vf32[2], vf32[3])
+                    madd_p::<AVX2>(v0 + v6, v1 + v5, vf32[0], vf32[1])
+                        + madd_p::<AVX2>(v2 + v4, v3, vf32[2], vf32[3])
                 };
                 // `s >> 16` is bounded in `[-926, 925]`, strictly inside `i16`.
                 (s >> 16)
@@ -2268,8 +2404,8 @@ mod narrow {
                 store_px16_u8_tail(&mut out[c..w], u);
             }
         }
-        #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
-        {
+        #[cfg(not(target_arch = "aarch64"))]
+        if !AVX2 {
             let chunks = (w / N).min(LR_CHUNKS);
             let fp12 = pack_tap_pair8(vf32[1], vf32[2]);
             let fp30 = pack_tap_pair8(vf32[3], vf32[0]);
@@ -2360,22 +2496,20 @@ mod narrow {
                 );
                 store_px16_u8_tail(&mut out[c..w], u);
             }
-        }
-        #[cfg(all(not(target_arch = "aarch64"), target_feature = "avx2"))]
-        {
+        } else {
             let vf32 = vf32.map(I16s::splat);
             // `sum >> 16` of chunk `k` as `i16` lanes (natural order).
             let px = |k: usize| -> I16s {
                 let s = if TAP5 {
                     // The 5-tap filter has `vf32[0] == 0` (a runtime value, so that
                     // LLVM keeps a plain `pmaddwd` instead of a widening multiply).
-                    madd_p(r1[k] + r5[k], r2[k] + r4[k], vf32[1], vf32[2])
-                        + madd_p(r3[k], r3[k], vf32[3], vf32[0])
+                    madd_p::<AVX2>(r1[k] + r5[k], r2[k] + r4[k], vf32[1], vf32[2])
+                        + madd_p::<AVX2>(r3[k], r3[k], vf32[3], vf32[0])
                 } else {
-                    madd_p(r0[k] + r6[k], r1[k] + r5[k], vf32[0], vf32[1])
-                        + madd_p(r2[k] + r4[k], r3[k], vf32[2], vf32[3])
+                    madd_p::<AVX2>(r0[k] + r6[k], r1[k] + r5[k], vf32[0], vf32[1])
+                        + madd_p::<AVX2>(r2[k] + r4[k], r3[k], vf32[2], vf32[3])
                 };
-                narrow_sat_p(s >> 16)
+                narrow_sat_p::<AVX2>(s >> 16)
             };
             let zero = I16s::splat(0);
             let to_u8 = |a: I16s, b: I16s| -> Simd<u8, 32> {
@@ -2395,8 +2529,20 @@ mod narrow {
         }
     }
 
+    /// [`wiener_vpass_row_u8_impl`] outlined (see [`RowKernels`]).
+    #[cfg_attr(target_arch = "x86_64", inline(never))]
+    #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
+    fn wiener_vpass_row_u8<T: Pixel, const TAP5: bool>(
+        rows: [&RingRow; 7],
+        vf32: [i16; 4],
+        out: &mut [T],
+        w: usize,
+    ) {
+        wiener_vpass_row_u8_impl::<T, TAP5, { cfg!(target_feature = "avx2") }>(rows, vf32, out, w)
+    }
+
     /// Like [`store_px32`], for a tail slice `dst` shorter than 32.
-    #[cfg(all(not(target_arch = "aarch64"), target_feature = "avx2"))]
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(never)]
     fn store_px32_tail<T: Pixel>(dst: &mut [T], v: Simd<u8, 32>) {
         for (d, &s) in dst.iter_mut().zip(v.as_array()) {
@@ -2405,9 +2551,8 @@ mod narrow {
     }
 
     /// Vertical pass of the 10-bit Wiener filter for one output row `out` (`w` pixels).
-    #[cfg_attr(target_arch = "x86_64", inline(never))]
-    #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
-    fn wiener_vpass_row_10<T: Pixel, const TAP5: bool>(
+    #[inline(always)]
+    fn wiener_vpass_row_10_impl<T: Pixel, const TAP5: bool, const AVX2: bool>(
         rows: [&RingRow; 7],
         vf: [i16; 4],
         rnd1_s: i32,
@@ -2431,11 +2576,13 @@ mod narrow {
             let eval =
                 |v0: I16s, v1: I16s, v2: I16s, v3: I16s, v4: I16s, v5: I16s, v6: I16s| -> I16s {
                     let s = if TAP5 {
-                        mid_bias + madd_p(v1 + v5, v2 + v4, vf[1], vf[2]) + mul_wide(v3, vf[3])
+                        mid_bias
+                            + madd_p::<AVX2>(v1 + v5, v2 + v4, vf[1], vf[2])
+                            + mul_wide(v3, vf[3])
                     } else {
                         mid_bias
-                            + madd_p(v0 + v6, v1 + v5, vf[0], vf[1])
-                            + madd_p(v2 + v4, v3, vf[2], vf[3])
+                            + madd_p::<AVX2>(v0 + v6, v1 + v5, vf[0], vf[1])
+                            + madd_p::<AVX2>(v2 + v4, v3, vf[2], vf[3])
                     };
                     ((s + rnd_11) >> ROUND1 as i32)
                         .cast::<i16>()
@@ -2476,8 +2623,8 @@ mod narrow {
                 store_px_tail(&mut out[c..w], v);
             }
         }
-        #[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
-        {
+        #[cfg(not(target_arch = "aarch64"))]
+        if !AVX2 {
             let fp12 = pack_tap_pair8(vf[1], vf[2]);
             let fp3r = pack_tap_pair8(vf[3], (rnd1_s / 256) as i16);
             let fp01 = pack_tap_pair8(vf[0], vf[1]);
@@ -2566,9 +2713,7 @@ mod narrow {
                 );
                 store_px_tail(&mut out[c..w], v);
             }
-        }
-        #[cfg(all(not(target_arch = "aarch64"), target_feature = "avx2"))]
-        {
+        } else {
             let vf = vf.map(I16s::splat);
             let k256 = I16s::splat(256);
             let rnd1_q = I16s::splat((rnd1_s / 256) as i16);
@@ -2577,37 +2722,24 @@ mod narrow {
             let eval =
                 |v0: I16s, v1: I16s, v2: I16s, v3: I16s, v4: I16s, v5: I16s, v6: I16s| -> I16s {
                     let s = if TAP5 {
-                        madd_p(v1 + v5, v2 + v4, vf[1], vf[2]) + madd_p(v3, k256, vf[3], rnd1_q)
+                        madd_p::<AVX2>(v1 + v5, v2 + v4, vf[1], vf[2])
+                            + madd_p::<AVX2>(v3, k256, vf[3], rnd1_q)
                     } else {
-                        madd_p(v0 + v6, v1 + v5, vf[0], vf[1])
-                            + madd_p(v2 + v4, v3, vf[2], vf[3])
+                        madd_p::<AVX2>(v0 + v6, v1 + v5, vf[0], vf[1])
+                            + madd_p::<AVX2>(v2 + v4, v3, vf[2], vf[3])
                             + rnd1
                     };
-                    clip_px_p(s >> ROUND1 as i32, max_px)
+                    clip_px_p::<AVX2>(s >> ROUND1 as i32, max_px)
                 };
+            // Indexed loop avoids a 7-way `Zip::next` call that LLVM does not
+            // inline across the `#[target_feature(enable = "avx2")]` boundary.
             if TAP5 {
-                for (((((&v1, &v2), &v3), &v4), &v5), o) in r1[..chunks]
-                    .iter()
-                    .zip(&r2[..chunks])
-                    .zip(&r3[..chunks])
-                    .zip(&r4[..chunks])
-                    .zip(&r5[..chunks])
-                    .zip(out[..chunks * N].chunks_exact_mut(N))
-                {
-                    store_px(o, eval(v1, v1, v2, v3, v4, v5, v5));
+                for (k, o) in out[..chunks * N].chunks_exact_mut(N).enumerate() {
+                    store_px(o, eval(r1[k], r1[k], r2[k], r3[k], r4[k], r5[k], r5[k]));
                 }
             } else {
-                for (((((((&v0, &v1), &v2), &v3), &v4), &v5), &v6), o) in r0[..chunks]
-                    .iter()
-                    .zip(&r1[..chunks])
-                    .zip(&r2[..chunks])
-                    .zip(&r3[..chunks])
-                    .zip(&r4[..chunks])
-                    .zip(&r5[..chunks])
-                    .zip(&r6[..chunks])
-                    .zip(out[..chunks * N].chunks_exact_mut(N))
-                {
-                    store_px(o, eval(v0, v1, v2, v3, v4, v5, v6));
+                for (k, o) in out[..chunks * N].chunks_exact_mut(N).enumerate() {
+                    store_px(o, eval(r0[k], r1[k], r2[k], r3[k], r4[k], r5[k], r6[k]));
                 }
             }
             let c = chunks * N;
@@ -2619,6 +2751,22 @@ mod narrow {
                 store_px_tail(&mut out[c..w], v);
             }
         }
+    }
+
+    /// [`wiener_vpass_row_10_impl`] outlined (see [`RowKernels`]).
+    #[cfg_attr(target_arch = "x86_64", inline(never))]
+    #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
+    fn wiener_vpass_row_10<T: Pixel, const TAP5: bool>(
+        rows: [&RingRow; 7],
+        vf: [i16; 4],
+        rnd1_s: i32,
+        max_px_s: i16,
+        out: &mut [T],
+        w: usize,
+    ) {
+        wiener_vpass_row_10_impl::<T, TAP5, { cfg!(target_feature = "avx2") }>(
+            rows, vf, rnd1_s, max_px_s, out, w,
+        )
     }
 
     /// Wiener filter for 8 and 10-bit, same contract as
@@ -2641,6 +2789,21 @@ mod narrow {
         w: usize,
         h: usize,
         coeffs: &[[i32; 3]; 2],
+    ) {
+        wiener_filter_k::<T, BD, _>(dst, dst_stride, src, w, h, coeffs, Base)
+    }
+
+    /// [`wiener_filter`] with the row kernels `k`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn wiener_filter_k<T: Pixel, const BD: u32, K: RowKernels>(
+        dst: &mut [T],
+        dst_stride: usize,
+        src: &[&[T]],
+        w: usize,
+        h: usize,
+        coeffs: &[[i32; 3]; 2],
+        k: K,
     ) {
         check_rect(w, h);
         const { assert!(BD == 8 || BD == 10) };
@@ -2688,7 +2851,7 @@ mod narrow {
         // 5-tap vertical fast path (all chroma Wiener filters and many luma units
         // have coeffs[0][0] == 0): only h + 4 rows of the horizontal pass are needed.
         #[inline(always)]
-        fn run_v5<T: Pixel, const BD: u32, const H5: bool>(
+        fn run_v5<T: Pixel, const BD: u32, const H5: bool, K: RowKernels>(
             dst: &mut [T],
             dst_stride: usize,
             src: &[&[T]],
@@ -2701,12 +2864,18 @@ mod narrow {
             rnd1_s: i32,
             max_px_s: i16,
             ring: &mut [RingRow; 8],
+            k: K,
         ) {
             for r in 1..5 {
-                wiener_hpass_row::<T, BD, H5>(&src[r][..swidth], w, hf, &mut ring[r & 7]);
+                k.wiener_hpass_row::<T, BD, H5>(&src[r][..swidth], w, hf, &mut ring[r & 7]);
             }
             for r in 0..h {
-                wiener_hpass_row::<T, BD, H5>(&src[r + 5][..swidth], w, hf, &mut ring[(r + 5) & 7]);
+                k.wiener_hpass_row::<T, BD, H5>(
+                    &src[r + 5][..swidth],
+                    w,
+                    hf,
+                    &mut ring[(r + 5) & 7],
+                );
                 let r1 = &ring[(r + 1) & 7];
                 let r2 = &ring[(r + 2) & 7];
                 let r3 = &ring[(r + 3) & 7];
@@ -2714,9 +2883,9 @@ mod narrow {
                 let r5 = &ring[(r + 5) & 7];
                 let out = &mut dst[r * dst_stride..r * dst_stride + w];
                 if BD == 8 {
-                    wiener_vpass_row_u8::<T, true>([r1, r1, r2, r3, r4, r5, r5], vf32, out, w);
+                    k.wiener_vpass_row_u8::<T, true>([r1, r1, r2, r3, r4, r5, r5], vf32, out, w);
                 } else {
-                    wiener_vpass_row_10::<T, true>(
+                    k.wiener_vpass_row_10::<T, true>(
                         [r1, r1, r2, r3, r4, r5, r5],
                         vf,
                         rnd1_s,
@@ -2729,7 +2898,7 @@ mod narrow {
         }
 
         #[inline(always)]
-        fn run_v7<T: Pixel, const BD: u32, const H5: bool>(
+        fn run_v7<T: Pixel, const BD: u32, const H5: bool, K: RowKernels>(
             dst: &mut [T],
             dst_stride: usize,
             src: &[&[T]],
@@ -2742,19 +2911,25 @@ mod narrow {
             rnd1_s: i32,
             max_px_s: i16,
             ring: &mut [RingRow; 8],
+            k: K,
         ) {
             for (r, slot) in ring.iter_mut().enumerate().take(6) {
-                wiener_hpass_row::<T, BD, H5>(&src[r][..swidth], w, hf, slot);
+                k.wiener_hpass_row::<T, BD, H5>(&src[r][..swidth], w, hf, slot);
             }
             for r in 0..h {
-                wiener_hpass_row::<T, BD, H5>(&src[r + 6][..swidth], w, hf, &mut ring[(r + 6) & 7]);
+                k.wiener_hpass_row::<T, BD, H5>(
+                    &src[r + 6][..swidth],
+                    w,
+                    hf,
+                    &mut ring[(r + 6) & 7],
+                );
                 let [r0, r1, r2, r3, r4, r5, r6]: [&RingRow; 7] =
                     std::array::from_fn(|t| &ring[(r + t) & 7]);
                 let out = &mut dst[r * dst_stride..r * dst_stride + w];
                 if BD == 8 {
-                    wiener_vpass_row_u8::<T, false>([r0, r1, r2, r3, r4, r5, r6], vf32, out, w);
+                    k.wiener_vpass_row_u8::<T, false>([r0, r1, r2, r3, r4, r5, r6], vf32, out, w);
                 } else {
-                    wiener_vpass_row_10::<T, false>(
+                    k.wiener_vpass_row_10::<T, false>(
                         [r0, r1, r2, r3, r4, r5, r6],
                         vf,
                         rnd1_s,
@@ -2767,17 +2942,17 @@ mod narrow {
         }
 
         match (coeffs[0][0] == 0, h5) {
-            (true, true) => run_v5::<T, BD, true>(
-                dst, dst_stride, src, w, h, swidth, hf, vf, vf32, rnd1_s, max_px_s, ring,
+            (true, true) => run_v5::<T, BD, true, _>(
+                dst, dst_stride, src, w, h, swidth, hf, vf, vf32, rnd1_s, max_px_s, ring, k,
             ),
-            (true, false) => run_v5::<T, BD, false>(
-                dst, dst_stride, src, w, h, swidth, hf, vf, vf32, rnd1_s, max_px_s, ring,
+            (true, false) => run_v5::<T, BD, false, _>(
+                dst, dst_stride, src, w, h, swidth, hf, vf, vf32, rnd1_s, max_px_s, ring, k,
             ),
-            (false, true) => run_v7::<T, BD, true>(
-                dst, dst_stride, src, w, h, swidth, hf, vf, vf32, rnd1_s, max_px_s, ring,
+            (false, true) => run_v7::<T, BD, true, _>(
+                dst, dst_stride, src, w, h, swidth, hf, vf, vf32, rnd1_s, max_px_s, ring, k,
             ),
-            (false, false) => run_v7::<T, BD, false>(
-                dst, dst_stride, src, w, h, swidth, hf, vf, vf32, rnd1_s, max_px_s, ring,
+            (false, false) => run_v7::<T, BD, false, _>(
+                dst, dst_stride, src, w, h, swidth, hf, vf, vf32, rnd1_s, max_px_s, ring, k,
             ),
         }
     }
@@ -3447,8 +3622,8 @@ mod narrow {
     ///
     /// Storing `x = 256 - a2` instead of `a2` lets [`box_out`] compute `f - u`
     /// (`u = px << 4`) directly as `Round2(b - x * px, shift)`.
-    #[inline(never)]
-    fn ab_from_vsum<const BD: u32, const R: usize>(
+    #[inline(always)]
+    fn ab_from_vsum_impl<const BD: u32, const R: usize, const AVX2: bool>(
         sums: &[i16],
         sqs: &[i32],
         w: usize,
@@ -3459,9 +3634,9 @@ mod narrow {
         assert!(w <= LR_MAX_W && sums.len() >= SUM_LEN - 1 && sqs.len() >= SUM_LEN - 1);
         let sums = &sums[..SUM_LEN - 1];
         let sqs = &sqs[..SUM_LEN - 1];
-        let xc = XFromP::new(s);
         #[cfg(target_arch = "aarch64")]
         {
+            let xc = XFromP::new(s);
             let steps = (w + 2).div_ceil(N);
             assert!(steps * N <= AB_LEN);
             let sums = &sums[..steps * N + 4];
@@ -3526,6 +3701,40 @@ mod narrow {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
+            #[cfg(any(
+                all(target_arch = "x86_64", target_feature = "sse4.1"),
+                all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
+            ))]
+            enum XCalc {
+                Avx2 {
+                    pmax: I32s,
+                    sv: I32s,
+                    pmax4: I32x4,
+                    sv4: I32x4,
+                },
+                Fallback(XFromP),
+            }
+            #[cfg(any(
+                all(target_arch = "x86_64", target_feature = "sse4.1"),
+                all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
+            ))]
+            let xc = if AVX2 {
+                let pmax = ((255u32 << SGRPROJ_MTABLE_BITS) - (1 << (SGRPROJ_MTABLE_BITS - 1)))
+                    .div_ceil(s) as i32;
+                XCalc::Avx2 {
+                    pmax: I32s::splat(pmax),
+                    sv: I32s::splat(s as i32),
+                    pmax4: I32x4::splat(pmax),
+                    sv4: I32x4::splat(s as i32),
+                }
+            } else {
+                XCalc::Fallback(XFromP::new(s))
+            };
+            #[cfg(not(any(
+                all(target_arch = "x86_64", target_feature = "sse4.1"),
+                all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
+            )))]
+            let xc = XFromP::new(s);
             let d = 2 * R + 1;
             let mut j = 0;
             while j + 4 < w + 2 {
@@ -3551,7 +3760,7 @@ mod narrow {
                     mul_const::<9>(a)
                 } else if BD == 8 {
                     mul_const::<25>(a)
-                } else if cfg!(all(target_arch = "x86_64", target_feature = "sse4.1")) {
+                } else if AVX2 || cfg!(all(target_arch = "x86_64", target_feature = "sse4.1")) {
                     a * I32s::splat(25)
                 } else {
                     // `16 * a = (asum + 8) & !15`; keeping `16 * a` as a bitwise mask
@@ -3560,7 +3769,25 @@ mod narrow {
                     ((asum + I32s::splat(8)) & I32s::splat(-16)) + mul_const::<9>(a)
                 };
                 let p = an - mul_wide(dd, dd);
-                let x = xc.x::<BD>(p);
+                let x = {
+                    #[cfg(any(
+                        all(target_arch = "x86_64", target_feature = "sse4.1"),
+                        all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
+                    ))]
+                    match xc {
+                        XCalc::Avx2 { pmax, sv, .. } => {
+                            narrow_sat(x_from_p_nr::<BD, N>(p, pmax, sv))
+                        }
+                        XCalc::Fallback(xc) => xc.x::<BD>(p),
+                    }
+                    #[cfg(not(any(
+                        all(target_arch = "x86_64", target_feature = "sse4.1"),
+                        all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
+                    )))]
+                    {
+                        xc.x::<BD>(p)
+                    }
+                };
                 let b2 = if R == 2 {
                     const { assert!(one_over_n(2) == 41 * 4) };
                     const SH: i32 = SGRPROJ_RECIP_BITS as i32 - 2;
@@ -3599,13 +3826,31 @@ mod narrow {
                     mul_const4::<9>(a)
                 } else if BD == 8 {
                     mul_const4::<25>(a)
-                } else if cfg!(all(target_arch = "x86_64", target_feature = "sse4.1")) {
+                } else if AVX2 || cfg!(all(target_arch = "x86_64", target_feature = "sse4.1")) {
                     a * I32x4::splat(25)
                 } else {
                     ((asum + I32x4::splat(8)) & I32x4::splat(-16)) + mul_const4::<9>(a)
                 };
                 let p = an - dd.cast::<i32>() * dd.cast::<i32>();
-                let x = xc.x4::<BD>(p);
+                let x = {
+                    #[cfg(any(
+                        all(target_arch = "x86_64", target_feature = "sse4.1"),
+                        all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
+                    ))]
+                    match xc {
+                        XCalc::Avx2 { pmax4, sv4, .. } => {
+                            narrow_sat4(x_from_p_nr::<BD, 4>(p, pmax4, sv4))
+                        }
+                        XCalc::Fallback(xc) => xc.x4::<BD>(p),
+                    }
+                    #[cfg(not(any(
+                        all(target_arch = "x86_64", target_feature = "sse4.1"),
+                        all(feature = "native_av1_simd_tokens", target_arch = "x86_64")
+                    )))]
+                    {
+                        xc.x4::<BD>(p)
+                    }
+                };
                 let b2 = if R == 2 {
                     const SH: i32 = SGRPROJ_RECIP_BITS as i32 - 2;
                     ((x * I16x4::splat(41)).cast::<i32>() * bsum.cast::<i32>()
@@ -3621,6 +3866,18 @@ mod narrow {
                 b2.copy_to_slice(&mut ab.b[j..j + 4]);
             }
         }
+    }
+
+    /// [`ab_from_vsum_impl`] outlined (see [`RowKernels`]).
+    #[inline(never)]
+    fn ab_from_vsum<const BD: u32, const R: usize>(
+        sums: &[i16],
+        sqs: &[i32],
+        w: usize,
+        s: u32,
+        ab: &mut AbRow,
+    ) {
+        ab_from_vsum_impl::<BD, R, { cfg!(target_feature = "avx2") }>(sums, sqs, w, s, ab)
     }
 
     /// Weights the raw `A`/`B` row in `ab` horizontally (see [`WeightedRow`])
@@ -3790,8 +4047,14 @@ mod narrow {
     /// not read). Const parameters keep each loop body in one basic block so
     /// widening multiplies select cleanly, and outlining gives the
     /// projection loop dedicated registers without spills.
-    #[inline(never)]
-    fn sgr_finish_row<T: Pixel, const BD: u32, const P0: u8, const P1: bool>(
+    #[inline(always)]
+    fn sgr_finish_row_impl<
+        T: Pixel,
+        const BD: u32,
+        const P0: u8,
+        const P1: bool,
+        const AVX2: bool,
+    >(
         px_row: &[T],
         out: &mut [T],
         rows: [&WeightedRow; 4],
@@ -3857,9 +4120,9 @@ mod narrow {
             let v = {
                 let (w0, w2) = (I16s::splat(wts.w0[k]), I16s::splat(wts.w2[k]));
                 match (P0 != 0, P1) {
-                    (true, true) => madd_p(f0, f1, w0, w2) + rnd,
-                    (true, false) => madd_p(f0, rnd16, w0, one),
-                    _ => madd_p(f1, rnd16, w2, one),
+                    (true, true) => madd_p::<AVX2>(f0, f1, w0, w2) + rnd,
+                    (true, false) => madd_p::<AVX2>(f0, rnd16, w0, one),
+                    _ => madd_p::<AVX2>(f1, rnd16, w2, one),
                 }
             };
             // With w0 in [-96, 31], w2 in [-62, 256], and f0, f1 in [-16368, 16384],
@@ -3867,7 +4130,7 @@ mod narrow {
             #[cfg(target_arch = "aarch64")]
             let delta = (v >> shift as i32).cast::<i16>();
             #[cfg(not(target_arch = "aarch64"))]
-            let delta = narrow_sat_p(v >> shift as i32);
+            let delta = narrow_sat_p::<AVX2>(v >> shift as i32);
             px + delta
         };
         let chunks = (w / N).min(LR_CHUNKS);
@@ -3912,8 +4175,25 @@ mod narrow {
         }
     }
 
+    /// [`sgr_finish_row_impl`] outlined (see [`RowKernels`]).
+    #[inline(never)]
+    fn sgr_finish_row<T: Pixel, const BD: u32, const P0: u8, const P1: bool>(
+        px_row: &[T],
+        out: &mut [T],
+        rows: [&WeightedRow; 4],
+        wts: &ChunkWeights,
+    ) {
+        sgr_finish_row_impl::<T, BD, P0, P1, { cfg!(target_feature = "avx2") }>(
+            px_row, out, rows, wts,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn sgr_filter_both_impl<T: Pixel, const BD: u32, const TAIL: bool>(
+    #[cfg_attr(
+        all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
+        inline(always)
+    )]
+    fn sgr_filter_both_impl<T: Pixel, const BD: u32, const TAIL: bool, K: RowKernels>(
         dst: &mut [T],
         dst_stride: usize,
         src: &[&[T]],
@@ -3923,6 +4203,7 @@ mod narrow {
         s0: u32,
         s1: u32,
         wts: &ChunkWeights,
+        k: K,
     ) {
         assert!(w <= LR_MAX_W);
         let mut scratch = ScratchGuard::take();
@@ -3938,15 +4219,15 @@ mod narrow {
 
         // Row -1: r1 uses padded rows 1..=3, r2 uses padded rows 0..=4.
         vsum_init3::<T, TAIL>(src, 1, 0, ncols, bs3);
-        ab_from_vsum::<BD, 1>(&bs3.sum[1..], &bs3.sq[1..], w, s1, ab);
+        k.ab_from_vsum::<BD, 1>(&bs3.sum[1..], &bs3.sq[1..], w, s1, ab);
         weigh_row::<3, 4>(ab, w, &mut p343[0]);
         vsum_add2::<T, TAIL>(src, 0, 4, ncols, bs3, bs5);
-        ab_from_vsum::<BD, 2>(&bs5.sum, &bs5.sq, w, s0, ab);
+        k.ab_from_vsum::<BD, 2>(&bs5.sum, &bs5.sq, w, s0, ab);
         weigh_row::<5, 6>(ab, w, &mut p0[0]);
 
         // Row 0: r1 slides from padded rows 1..=3 to 2..=4.
         vsum_slide1::<T, TAIL>(src, 1, 4, 0, ncols, bs3);
-        ab_from_vsum::<BD, 1>(&bs3.sum[1..], &bs3.sq[1..], w, s1, ab);
+        k.ab_from_vsum::<BD, 1>(&bs3.sum[1..], &bs3.sq[1..], w, s1, ab);
         {
             let (tm0, out1) = two_mut(p343, 0, 1);
             weigh_r1(ab, w, tm0, out1);
@@ -3961,13 +4242,13 @@ mod narrow {
                 // Row i + 1 (odd): r2 uses padded rows i+2..=i+6, r1 slides to i+3..=i+5.
                 vsum_slide1_and_5::<T, TAIL>(src, i + 2, i + 5, i + 6, ncols, bs3, bs5);
                 cur0 ^= 1;
-                ab_from_vsum::<BD, 2>(&bs5.sum, &bs5.sq, w, s0, ab);
+                k.ab_from_vsum::<BD, 2>(&bs5.sum, &bs5.sq, w, s0, ab);
                 weigh_row::<5, 6>(ab, w, &mut p0[cur0]);
             } else {
                 // Row i + 1 (even): r1 slides from padded rows i+2..=i+4 to i+3..=i+5.
                 vsum_slide1::<T, TAIL>(src, i + 2, i + 5, 0, ncols, bs3);
             }
-            ab_from_vsum::<BD, 1>(&bs3.sum[1..], &bs3.sq[1..], w, s1, ab);
+            k.ab_from_vsum::<BD, 1>(&bs3.sum[1..], &bs3.sq[1..], w, s1, ab);
             {
                 let (tm_next, out_d) = two_mut(p343, m_idx, d_idx);
                 weigh_r1(ab, w, tm_next, out_d);
@@ -3981,16 +4262,20 @@ mod narrow {
             let out = &mut dst[i * dst_stride..i * dst_stride + w];
             let rows = [prev, next, tm, d];
             if odd {
-                sgr_finish_row::<T, BD, 1, true>(px_row, out, rows, wts);
+                k.sgr_finish_row::<T, BD, 1, true>(px_row, out, rows, wts);
             } else {
-                sgr_finish_row::<T, BD, 2, true>(px_row, out, rows, wts);
+                k.sgr_finish_row::<T, BD, 2, true>(px_row, out, rows, wts);
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(target_arch = "aarch64", inline(never))]
-    fn sgr_filter_both<T: Pixel, const BD: u32>(
+    #[cfg_attr(
+        all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
+        inline(always)
+    )]
+    fn sgr_filter_both<T: Pixel, const BD: u32, K: RowKernels>(
         dst: &mut [T],
         dst_stride: usize,
         src: &[&[T]],
@@ -4000,14 +4285,15 @@ mod narrow {
         s0: u32,
         s1: u32,
         wts: &ChunkWeights,
+        k: K,
     ) {
-        sgr_filter_both_impl::<T, BD, false>(dst, dst_stride, src, w, h, ncols, s0, s1, wts);
+        sgr_filter_both_impl::<T, BD, false, K>(dst, dst_stride, src, w, h, ncols, s0, s1, wts, k);
     }
 
     #[allow(clippy::too_many_arguments)]
     #[cold]
     #[inline(never)]
-    fn sgr_filter_both_tail<T: Pixel, const BD: u32>(
+    fn sgr_filter_both_tail<T: Pixel, const BD: u32, K: RowKernels>(
         dst: &mut [T],
         dst_stride: usize,
         src: &[&[T]],
@@ -4017,12 +4303,17 @@ mod narrow {
         s0: u32,
         s1: u32,
         wts: &ChunkWeights,
+        k: K,
     ) {
-        sgr_filter_both_impl::<T, BD, true>(dst, dst_stride, src, w, h, ncols, s0, s1, wts);
+        sgr_filter_both_impl::<T, BD, true, K>(dst, dst_stride, src, w, h, ncols, s0, s1, wts, k);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn sgr_filter_r1_impl<T: Pixel, const BD: u32, const TAIL: bool>(
+    #[cfg_attr(
+        all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
+        inline(always)
+    )]
+    fn sgr_filter_r1_impl<T: Pixel, const BD: u32, const TAIL: bool, K: RowKernels>(
         dst: &mut [T],
         dst_stride: usize,
         src: &[&[T]],
@@ -4031,6 +4322,7 @@ mod narrow {
         ncols: usize,
         s1: u32,
         wts: &ChunkWeights,
+        k: K,
     ) {
         assert!(w <= LR_MAX_W);
         let col0 = LR_BORDER - 2;
@@ -4038,11 +4330,11 @@ mod narrow {
         let Scratch { p343, bs3, ab, .. } = &mut *scratch;
 
         vsum_init3::<T, TAIL>(src, 1, col0, ncols, bs3);
-        ab_from_vsum::<BD, 1>(&bs3.sum, &bs3.sq, w, s1, ab);
+        k.ab_from_vsum::<BD, 1>(&bs3.sum, &bs3.sq, w, s1, ab);
         weigh_row::<3, 4>(ab, w, &mut p343[0]);
 
         vsum_slide1::<T, TAIL>(src, 1, 4, col0, ncols, bs3);
-        ab_from_vsum::<BD, 1>(&bs3.sum, &bs3.sq, w, s1, ab);
+        k.ab_from_vsum::<BD, 1>(&bs3.sum, &bs3.sq, w, s1, ab);
         {
             let (tm0, out1) = two_mut(p343, 0, 1);
             weigh_r1(ab, w, tm0, out1);
@@ -4053,7 +4345,7 @@ mod narrow {
         let mut d_idx = 2usize;
         for i in 0..h {
             vsum_slide1::<T, TAIL>(src, i + 2, i + 5, col0, ncols, bs3);
-            ab_from_vsum::<BD, 1>(&bs3.sum, &bs3.sq, w, s1, ab);
+            k.ab_from_vsum::<BD, 1>(&bs3.sum, &bs3.sq, w, s1, ab);
             {
                 let (tm_next, out_d) = two_mut(p343, m_idx, d_idx);
                 weigh_r1(ab, w, tm_next, out_d);
@@ -4064,13 +4356,17 @@ mod narrow {
 
             let px_row = &src[i + LR_BORDER][LR_BORDER..LR_BORDER + w];
             let out = &mut dst[i * dst_stride..i * dst_stride + w];
-            sgr_finish_row::<T, BD, 0, true>(px_row, out, [tm, tm, tm, d], wts);
+            k.sgr_finish_row::<T, BD, 0, true>(px_row, out, [tm, tm, tm, d], wts);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(target_arch = "aarch64", inline(never))]
-    fn sgr_filter_r1<T: Pixel, const BD: u32>(
+    #[cfg_attr(
+        all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
+        inline(always)
+    )]
+    fn sgr_filter_r1<T: Pixel, const BD: u32, K: RowKernels>(
         dst: &mut [T],
         dst_stride: usize,
         src: &[&[T]],
@@ -4079,14 +4375,15 @@ mod narrow {
         ncols: usize,
         s1: u32,
         wts: &ChunkWeights,
+        k: K,
     ) {
-        sgr_filter_r1_impl::<T, BD, false>(dst, dst_stride, src, w, h, ncols, s1, wts);
+        sgr_filter_r1_impl::<T, BD, false, K>(dst, dst_stride, src, w, h, ncols, s1, wts, k);
     }
 
     #[allow(clippy::too_many_arguments)]
     #[cold]
     #[inline(never)]
-    fn sgr_filter_r1_tail<T: Pixel, const BD: u32>(
+    fn sgr_filter_r1_tail<T: Pixel, const BD: u32, K: RowKernels>(
         dst: &mut [T],
         dst_stride: usize,
         src: &[&[T]],
@@ -4095,12 +4392,17 @@ mod narrow {
         ncols: usize,
         s1: u32,
         wts: &ChunkWeights,
+        k: K,
     ) {
-        sgr_filter_r1_impl::<T, BD, true>(dst, dst_stride, src, w, h, ncols, s1, wts);
+        sgr_filter_r1_impl::<T, BD, true, K>(dst, dst_stride, src, w, h, ncols, s1, wts, k);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn sgr_filter_r2_impl<T: Pixel, const BD: u32, const TAIL: bool>(
+    #[cfg_attr(
+        all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
+        inline(always)
+    )]
+    fn sgr_filter_r2_impl<T: Pixel, const BD: u32, const TAIL: bool, K: RowKernels>(
         dst: &mut [T],
         dst_stride: usize,
         src: &[&[T]],
@@ -4109,6 +4411,7 @@ mod narrow {
         ncols: usize,
         s0: u32,
         wts: &ChunkWeights,
+        k: K,
     ) {
         assert!(w <= LR_MAX_W);
         let mut scratch = ScratchGuard::take();
@@ -4119,7 +4422,7 @@ mod narrow {
 
         vsum_init3::<T, TAIL>(src, 1, 0, ncols, bs3);
         vsum_add2::<T, TAIL>(src, 0, 4, ncols, bs3, bs5);
-        ab_from_vsum::<BD, 2>(&bs5.sum, &bs5.sq, w, s0, ab);
+        k.ab_from_vsum::<BD, 2>(&bs5.sum, &bs5.sq, w, s0, ab);
         weigh_row::<5, 6>(ab, w, &mut p0[0]);
 
         for i in 0..h {
@@ -4127,7 +4430,7 @@ mod narrow {
             if !odd {
                 vsum_slide2::<T, TAIL>(src, i, i + 1, i + 5, i + 6, ncols, bs5);
                 cur0 ^= 1;
-                ab_from_vsum::<BD, 2>(&bs5.sum, &bs5.sq, w, s0, ab);
+                k.ab_from_vsum::<BD, 2>(&bs5.sum, &bs5.sq, w, s0, ab);
                 weigh_row::<5, 6>(ab, w, &mut p0[cur0]);
             }
             let (prev, next) = (&p0[cur0 ^ 1], &p0[cur0]);
@@ -4136,16 +4439,20 @@ mod narrow {
             let out = &mut dst[i * dst_stride..i * dst_stride + w];
             let rows = [prev, next, next, next];
             if odd {
-                sgr_finish_row::<T, BD, 1, false>(px_row, out, rows, wts);
+                k.sgr_finish_row::<T, BD, 1, false>(px_row, out, rows, wts);
             } else {
-                sgr_finish_row::<T, BD, 2, false>(px_row, out, rows, wts);
+                k.sgr_finish_row::<T, BD, 2, false>(px_row, out, rows, wts);
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(target_arch = "aarch64", inline(never))]
-    fn sgr_filter_r2<T: Pixel, const BD: u32>(
+    #[cfg_attr(
+        all(feature = "native_av1_simd_tokens", target_arch = "x86_64"),
+        inline(always)
+    )]
+    fn sgr_filter_r2<T: Pixel, const BD: u32, K: RowKernels>(
         dst: &mut [T],
         dst_stride: usize,
         src: &[&[T]],
@@ -4154,14 +4461,15 @@ mod narrow {
         ncols: usize,
         s0: u32,
         wts: &ChunkWeights,
+        k: K,
     ) {
-        sgr_filter_r2_impl::<T, BD, false>(dst, dst_stride, src, w, h, ncols, s0, wts);
+        sgr_filter_r2_impl::<T, BD, false, K>(dst, dst_stride, src, w, h, ncols, s0, wts, k);
     }
 
     #[allow(clippy::too_many_arguments)]
     #[cold]
     #[inline(never)]
-    fn sgr_filter_r2_tail<T: Pixel, const BD: u32>(
+    fn sgr_filter_r2_tail<T: Pixel, const BD: u32, K: RowKernels>(
         dst: &mut [T],
         dst_stride: usize,
         src: &[&[T]],
@@ -4170,8 +4478,9 @@ mod narrow {
         ncols: usize,
         s0: u32,
         wts: &ChunkWeights,
+        k: K,
     ) {
-        sgr_filter_r2_impl::<T, BD, true>(dst, dst_stride, src, w, h, ncols, s0, wts);
+        sgr_filter_r2_impl::<T, BD, true, K>(dst, dst_stride, src, w, h, ncols, s0, wts, k);
     }
 
     /// Self guided filter, same contract as [`crate::decoder::av1::dsp::lr::sgr_filter`].
@@ -4224,6 +4533,22 @@ mod narrow {
         set: usize,
         units: &[(usize, [i32; 2])],
     ) {
+        sgr_filter_units_k::<T, BD, _>(dst, dst_stride, src, w, h, set, units, Base)
+    }
+
+    /// [`sgr_filter_units`] with the row kernels `k`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn sgr_filter_units_k<T: Pixel, const BD: u32, K: RowKernels>(
+        dst: &mut [T],
+        dst_stride: usize,
+        src: &[&[T]],
+        w: usize,
+        h: usize,
+        set: usize,
+        units: &[(usize, [i32; 2])],
+        rk: K,
+    ) {
         check_rect(w, h);
         const { assert!(BD == 8 || BD == 10) };
         let r0 = SGR_PARAMS[set][0] as usize;
@@ -4256,32 +4581,264 @@ mod narrow {
             (true, true) => {
                 let ncols = box_cols(src, h, 0, w + 6);
                 if ncols & 7 == 0 {
-                    sgr_filter_both::<T, BD>(dst, dst_stride, src, w, h, ncols, s0, s1, &wts);
+                    sgr_filter_both::<T, BD, K>(
+                        dst, dst_stride, src, w, h, ncols, s0, s1, &wts, rk,
+                    );
                 } else {
-                    sgr_filter_both_tail::<T, BD>(dst, dst_stride, src, w, h, ncols, s0, s1, &wts);
+                    sgr_filter_both_tail::<T, BD, K>(
+                        dst, dst_stride, src, w, h, ncols, s0, s1, &wts, rk,
+                    );
                 }
             }
             (false, true) => {
                 let ncols = box_cols(src, h, LR_BORDER - 2, w + 4);
                 if ncols & 7 == 0 {
-                    sgr_filter_r1::<T, BD>(dst, dst_stride, src, w, h, ncols, s1, &wts);
+                    sgr_filter_r1::<T, BD, K>(dst, dst_stride, src, w, h, ncols, s1, &wts, rk);
                 } else {
-                    sgr_filter_r1_tail::<T, BD>(dst, dst_stride, src, w, h, ncols, s1, &wts);
+                    sgr_filter_r1_tail::<T, BD, K>(dst, dst_stride, src, w, h, ncols, s1, &wts, rk);
                 }
             }
             (true, false) => {
                 let ncols = box_cols(src, h, 0, w + 6);
                 if ncols & 7 == 0 {
-                    sgr_filter_r2::<T, BD>(dst, dst_stride, src, w, h, ncols, s0, &wts);
+                    sgr_filter_r2::<T, BD, K>(dst, dst_stride, src, w, h, ncols, s0, &wts, rk);
                 } else {
-                    sgr_filter_r2_tail::<T, BD>(dst, dst_stride, src, w, h, ncols, s0, &wts);
+                    sgr_filter_r2_tail::<T, BD, K>(dst, dst_stride, src, w, h, ncols, s0, &wts, rk);
                 }
             }
             (false, false) => {}
         }
     }
 
+    /// The 8 and 10-bit drivers and row kernels compiled for AVX2.
+    #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+    pub(super) mod avx2 {
+        use simd_tokens::{simd_entry, Avx2Token, SimdToken};
+
+        use super::*;
+
+        /// The AVX2 row kernels (see [`RowKernels`]).
+        #[derive(Clone, Copy)]
+        struct Avx2(Avx2Token);
+
+        impl RowKernels for Avx2 {
+            #[inline(always)]
+            fn wiener_hpass_row<T: Pixel, const BD: u32, const TAP5: bool>(
+                self,
+                src_row: &[T],
+                w: usize,
+                hf: [i16; 4],
+                out: &mut RingRow,
+            ) {
+                hpass::<T, BD, TAP5>(src_row, w, hf, out, self.0)
+            }
+            #[inline(always)]
+            fn wiener_vpass_row_u8<T: Pixel, const TAP5: bool>(
+                self,
+                rows: [&RingRow; 7],
+                vf32: [i16; 4],
+                out: &mut [T],
+                w: usize,
+            ) {
+                vpass_u8::<T, TAP5>(rows, vf32, out, w, self.0)
+            }
+            #[inline(always)]
+            fn wiener_vpass_row_10<T: Pixel, const TAP5: bool>(
+                self,
+                rows: [&RingRow; 7],
+                vf: [i16; 4],
+                rnd1_s: i32,
+                max_px_s: i16,
+                out: &mut [T],
+                w: usize,
+            ) {
+                vpass_10::<T, TAP5>(rows, vf, rnd1_s, max_px_s, out, w, self.0)
+            }
+            #[inline(always)]
+            fn ab_from_vsum<const BD: u32, const R: usize>(
+                self,
+                sums: &[i16],
+                sqs: &[i32],
+                w: usize,
+                s: u32,
+                ab: &mut AbRow,
+            ) {
+                ab_row::<BD, R>(sums, sqs, w, s, ab, self.0)
+            }
+            #[inline(always)]
+            fn sgr_finish_row<T: Pixel, const BD: u32, const P0: u8, const P1: bool>(
+                self,
+                px_row: &[T],
+                out: &mut [T],
+                rows: [&WeightedRow; 4],
+                wts: &ChunkWeights,
+            ) {
+                finish::<T, BD, P0, P1>(px_row, out, rows, wts, self.0)
+            }
+        }
+
+        #[simd_entry]
+        #[target_feature(enable = "avx2")]
+        #[inline(never)]
+        fn hpass<T: Pixel, const BD: u32, const TAP5: bool>(
+            src_row: &[T],
+            w: usize,
+            hf: [i16; 4],
+            out: &mut RingRow,
+            _token: impl SimdToken,
+        ) {
+            wiener_hpass_row_impl::<T, BD, TAP5, true>(src_row, w, hf, out)
+        }
+
+        #[simd_entry]
+        #[target_feature(enable = "avx2")]
+        #[inline(never)]
+        fn vpass_u8<T: Pixel, const TAP5: bool>(
+            rows: [&RingRow; 7],
+            vf32: [i16; 4],
+            out: &mut [T],
+            w: usize,
+            _token: impl SimdToken,
+        ) {
+            wiener_vpass_row_u8_impl::<T, TAP5, true>(rows, vf32, out, w)
+        }
+
+        #[simd_entry]
+        #[target_feature(enable = "avx2")]
+        #[inline(never)]
+        #[allow(clippy::too_many_arguments)]
+        fn vpass_10<T: Pixel, const TAP5: bool>(
+            rows: [&RingRow; 7],
+            vf: [i16; 4],
+            rnd1_s: i32,
+            max_px_s: i16,
+            out: &mut [T],
+            w: usize,
+            _token: impl SimdToken,
+        ) {
+            wiener_vpass_row_10_impl::<T, TAP5, true>(rows, vf, rnd1_s, max_px_s, out, w)
+        }
+
+        #[simd_entry]
+        #[target_feature(enable = "avx2")]
+        #[inline(never)]
+        fn ab_row<const BD: u32, const R: usize>(
+            sums: &[i16],
+            sqs: &[i32],
+            w: usize,
+            s: u32,
+            ab: &mut AbRow,
+            _token: impl SimdToken,
+        ) {
+            ab_from_vsum_impl::<BD, R, true>(sums, sqs, w, s, ab)
+        }
+
+        #[simd_entry]
+        #[target_feature(enable = "avx2")]
+        #[inline(never)]
+        fn finish<T: Pixel, const BD: u32, const P0: u8, const P1: bool>(
+            px_row: &[T],
+            out: &mut [T],
+            rows: [&WeightedRow; 4],
+            wts: &ChunkWeights,
+            _token: impl SimdToken,
+        ) {
+            sgr_finish_row_impl::<T, BD, P0, P1, true>(px_row, out, rows, wts)
+        }
+
+        #[simd_entry]
+        #[target_feature(enable = "avx2")]
+        #[allow(clippy::too_many_arguments)]
+        fn wiener_filter_entry<T: Pixel, const BD: u32>(
+            dst: &mut [T],
+            dst_stride: usize,
+            src: &[&[T]],
+            w: usize,
+            h: usize,
+            coeffs: &[[i32; 3]; 2],
+            token: Avx2Token,
+            _token: impl SimdToken,
+        ) {
+            wiener_filter_k::<T, BD, _>(dst, dst_stride, src, w, h, coeffs, Avx2(token))
+        }
+
+        #[simd_entry]
+        #[target_feature(enable = "avx2")]
+        #[allow(clippy::too_many_arguments)]
+        fn sgr_filter_units_entry<T: Pixel, const BD: u32>(
+            dst: &mut [T],
+            dst_stride: usize,
+            src: &[&[T]],
+            w: usize,
+            h: usize,
+            set: usize,
+            units: &[(usize, [i32; 2])],
+            token: Avx2Token,
+            _token: impl SimdToken,
+        ) {
+            sgr_filter_units_k::<T, BD, _>(dst, dst_stride, src, w, h, set, units, Avx2(token))
+        }
+
+        /// [`super::wiener_filter`] compiled for AVX2.
+        #[allow(clippy::too_many_arguments)]
+        pub fn wiener_filter<T: Pixel, const BD: u32>(
+            dst: &mut [T],
+            dst_stride: usize,
+            src: &[&[T]],
+            w: usize,
+            h: usize,
+            coeffs: &[[i32; 3]; 2],
+            token: Avx2Token,
+        ) {
+            wiener_filter_entry::<T, BD>(dst, dst_stride, src, w, h, coeffs, token, token)
+        }
+
+        /// [`super::sgr_filter_units`] compiled for AVX2.
+        #[allow(clippy::too_many_arguments)]
+        pub fn sgr_filter_units<T: Pixel, const BD: u32>(
+            dst: &mut [T],
+            dst_stride: usize,
+            src: &[&[T]],
+            w: usize,
+            h: usize,
+            set: usize,
+            units: &[(usize, [i32; 2])],
+            token: Avx2Token,
+        ) {
+            sgr_filter_units_entry::<T, BD>(dst, dst_stride, src, w, h, set, units, token, token)
+        }
+    }
+
     // ---------------------------------------------------------------------------
+}
+
+/// The `std::simd` loop restoration kernels compiled for AVX2, used by the
+/// x86 `Dsp` entries.
+#[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+pub mod avx2 {
+    use simd_tokens::{simd_entry, SimdToken};
+
+    use super::*;
+
+    pub use super::narrow::avx2::{sgr_filter_units, wiener_filter};
+
+    /// [`sgr_filter_units_w`] (12-bit self guided filter) compiled for AVX2.
+    #[simd_entry]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sgr_filter_units_w<T: Pixel>(
+        dst: &mut [T],
+        dst_stride: usize,
+        src: &[&[T]],
+        w: usize,
+        h: usize,
+        set: usize,
+        units: &[(usize, [i32; 2])],
+        bd: u32,
+        _token: impl SimdToken,
+    ) {
+        super::sgr_filter_units_w::<T, true>(dst, dst_stride, src, w, h, set, units, bd)
+    }
 }
 
 // Bit depth specialized entry points (selected by `Dsp::simd(bd)`).
@@ -4355,7 +4912,9 @@ pub fn sgr_filter_units<T: Pixel>(
         10 if T::MAX_BITDEPTH != 8 => {
             narrow::sgr_filter_units::<T, 10>(dst, dst_stride, src, w, h, set, units)
         }
-        _ => sgr_filter_units_w(dst, dst_stride, src, w, h, set, units, bd),
+        _ => sgr_filter_units_w::<T, { cfg!(target_feature = "avx2") }>(
+            dst, dst_stride, src, w, h, set, units, bd,
+        ),
     }
 }
 
@@ -4904,5 +5463,80 @@ mod tests {
                 assert_eq!(got, want, "s={s} p={p}");
             }
         }
+    }
+
+    #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_entry_points_match_portable() {
+        let Some(token) = simd_tokens::Avx2Token::try_new() else {
+            return;
+        };
+        let mut rng = Rng(0xabcd_1234_5678_9ef0);
+        for coeffs in [[[3, -7, 15], [-4, -12, 30]], [[0, -7, 15], [0, -12, 30]]] {
+            compare::<u8>(&mut rng, 8, 4, "avx2 wiener 8", &|simd, d, ds, s, w, h| {
+                if simd {
+                    avx2::wiener_filter::<u8, 8>(d, ds, s, w, h, &coeffs, token);
+                } else {
+                    portable::wiener_filter(d, ds, s, w, h, &coeffs, 8);
+                }
+            });
+            compare::<u16>(
+                &mut rng,
+                10,
+                4,
+                "avx2 wiener 10",
+                &|simd, d, ds, s, w, h| {
+                    if simd {
+                        avx2::wiener_filter::<u16, 10>(d, ds, s, w, h, &coeffs, token);
+                    } else {
+                        portable::wiener_filter(d, ds, s, w, h, &coeffs, 10);
+                    }
+                },
+            );
+        }
+
+        fn check_sgr_units<T: Pixel>(
+            rng: &mut Rng,
+            bd: u32,
+            run: &dyn Fn(&mut [T], usize, &[&[T]], usize, usize, usize, &[(usize, [i32; 2])]),
+        ) {
+            for set in [0usize, 10, 14] {
+                let units = [
+                    (16usize, random_xqd(rng, set)),
+                    (32, random_xqd(rng, set)),
+                    (13, random_xqd(rng, set)),
+                ];
+                let w: usize = units.iter().map(|u| u.0).sum();
+                let h = 11;
+                let stride = w + 2 * LR_BORDER + 3;
+                let src = make_src::<T>(
+                    rng,
+                    stride * (h + 2 * LR_BORDER) + portable::LR_SRC_SLACK,
+                    bd,
+                );
+                let rows = rows_of(&src, stride);
+                let rows = &rows[..h + 2 * LR_BORDER];
+                let dst_stride = w + 5;
+                let mut got = vec![T::from_i32(0x5a); (h - 1) * dst_stride + w];
+                let mut want = got.clone();
+                run(&mut got, dst_stride, rows, w, h, set, &units);
+                let mut x = 0;
+                for &(uw, xqd) in &units {
+                    let urows: Vec<&[T]> = rows.iter().map(|r| &r[x..]).collect();
+                    portable::sgr_filter(&mut want[x..], dst_stride, &urows, uw, h, set, xqd, bd);
+                    x += uw;
+                }
+                assert!(got == want, "avx2 sgr bd={bd} set={set}");
+            }
+        }
+        check_sgr_units::<u8>(&mut rng, 8, &|d, ds, r, w, h, set, u| {
+            avx2::sgr_filter_units::<u8, 8>(d, ds, r, w, h, set, u, token);
+        });
+        check_sgr_units::<u16>(&mut rng, 10, &|d, ds, r, w, h, set, u| {
+            avx2::sgr_filter_units::<u16, 10>(d, ds, r, w, h, set, u, token);
+        });
+        check_sgr_units::<u16>(&mut rng, 12, &|d, ds, r, w, h, set, u| {
+            avx2::sgr_filter_units_w::<u16>(d, ds, r, w, h, set, u, 12, token);
+        });
     }
 }
