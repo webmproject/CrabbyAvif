@@ -448,6 +448,13 @@ impl DecodingItem {
     }
 }
 
+// The samples of one decoding item that decode_until() has read and is about to decode.
+struct PendingSequenceDecode {
+    decoding_item: DecodingItem,
+    payloads: Vec<Vec<u8>>,
+    spatial_id: u8,
+}
+
 #[derive(Default)]
 pub struct Decoder {
     pub settings: Settings,
@@ -4047,6 +4054,9 @@ impl Decoder {
         }
         self.decoded_frame_options = None;
         let mut decoded_something = false;
+        // Collect payloads for all decoding items before decoding any of them so color and alpha
+        // tracks can be decoded concurrently when supported.
+        let mut pending: Vec<PendingSequenceDecode> = Vec::new();
         for decoding_item in self.settings.image_content_to_decode.decoding_items() {
             if self.tiles[decoding_item.usize()].is_empty() {
                 continue;
@@ -4077,10 +4087,23 @@ impl Decoder {
                 let data = sample.data(io, item_data_buffer)?;
                 payloads.try_push(data.try_to_vec()?)?;
             }
-            if payloads.is_empty() {
+            // spatial_id is set if and only if there is at least one payload.
+            let Some(spatial_id) = spatial_id else {
                 continue;
-            }
-            let has_alpha_item = !self.tiles[DecodingItem::ALPHA.usize()].is_empty();
+            };
+            pending.try_push(PendingSequenceDecode {
+                decoding_item,
+                payloads,
+                spatial_id,
+            })?;
+        }
+        let has_alpha_item = !self.tiles[DecodingItem::ALPHA.usize()].is_empty();
+        for PendingSequenceDecode {
+            decoding_item,
+            payloads,
+            spatial_id,
+        } in pending
+        {
             let category = decoding_item.category;
             // The codec may release the memory that self.image points to. Clear these planes so
             // that they are not left dangling if decoding fails.
@@ -4097,12 +4120,7 @@ impl Decoder {
                 .codecs
                 .get_mut(first_tile.codec_index)
                 .ok_or(AvifError::InvalidArgument)?;
-            codec.get_last_image(
-                &payloads,
-                spatial_id.unwrap(),
-                &mut first_tile.image,
-                category,
-            )?;
+            codec.get_last_image(&payloads, spatial_id, &mut first_tile.image, category)?;
             if category == Category::Alpha && first_tile.image.yuv_range == YuvRange::Limited {
                 first_tile.image.alpha_to_full_range()?;
             }
