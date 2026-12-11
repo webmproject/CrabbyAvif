@@ -367,6 +367,21 @@ impl FilmGrain {
             max: self.max_luma,
         };
         let nb = rands.neighbourhood(false, false);
+        #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+        if super::x86::film_grain::luma_block(
+            luma,
+            stride,
+            &self.grain[0],
+            &nb,
+            x0,
+            yb - y0,
+            w,
+            h,
+            &p,
+            self.bd,
+        ) {
+            return;
+        }
         #[cfg(feature = "native_av1_simd")]
         match self.bd {
             8 => super::simd::film_grain::luma_block_bd::<T, 8>(
@@ -469,6 +484,26 @@ impl FilmGrain {
         };
         let band_y0 = y0 >> sy;
         let nb = rands.neighbourhood(self.sub_x, self.sub_y);
+        #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+        if super::x86::film_grain::chroma_block(
+            plane,
+            stride,
+            luma,
+            luma_stride,
+            &self.grain[ci + 1],
+            &nb,
+            self.sub_y,
+            x0,
+            yb - band_y0,
+            (yb << sy) - y0,
+            frame_w,
+            w,
+            h,
+            &p,
+            self.bd,
+        ) {
+            return;
+        }
         #[cfg(feature = "native_av1_simd")]
         match self.bd {
             8 => super::simd::film_grain::chroma_block_bd::<T, 8>(

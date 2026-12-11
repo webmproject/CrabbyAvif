@@ -38,6 +38,7 @@
 //! tiers that the CPU running them does not support.
 
 pub mod cdef;
+pub mod film_grain;
 pub mod ipred;
 pub mod itx;
 pub mod loopfilter;
