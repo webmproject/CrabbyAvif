@@ -28,15 +28,19 @@
 //! * [`dir`]: directional prediction with edge filter and upsampling.
 //! * [`small`]: directional prediction of blocks with `w + h <= 16` in
 //!   registers.
+//! * [`z2x`]: AVX-512 (256-bit registers) z2 prediction of larger blocks.
 //!
-//! The AVX-512 tier currently uses the AVX2 kernels.
+//! The AVX-512 tier uses the AVX2 kernels, plus [`z2x`] for z2 blocks with
+//! `w + h > 16` (`vpermw` / `vpermt2w` lookups on 256-bit registers; no
+//! 512-bit instructions, which lower the clock of the whole decoder).
 
 mod common;
 mod dir;
 mod nondir;
 mod small;
+mod z2x;
 
-use simd_tokens::{simd_entry, Avx2Token, SimdToken};
+use simd_tokens::{simd_entry, Avx2Token, Avx512Token, SimdToken};
 
 use super::Tier;
 use crate::decoder::av1::dsp::ipred::{
@@ -48,7 +52,9 @@ use crate::decoder::av1::types::IntraMode;
 
 /// Installs the 8-bit kernels of `tier` into `dsp`.
 pub(super) fn init_u8(dsp: &mut Dsp<u8>, tier: Tier) {
-    if tier.avx2().is_some() {
+    if tier.avx512().is_some() {
+        dsp.predict_intra = predict_intra_avx512::<u8, 8>;
+    } else if tier.avx2().is_some() {
         dsp.predict_intra = predict_intra_avx2::<u8, 8>;
     }
 }
@@ -56,7 +62,13 @@ pub(super) fn init_u8(dsp: &mut Dsp<u8>, tier: Tier) {
 /// Installs the kernels of `tier` for bit depth `bd` (10 or 12) into
 /// `dsp`.
 pub(super) fn init_u16(dsp: &mut Dsp<u16>, bd: u32, tier: Tier) {
-    if tier.avx2().is_some() {
+    if tier.avx512().is_some() {
+        dsp.predict_intra = match bd {
+            10 => predict_intra_avx512::<u16, 10>,
+            12 => predict_intra_avx512::<u16, 12>,
+            _ => return,
+        };
+    } else if tier.avx2().is_some() {
         dsp.predict_intra = match bd {
             10 => predict_intra_avx2::<u16, 10>,
             12 => predict_intra_avx2::<u16, 12>,
@@ -71,18 +83,19 @@ const D113_PRED: u8 = IntraMode::D113_PRED as u8;
 const D157_PRED: u8 = IntraMode::D157_PRED as u8;
 
 /// True for the blocks predicted by the `std::simd` predictor: DC, V and H
-/// (no faster AVX2 version), filter intra (latency bound) and large z2.
+/// (no faster AVX2 version), filter intra (latency bound) and, when `Z2`
+/// is false (AVX2), large z2.
 #[inline(always)]
-fn use_simd(p: &IntraPredParams) -> bool {
+fn use_simd<const Z2: bool>(p: &IntraPredParams) -> bool {
     if p.filter_intra_mode.is_some() {
         return true;
     }
-    let large = p.w > 8 || p.h > 8;
+    let skip_z2 = !Z2 && (p.w > 8 || p.h > 8);
     match p.mode {
         DC_PRED => true,
-        V_PRED => p.angle_delta == 0 || (large && p.angle_delta > 0),
-        H_PRED => p.angle_delta == 0 || (large && p.angle_delta < 0),
-        D135_PRED | D113_PRED | D157_PRED => large,
+        V_PRED => p.angle_delta == 0 || (skip_z2 && p.angle_delta > 0),
+        H_PRED => p.angle_delta == 0 || (skip_z2 && p.angle_delta < 0),
+        D135_PRED | D113_PRED | D157_PRED => skip_z2,
         _ => false,
     }
 }
@@ -94,7 +107,7 @@ fn predict_intra_avx2<T: Pixel, const BD: u32>(
     e: &IntraEdges<T>,
     p: &IntraPredParams,
 ) {
-    if !use_simd(p) {
+    if !use_simd::<false>(p) {
         if let Some(token) = Avx2Token::try_new() {
             if predict_avx2::<T, BD>(dst, stride, e, p, token) {
                 return;
@@ -124,6 +137,55 @@ fn predict_avx2<T: Pixel, const BD: u32>(
     let angle = angle + p.angle_delta * ANGLE_STEP;
     if angle == 90 || angle == 180 {
         return false;
+    }
+    dir::predict::<T, BD>(dst, stride, e, p, angle)
+}
+
+/// `Dsp::predict_intra` entry of the AVX-512 tier.
+fn predict_intra_avx512<T: Pixel, const BD: u32>(
+    dst: &mut [T],
+    stride: usize,
+    e: &IntraEdges<T>,
+    p: &IntraPredParams,
+) {
+    if !use_simd::<true>(p) {
+        if let Some(token) = Avx512Token::try_new() {
+            if predict_avx512::<T, BD>(dst, stride, e, p, token, token) {
+                return;
+            }
+        }
+    }
+    simd::ipred::predict_intra_bd::<T, BD>(dst, stride, e, p);
+}
+
+/// [`predict_avx2`] with the AVX-512 z2 kernel for blocks with
+/// `w + h > 16`. Compiled on `avx2` (only `z2x::z2` enables AVX-512BW/VL)
+/// so LLVM cannot emit 512-bit `zmm` moves in the dispatcher.
+#[simd_entry]
+#[target_feature(enable = "avx2")]
+fn predict_avx512<T: Pixel, const BD: u32>(
+    dst: &mut [T],
+    stride: usize,
+    e: &IntraEdges<T>,
+    p: &IntraPredParams,
+    avx512: Avx512Token,
+    _token: impl SimdToken,
+) -> bool {
+    if p.mode > D67_PRED {
+        return nondir::predict::<T>(dst, stride, e, p);
+    }
+    let Some(&angle) = MODE_TO_ANGLE.get(p.mode as usize) else {
+        return false;
+    };
+    let angle = angle + p.angle_delta * ANGLE_STEP;
+    if angle == 90 || angle == 180 {
+        return false;
+    }
+    if angle > 90 && angle < 180 && p.w + p.h > 16 {
+        if !common::is_u8::<T>() && BD <= 10 && p.w <= 8 && p.h <= 16 {
+            return false;
+        }
+        return z2x::predict::<T>(dst, stride, e, p, angle, avx512);
     }
     dir::predict::<T, BD>(dst, stride, e, p, angle)
 }
@@ -266,7 +328,7 @@ mod tests {
                                 got[k]
                             );
                         }
-                        if avx2_for_bd && !use_simd(&p) && expect_avx2::<T, BD>(&p) {
+                        if avx2_for_bd && !use_simd::<false>(&p) && expect_avx2::<T, BD>(&p) {
                             if let Some(token) = token {
                                 let mut direct = init.clone();
                                 assert!(
@@ -325,9 +387,59 @@ mod tests {
         check_tier(Tier::Avx2);
     }
 
+    fn check_z2_avx512<T: Pixel, const BD: u32>() {
+        let Some(token) = Tier::Avx512.avx512() else {
+            return;
+        };
+        let mut rng = Rng(BD as u64 + 100);
+        for &w in &SIZES {
+            for &h in &SIZES {
+                if w > 4 * h || h > 4 * w || w + h <= 16 {
+                    continue;
+                }
+                if !common::is_u8::<T>() && BD <= 10 && w <= 8 && h <= 16 {
+                    continue;
+                }
+                for mode in 1..=8u8 {
+                    for angle_delta in -3..=3i32 {
+                        let angle = MODE_TO_ANGLE[mode as usize] + angle_delta * ANGLE_STEP;
+                        if !(91..=179).contains(&angle) {
+                            continue;
+                        }
+                        let e = random_edges::<T>(&mut rng, BD);
+                        let mut p = random_params(&mut rng, mode, w, h, BD);
+                        p.angle_delta = angle_delta;
+                        let stride = w + rng.below(17) as usize;
+                        let len = (h - 1) * stride + w + rng.below(3) as usize;
+                        let init: Vec<T> = (0..len)
+                            .map(|_| T::from_i32(rng.below(1 << BD) as i32))
+                            .collect();
+                        let mut want = init.clone();
+                        let mut got = init;
+                        ipred::predict_intra(&mut want, stride, &e, &p);
+                        assert!(
+                            predict_avx512::<T, BD>(&mut got, stride, &e, &p, token, token),
+                            "predict_avx512 unexpectedly fell back: bd={BD} w={w} h={h} \
+                             angle={angle}"
+                        );
+                        assert!(
+                            want == got,
+                            "predict_avx512 z2 mismatch: bd={BD} w={w} h={h} angle={angle} \
+                             stride={stride}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn predict_intra_avx512_matches_portable() {
         check_tier(Tier::Avx512);
+        check_z2_avx512::<u8, 8>();
+        check_z2_avx512::<u16, 8>();
+        check_z2_avx512::<u16, 10>();
+        check_z2_avx512::<u16, 12>();
     }
 
     /// Microbenchmark: ns per call of the `std::simd`, AVX2 and AVX-512

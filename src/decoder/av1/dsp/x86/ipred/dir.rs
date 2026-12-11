@@ -45,14 +45,14 @@ use crate::decoder::av1::dsp::ipred::{
 use crate::decoder::av1::pixel::Pixel;
 
 /// Offset of spec index 0 in an edge buffer.
-const OFF: usize = 16;
+pub(super) const OFF: usize = 16;
 /// Length of an edge buffer for any block: `OFF`, up to 128 edge samples,
 /// and the replicated tail read by z1 / the window reads of z3.
 const EB: usize = 256;
 
 /// Prepared directional edge (`u16` samples, spec index `k` at
 /// `OFF + k`).
-type EdgeBuf<const L: usize> = [u16; L];
+pub(super) type EdgeBuf<const L: usize> = [u16; L];
 
 /// Directional prediction (pAngle not 90 / 180). Returns `false` if the
 /// block is not handled here.
@@ -259,7 +259,7 @@ fn st<const L: usize>(buf: &mut EdgeBuf<L>, off: usize, v: __m256i) -> Option<()
 /// multiple of 16) into `buf`.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn load_edge<T: Pixel, const L: usize>(
+pub(super) fn load_edge<T: Pixel, const L: usize>(
     buf: &mut EdgeBuf<L>,
     src: &[T; MAX_EDGE],
     corner: T,
@@ -310,7 +310,11 @@ fn prepare<T: Pixel, const L: usize, const R: usize, const BD: u32>(
 /// the spec index `i - 1` (`buf[OFF - 1 + i]`).
 #[inline]
 #[target_feature(enable = "avx2")]
-fn filter_edge<const L: usize>(buf: &mut EdgeBuf<L>, sz: i32, strength: u32) -> Option<()> {
+pub(super) fn filter_edge<const L: usize>(
+    buf: &mut EdgeBuf<L>,
+    sz: i32,
+    strength: u32,
+) -> Option<()> {
     if strength == 0 || sz <= 1 {
         return Some(());
     }
