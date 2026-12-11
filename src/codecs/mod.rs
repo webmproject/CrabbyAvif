@@ -181,6 +181,18 @@ mod send_image {
 #[allow(unused_imports)] // Used in a follow-up change.
 pub(crate) use send_image::SendImageMut;
 
+/// # Safety
+///
+/// Implementors of `SendDecoder` (and `Decoder::as_send_mut()` overrides returning `Some(self)`)
+/// must guarantee that `&mut Self` can cross threads via `Send`, decoding finishes all internal
+/// worker writes to `image` before returning (including on error paths), and any `PointerSlice`
+/// written into `image` points to cross-thread-safe buffers that remain live and free of
+/// concurrent cross-thread accesses until the next mutating call on `self` (such as a subsequent
+/// decode or `initialize()`) or `Drop` of `self`.
+#[allow(dead_code)] // Used in a follow-up change.
+#[allow(unsafe_code)]
+pub(crate) unsafe trait SendDecoder: Decoder + Send {}
+
 pub(crate) trait Decoder {
     fn codec(&self) -> CodecChoice;
     fn initialize(&mut self, config: &DecoderConfig) -> AvifResult<()>;
@@ -231,6 +243,13 @@ pub(crate) trait Decoder {
         image: &mut Image,
         category: Category,
     ) -> AvifResult<()>;
+    // Returns `Some(self)` if `&mut self` can safely be sent across threads via `Send` (and all
+    // `PointerSlice` buffers written into `image` satisfy `SendImageMut::new` cross-thread safety
+    // and liveness) so callers such as `decode_until()` can decode tracks concurrently.
+    #[allow(dead_code)] // Used in a follow-up change.
+    fn as_send_mut(&mut self) -> Option<&mut dyn SendDecoder> {
+        None
+    }
     // Destruction must be implemented using Drop.
 }
 
