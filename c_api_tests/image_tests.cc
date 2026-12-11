@@ -214,7 +214,11 @@ TEST(ImageTest, MetadataFunctions) {
   ASSERT_NE(image, nullptr);
 
   auto test_metadata = [&](const avifRWData& metadata, auto set_metadata) {
-    EXPECT_NE(set_metadata(nullptr, nullptr, 0), AVIF_RESULT_OK);
+    EXPECT_EQ(set_metadata(nullptr, nullptr, 0), AVIF_RESULT_INVALID_ARGUMENT);
+    EXPECT_EQ(set_metadata(nullptr, data.data(), kSize),
+              AVIF_RESULT_INVALID_ARGUMENT);
+    EXPECT_EQ(set_metadata(image.get(), nullptr, kSize),
+              AVIF_RESULT_INVALID_ARGUMENT);
     EXPECT_EQ(set_metadata(image.get(), nullptr, 0), AVIF_RESULT_OK);
     EXPECT_EQ(metadata.data, nullptr);
     EXPECT_EQ(metadata.size, 0);
@@ -226,6 +230,24 @@ TEST(ImageTest, MetadataFunctions) {
     EXPECT_NE(metadata.data, data.data());
     ASSERT_EQ(metadata.size, kSize);
     EXPECT_EQ(memcmp(metadata.data, data.data(), kSize), 0);
+
+    // Invalid (nullptr, non-zero) must leave existing metadata intact.
+    EXPECT_EQ(set_metadata(image.get(), nullptr, kSize),
+              AVIF_RESULT_INVALID_ARGUMENT);
+    ASSERT_EQ(metadata.size, kSize);
+    EXPECT_EQ(memcmp(metadata.data, data.data(), kSize), 0);
+
+    // Clearing previously set metadata with (nullptr, 0).
+    EXPECT_EQ(set_metadata(image.get(), nullptr, 0), AVIF_RESULT_OK);
+    EXPECT_EQ(metadata.data, nullptr);
+    EXPECT_EQ(metadata.size, 0);
+
+    // Re-attach, then clear with (non-null, 0).
+    EXPECT_EQ(set_metadata(image.get(), data.data(), kSize), AVIF_RESULT_OK);
+    ASSERT_EQ(metadata.size, kSize);
+    EXPECT_EQ(set_metadata(image.get(), data.data(), 0), AVIF_RESULT_OK);
+    EXPECT_EQ(metadata.data, nullptr);
+    EXPECT_EQ(metadata.size, 0);
   };
 
   test_metadata(image->exif,
@@ -240,6 +262,165 @@ TEST(ImageTest, MetadataFunctions) {
                 [](avifImage* img, const uint8_t* ptr, size_t size) {
                   return avifImageSetMetadataXMP(img, ptr, size);
                 });
+}
+
+TEST(ImageTest, SetMetadataExifOrientation) {
+  auto make_exif_le = [](uint16_t tag, uint8_t orientation) {
+    return std::vector<uint8_t>{
+        'I',
+        'I',
+        42,
+        0,  // Little-endian TIFF header
+        8,
+        0,
+        0,
+        0,  // Offset to 0th IFD
+        1,
+        0,  // Number of directory entries
+        static_cast<uint8_t>(tag & 0xff),
+        static_cast<uint8_t>(tag >> 8),
+        3,
+        0,  // Type: SHORT
+        1,
+        0,
+        0,
+        0,  // Count: 1
+        orientation,
+        0,
+        0,
+        0,  // Value
+        0,
+        0,
+        0,
+        0,  // Offset to next IFD
+    };
+  };
+  auto make_exif_be = [](uint8_t orientation) {
+    return std::vector<uint8_t>{
+        'M',  'M',         0, 42,  // Big-endian TIFF header
+        0,    0,           0, 8,   // Offset to 0th IFD
+        0,    1,                   // Number of directory entries
+        0x01, 0x12,                // Tag: Orientation
+        0,    3,                   // Type: SHORT
+        0,    0,           0, 1,   // Count: 1
+        0,    orientation, 0, 0,   // Value
+        0,    0,           0, 0,   // Offset to next IFD
+    };
+  };
+
+  struct Case {
+    uint8_t orientation;
+    avifTransformFlags expected_flags;
+    uint8_t expected_irot;
+    uint8_t expected_imir;
+  };
+  const Case kCases[] = {
+      {1, AVIF_TRANSFORM_NONE, 0, 0},
+      {2, AVIF_TRANSFORM_IMIR, 0, 1},
+      {3, AVIF_TRANSFORM_IROT, 2, 0},
+      {4, AVIF_TRANSFORM_IMIR, 0, 0},
+      {5, AVIF_TRANSFORM_IROT | AVIF_TRANSFORM_IMIR, 1, 0},
+      {6, AVIF_TRANSFORM_IROT, 3, 0},
+      {7, AVIF_TRANSFORM_IROT | AVIF_TRANSFORM_IMIR, 3, 0},
+      {8, AVIF_TRANSFORM_IROT, 1, 0},
+  };
+
+  ImagePtr image(avifImageCreateEmpty());
+  ASSERT_NE(image, nullptr);
+  // Non-orientation transform flags must be preserved.
+  const avifTransformFlags kOtherFlags =
+      AVIF_TRANSFORM_PASP | AVIF_TRANSFORM_CLAP;
+
+  for (const Case& c : kCases) {
+    for (bool big_endian : {false, true}) {
+      image->transformFlags =
+          kOtherFlags | AVIF_TRANSFORM_IROT | AVIF_TRANSFORM_IMIR;
+      image->irot.angle = 3;
+      image->imir.axis = 1;
+      const std::vector<uint8_t> exif =
+          big_endian ? make_exif_be(c.orientation)
+                     : make_exif_le(0x0112, c.orientation);
+      ASSERT_EQ(avifImageSetMetadataExif(image.get(), exif.data(), exif.size()),
+                AVIF_RESULT_OK);
+      EXPECT_EQ(image->transformFlags, kOtherFlags | c.expected_flags)
+          << "orientation=" << static_cast<int>(c.orientation)
+          << " big_endian=" << big_endian;
+      EXPECT_EQ(image->irot.angle, c.expected_irot);
+      EXPECT_EQ(image->imir.axis, c.expected_imir);
+    }
+  }
+
+  // Valid Exif without an orientation tag resets IROT/IMIR while preserving
+  // other transform flags.
+  const std::vector<uint8_t> exif_no_orientation = make_exif_le(0x0100, 1);
+  image->transformFlags =
+      kOtherFlags | AVIF_TRANSFORM_IROT | AVIF_TRANSFORM_IMIR;
+  image->irot.angle = 2;
+  image->imir.axis = 1;
+  ASSERT_EQ(avifImageSetMetadataExif(image.get(), exif_no_orientation.data(),
+                                     exif_no_orientation.size()),
+            AVIF_RESULT_OK);
+  EXPECT_EQ(image->transformFlags, kOtherFlags);
+  EXPECT_EQ(image->irot.angle, 0u);
+  EXPECT_EQ(image->imir.axis, 0u);
+
+  // Set orientation 5, then verify invalid and empty Exif leave irot/imir
+  // untouched (matching libavif).
+  const std::vector<uint8_t> exif_orient_5 = make_exif_le(0x0112, 5);
+  ASSERT_EQ(avifImageSetMetadataExif(image.get(), exif_orient_5.data(),
+                                     exif_orient_5.size()),
+            AVIF_RESULT_OK);
+  EXPECT_EQ(image->transformFlags,
+            kOtherFlags | AVIF_TRANSFORM_IROT | AVIF_TRANSFORM_IMIR);
+  EXPECT_EQ(image->irot.angle, 1u);
+  EXPECT_EQ(image->imir.axis, 0u);
+
+  const uint8_t kInvalidExif[] = {1, 2, 3, 4};
+  ASSERT_EQ(
+      avifImageSetMetadataExif(image.get(), kInvalidExif, sizeof(kInvalidExif)),
+      AVIF_RESULT_OK);
+  EXPECT_EQ(image->exif.size, sizeof(kInvalidExif));
+  EXPECT_EQ(image->transformFlags,
+            kOtherFlags | AVIF_TRANSFORM_IROT | AVIF_TRANSFORM_IMIR);
+  EXPECT_EQ(image->irot.angle, 1u);
+  EXPECT_EQ(image->imir.axis, 0u);
+
+  ASSERT_EQ(avifImageSetMetadataExif(image.get(), nullptr, 0), AVIF_RESULT_OK);
+  EXPECT_EQ(image->exif.data, nullptr);
+  EXPECT_EQ(image->exif.size, 0u);
+  EXPECT_EQ(image->transformFlags,
+            kOtherFlags | AVIF_TRANSFORM_IROT | AVIF_TRANSFORM_IMIR);
+  EXPECT_EQ(image->irot.angle, 1u);
+  EXPECT_EQ(image->imir.axis, 0u);
+
+  // Valid Exif with a non-zero TIFF header offset ("Exif\0\0" prefix).
+  std::vector<uint8_t> exif_with_prefix = {'E', 'x', 'i', 'f', 0, 0};
+  const std::vector<uint8_t> exif_orient_6 = make_exif_le(0x0112, 6);
+  exif_with_prefix.insert(exif_with_prefix.end(), exif_orient_6.begin(),
+                          exif_orient_6.end());
+  ASSERT_EQ(avifImageSetMetadataExif(image.get(), exif_with_prefix.data(),
+                                     exif_with_prefix.size()),
+            AVIF_RESULT_OK);
+  EXPECT_EQ(image->transformFlags, kOtherFlags | AVIF_TRANSFORM_IROT);
+  EXPECT_EQ(image->irot.angle, 3u);
+  EXPECT_EQ(image->imir.axis, 0u);
+
+  // Reserved or out-of-range 16-bit orientation values (0, 9, and 0x0102)
+  // must reset IROT/IMIR while preserving other transform flags.
+  for (uint16_t invalid_orient : {uint16_t{0}, uint16_t{9}, uint16_t{0x0102}}) {
+    image->transformFlags =
+        kOtherFlags | AVIF_TRANSFORM_IROT | AVIF_TRANSFORM_IMIR;
+    image->irot.angle = 2;
+    image->imir.axis = 1;
+    std::vector<uint8_t> exif = make_exif_le(0x0112, 0);
+    exif[18] = static_cast<uint8_t>(invalid_orient & 0xff);
+    exif[19] = static_cast<uint8_t>(invalid_orient >> 8);
+    ASSERT_EQ(avifImageSetMetadataExif(image.get(), exif.data(), exif.size()),
+              AVIF_RESULT_OK);
+    EXPECT_EQ(image->transformFlags, kOtherFlags);
+    EXPECT_EQ(image->irot.angle, 0u);
+    EXPECT_EQ(image->imir.axis, 0u);
+  }
 }
 
 TEST(RWDataTest, Set) {

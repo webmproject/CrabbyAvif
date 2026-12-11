@@ -882,6 +882,38 @@ TEST(DecoderTest, ParseICC) {
   EXPECT_EQ(decoder->image->xmp.data[3], 112);
 }
 
+TEST(DecoderTest, ClearDecodedImageMetadata) {
+  auto decoder = CreateDecoder("paris_icc_exif_xmp.avif");
+  ASSERT_NE(decoder, nullptr);
+  ASSERT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_OK);
+  ASSERT_EQ(avifDecoderNextImage(decoder.get()), AVIF_RESULT_OK);
+  ASSERT_NE(decoder->image, nullptr);
+  ASSERT_GT(decoder->image->icc.size, 0u);
+  ASSERT_GT(decoder->image->exif.size, 0u);
+  ASSERT_GT(decoder->image->xmp.size, 0u);
+
+  // Clearing metadata on decoder->image must free cleanly without double-free
+  // when decoder is destroyed.
+  EXPECT_EQ(avifImageSetProfileICC(decoder->image, nullptr, 0), AVIF_RESULT_OK);
+  EXPECT_EQ(decoder->image->icc.data, nullptr);
+  EXPECT_EQ(decoder->image->icc.size, 0u);
+  EXPECT_EQ(avifImageSetMetadataExif(decoder->image, nullptr, 0),
+            AVIF_RESULT_OK);
+  EXPECT_EQ(decoder->image->exif.data, nullptr);
+  EXPECT_EQ(decoder->image->exif.size, 0u);
+  EXPECT_EQ(avifImageSetMetadataXMP(decoder->image, nullptr, 0),
+            AVIF_RESULT_OK);
+  EXPECT_EQ(decoder->image->xmp.data, nullptr);
+  EXPECT_EQ(decoder->image->xmp.size, 0u);
+
+  // Re-decoding must re-sync metadata cleanly over cleared fields.
+  ASSERT_EQ(avifDecoderReset(decoder.get()), AVIF_RESULT_OK);
+  ASSERT_EQ(avifDecoderNextImage(decoder.get()), AVIF_RESULT_OK);
+  ASSERT_GT(decoder->image->icc.size, 0u);
+  ASSERT_GT(decoder->image->exif.size, 0u);
+  ASSERT_GT(decoder->image->xmp.size, 0u);
+}
+
 TEST(DecoderTest, ParseExifNonZeroTiffOffset) {
   auto decoder = CreateDecoder("paris_exif_non_zero_tiff_offset.avif");
   ASSERT_NE(decoder, nullptr);

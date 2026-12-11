@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::internal_utils::stream::*;
-#[cfg(feature = "png")]
+#[cfg(any(feature = "png", feature = "jpeg", feature = "capi"))]
 use crate::internal_utils::*;
 use crate::parser::mp4box::BoxSize;
 use crate::*;
@@ -55,7 +55,7 @@ pub(crate) fn parse(stream: &mut IStream) -> AvifResult<()> {
     Ok(())
 }
 
-#[cfg(feature = "png")]
+#[cfg(any(feature = "png", feature = "jpeg", feature = "capi"))]
 pub(crate) fn get_orientation_offset(exif: &[u8]) -> AvifResult<Option<usize>> {
     let mut temp_stream = IStream::create(exif);
     let tiff_offset = usize_from_u32(parse_exif_tiff_header_offset(&mut temp_stream)?)?;
@@ -104,22 +104,31 @@ pub(crate) fn get_orientation_offset(exif: &[u8]) -> AvifResult<Option<usize>> {
     Ok(None)
 }
 
+/// Parses the Exif orientation tag and returns `(irot_angle, imir_axis)`.
+/// Returns `Err(AvifError::InvalidExifPayload)` if the Exif payload is invalid or truncated,
+/// and `Ok((None, None))` if no valid orientation tag is present or the orientation is 1.
+#[cfg(any(feature = "jpeg", feature = "capi"))]
+pub(crate) fn parse_orientation(exif: &[u8]) -> AvifResult<(Option<u8>, Option<u8>)> {
+    let Some(offset) = get_orientation_offset(exif)? else {
+        return Ok((None, None));
+    };
+    let orientation = exif.get(offset).ok_or(AvifError::InvalidExifPayload)?;
+    Ok(match orientation {
+        2 => (None, Some(1)),
+        3 => (Some(2), None),
+        4 => (None, Some(0)),
+        5 => (Some(1), Some(0)),
+        6 => (Some(3), None),
+        7 => (Some(3), Some(0)),
+        8 => (Some(1), None),
+        _ => (None, None),
+    })
+}
+
 /// The return value is a tuple containing (irot_angle, imir_axis).
 #[cfg(feature = "jpeg")]
 pub(crate) fn get_orientation(exif: &[u8]) -> AvifResult<(Option<u8>, Option<u8>)> {
-    Ok(match get_orientation_offset(exif) {
-        Ok(Some(offset)) => match exif.get(offset).ok_or(AvifError::InvalidExifPayload)? {
-            2 => (None, Some(1)),
-            3 => (Some(2), None),
-            4 => (None, Some(0)),
-            5 => (Some(1), Some(0)),
-            6 => (Some(3), None),
-            7 => (Some(3), Some(0)),
-            8 => (Some(1), None),
-            _ => (None, None),
-        },
-        _ => (None, None),
-    })
+    Ok(parse_orientation(exif).unwrap_or((None, None)))
 }
 
 #[cfg(feature = "png")]

@@ -159,9 +159,6 @@ impl From<&Image> for avifImage {
     fn from(image: &Image) -> Self {
         let mut dst_image = avifImage::default();
         dst_image.copy_properties_from(image);
-        dst_image.icc = (&image.icc).into();
-        dst_image.exif = (&image.exif).into();
-        dst_image.xmp = (&image.xmp).into();
         for i in 0usize..AVIF_PLANE_COUNT_YUV {
             if !image.has_plane(i.into()) {
                 continue;
@@ -180,6 +177,35 @@ impl From<&Image> for avifImage {
             }
         }
         dst_image
+    }
+}
+
+impl avifImage {
+    pub(crate) fn copy_metadata_from(&mut self, image: &Image) -> avifResult {
+        let copy_slice = |dst: &mut avifRWData, src: &[u8]| -> avifResult {
+            // SAFETY: `dst` is a valid mutable `avifRWData` owned by `self`, and `src` is a valid
+            // Rust slice.
+            unsafe { crabby_avifRWDataSet(dst, src.as_ptr(), src.len()) }
+        };
+        let res = copy_slice(&mut self.icc, &image.icc);
+        if res != avifResult::Ok {
+            return res;
+        }
+        let res = copy_slice(&mut self.exif, &image.exif);
+        if res != avifResult::Ok {
+            return res;
+        }
+        copy_slice(&mut self.xmp, &image.xmp)
+    }
+
+    pub(crate) fn free_metadata(&mut self) {
+        // SAFETY: `self.{icc,exif,xmp}` are valid `avifRWData` fields whose non-null buffers were
+        // allocated by `crabby_avifRWDataRealloc` / `crabby_avifRWDataSet`.
+        unsafe {
+            crabby_avifRWDataFree(&mut self.icc);
+            crabby_avifRWDataFree(&mut self.exif);
+            crabby_avifRWDataFree(&mut self.xmp);
+        }
     }
 }
 
@@ -1002,11 +1028,18 @@ pub unsafe extern "C" fn crabby_avifImageSetViewRect(
     avifResult::Ok
 }
 
+/// Sets Exif metadata and extracts Exif orientation into `transformFlags`, `irot`, and `imir`
+/// when the Exif payload is valid (leaving them unchanged if Exif is empty or invalid).
+///
 /// # Safety
 /// - If `image` is non-null, it must point to a valid, mutable [`avifImage`] whose `exif` field is
 ///   either empty/default or managed by `crabby_avifRWData*`.
-/// - If `exif` is non-null and `exifSize > 0`, `exif` must point to at least `exifSize` initialized
-///   bytes valid for reads for the duration of this call (disjoint from `image.exif`).
+/// - When `exifSize > 0`, `exif` (if non-null) must point to at least `exifSize` initialized bytes
+///   valid for reads for the duration of this call (`exifSize <= isize::MAX`, and may alias
+///   `image.exif.data`).
+/// - When `exifSize == 0`, `exif` is not dereferenced (may be null) and any existing `exif` buffer
+///   is freed. Passing null for `image`, or null for `exif` when `exifSize > 0`, returns
+///   `avifResult::InvalidArgument`.
 #[no_mangle]
 pub unsafe extern "C" fn crabby_avifImageSetMetadataExif(
     image: *mut avifImage,
@@ -1014,20 +1047,39 @@ pub unsafe extern "C" fn crabby_avifImageSetMetadataExif(
     exifSize: usize,
 ) -> avifResult {
     check_pointer!(image);
-    if exif.is_null() || exifSize == 0 {
-        return avifResult::Ok;
-    }
     let image = deref_mut!(image);
-    // SAFETY: `&mut image.exif` is a valid mutable `avifRWData`, and `exif` is non-null and valid
-    // for reads of `exifSize` (`> 0`) bytes by caller precondition.
-    unsafe { crabby_avifRWDataSet(&mut image.exif, exif, exifSize) }
+    // SAFETY: `&mut image.exif` is a valid mutable `avifRWData`, and caller preconditions for
+    // `exif` and `exifSize` match `crabby_avifRWDataSet`.
+    let res = unsafe { crabby_avifRWDataSet(&mut image.exif, exif, exifSize) };
+    if res != avifResult::Ok {
+        return res;
+    }
+    if image.exif.size > 0 && check_slice_from_raw_parts_safety(image.exif.data, image.exif.size) {
+        // SAFETY: `crabby_avifRWDataSet` just succeeded with `image.exif.size > 0` and
+        // `check_slice_from_raw_parts_safety` verified `image.exif.data` is non-null and
+        // `image.exif.size <= isize::MAX`, pointing to initialized bytes owned by `image.exif`.
+        let exif_slice = unsafe { std::slice::from_raw_parts(image.exif.data, image.exif.size) };
+        if let Ok((irot_angle, imir_axis)) = crate::parser::exif::parse_orientation(exif_slice) {
+            let other_flags = image.transformFlags & !(AVIF_TRANSFORM_IROT | AVIF_TRANSFORM_IMIR);
+            image.transformFlags = other_flags
+                | if irot_angle.is_some() { AVIF_TRANSFORM_IROT } else { 0 }
+                | if imir_axis.is_some() { AVIF_TRANSFORM_IMIR } else { 0 };
+            image.irot.angle = irot_angle.unwrap_or(0);
+            image.imir.axis = imir_axis.unwrap_or(0);
+        }
+    }
+    avifResult::Ok
 }
 
 /// # Safety
 /// - If `image` is non-null, it must point to a valid, mutable [`avifImage`] whose `xmp` field is
 ///   either empty/default or managed by `crabby_avifRWData*`.
-/// - If `xmp` is non-null and `xmpSize > 0`, `xmp` must point to at least `xmpSize` initialized
-///   bytes valid for reads for the duration of this call (disjoint from `image.xmp`).
+/// - When `xmpSize > 0`, `xmp` (if non-null) must point to at least `xmpSize` initialized bytes
+///   valid for reads for the duration of this call (`xmpSize <= isize::MAX`, and may alias
+///   `image.xmp.data`).
+/// - When `xmpSize == 0`, `xmp` is not dereferenced (may be null) and any existing `xmp` buffer is
+///   freed. Passing null for `image`, or null for `xmp` when `xmpSize > 0`, returns
+///   `avifResult::InvalidArgument`.
 #[no_mangle]
 pub unsafe extern "C" fn crabby_avifImageSetMetadataXMP(
     image: *mut avifImage,
@@ -1035,20 +1087,21 @@ pub unsafe extern "C" fn crabby_avifImageSetMetadataXMP(
     xmpSize: usize,
 ) -> avifResult {
     check_pointer!(image);
-    if xmp.is_null() || xmpSize == 0 {
-        return avifResult::Ok;
-    }
     let image = deref_mut!(image);
-    // SAFETY: `&mut image.xmp` is a valid mutable `avifRWData`, and `xmp` is non-null and valid
-    // for reads of `xmpSize` (`> 0`) bytes by caller precondition.
+    // SAFETY: `&mut image.xmp` is a valid mutable `avifRWData`, and caller preconditions for
+    // `xmp` and `xmpSize` match `crabby_avifRWDataSet`.
     unsafe { crabby_avifRWDataSet(&mut image.xmp, xmp, xmpSize) }
 }
 
 /// # Safety
 /// - If `image` is non-null, it must point to a valid, mutable [`avifImage`] whose `icc` field is
 ///   either empty/default or managed by `crabby_avifRWData*`.
-/// - If `icc` is non-null and `iccSize > 0`, `icc` must point to at least `iccSize` initialized
-///   bytes valid for reads for the duration of this call (disjoint from `image.icc`).
+/// - When `iccSize > 0`, `icc` (if non-null) must point to at least `iccSize` initialized bytes
+///   valid for reads for the duration of this call (`iccSize <= isize::MAX`, and may alias
+///   `image.icc.data`).
+/// - When `iccSize == 0`, `icc` is not dereferenced (may be null) and any existing `icc` buffer is
+///   freed. Passing null for `image`, or null for `icc` when `iccSize > 0`, returns
+///   `avifResult::InvalidArgument`.
 #[no_mangle]
 pub unsafe extern "C" fn crabby_avifImageSetProfileICC(
     image: *mut avifImage,
@@ -1056,11 +1109,8 @@ pub unsafe extern "C" fn crabby_avifImageSetProfileICC(
     iccSize: usize,
 ) -> avifResult {
     check_pointer!(image);
-    if icc.is_null() || iccSize == 0 {
-        return avifResult::Ok;
-    }
     let image = deref_mut!(image);
-    // SAFETY: `&mut image.icc` is a valid mutable `avifRWData`, and `icc` is non-null and valid
-    // for reads of `iccSize` (`> 0`) bytes by caller precondition.
+    // SAFETY: `&mut image.icc` is a valid mutable `avifRWData`, and caller preconditions for
+    // `icc` and `iccSize` match `crabby_avifRWDataSet`.
     unsafe { crabby_avifRWDataSet(&mut image.icc, icc, iccSize) }
 }

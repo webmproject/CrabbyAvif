@@ -1045,25 +1045,40 @@ avifResult crabby_avifImageSetViewRect(avifImage *dstImage,
                                        const avifImage *srcImage,
                                        const avifCropRect *rect);
 
+/// Sets Exif metadata and extracts Exif orientation into `transformFlags`, `irot`, and `imir`
+/// when the Exif payload is valid (leaving them unchanged if Exif is empty or invalid).
+///
 /// # Safety
 /// - If `image` is non-null, it must point to a valid, mutable [`avifImage`] whose `exif` field is
 ///   either empty/default or managed by `crabby_avifRWData*`.
-/// - If `exif` is non-null and `exifSize > 0`, `exif` must point to at least `exifSize` initialized
-///   bytes valid for reads for the duration of this call (disjoint from `image.exif`).
+/// - When `exifSize > 0`, `exif` (if non-null) must point to at least `exifSize` initialized bytes
+///   valid for reads for the duration of this call (`exifSize <= isize::MAX`, and may alias
+///   `image.exif.data`).
+/// - When `exifSize == 0`, `exif` is not dereferenced (may be null) and any existing `exif` buffer
+///   is freed. Passing null for `image`, or null for `exif` when `exifSize > 0`, returns
+///   `avifResult::InvalidArgument`.
 avifResult crabby_avifImageSetMetadataExif(avifImage *image, const uint8_t *exif, size_t exifSize);
 
 /// # Safety
 /// - If `image` is non-null, it must point to a valid, mutable [`avifImage`] whose `xmp` field is
 ///   either empty/default or managed by `crabby_avifRWData*`.
-/// - If `xmp` is non-null and `xmpSize > 0`, `xmp` must point to at least `xmpSize` initialized
-///   bytes valid for reads for the duration of this call (disjoint from `image.xmp`).
+/// - When `xmpSize > 0`, `xmp` (if non-null) must point to at least `xmpSize` initialized bytes
+///   valid for reads for the duration of this call (`xmpSize <= isize::MAX`, and may alias
+///   `image.xmp.data`).
+/// - When `xmpSize == 0`, `xmp` is not dereferenced (may be null) and any existing `xmp` buffer is
+///   freed. Passing null for `image`, or null for `xmp` when `xmpSize > 0`, returns
+///   `avifResult::InvalidArgument`.
 avifResult crabby_avifImageSetMetadataXMP(avifImage *image, const uint8_t *xmp, size_t xmpSize);
 
 /// # Safety
 /// - If `image` is non-null, it must point to a valid, mutable [`avifImage`] whose `icc` field is
 ///   either empty/default or managed by `crabby_avifRWData*`.
-/// - If `icc` is non-null and `iccSize > 0`, `icc` must point to at least `iccSize` initialized
-///   bytes valid for reads for the duration of this call (disjoint from `image.icc`).
+/// - When `iccSize > 0`, `icc` (if non-null) must point to at least `iccSize` initialized bytes
+///   valid for reads for the duration of this call (`iccSize <= isize::MAX`, and may alias
+///   `image.icc.data`).
+/// - When `iccSize == 0`, `icc` is not dereferenced (may be null) and any existing `icc` buffer is
+///   freed. Passing null for `image`, or null for `icc` when `iccSize > 0`, returns
+///   `avifResult::InvalidArgument`.
 avifResult crabby_avifImageSetProfileICC(avifImage *image, const uint8_t *icc, size_t iccSize);
 
 /// # Safety
