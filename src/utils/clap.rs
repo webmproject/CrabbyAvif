@@ -354,4 +354,23 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn clap_i32_min_offset() {
+        let clap = CleanAperture {
+            width: UFraction(2, 1),
+            height: UFraction(2, 1),
+            horiz_off: UFraction(i32::MIN as u32, 1),
+            vert_off: UFraction(0, 1),
+        };
+        assert!(CropRect::create_from(&clap, 2, 2, PixelFormat::Yuv444).is_err());
+
+        let clap_sub = CleanAperture {
+            width: UFraction((i32::MAX - 1) as u32, 1),
+            height: UFraction(2, 1),
+            horiz_off: UFraction((-1_073_741_826_i32) as u32, 1),
+            vert_off: UFraction(0, 1),
+        };
+        assert!(CropRect::create_from(&clap_sub, 2, 2, PixelFormat::Yuv444).is_err());
+    }
 }

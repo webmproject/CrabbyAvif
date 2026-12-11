@@ -157,15 +157,15 @@ impl IFraction {
         }
     }
 
-    fn gcd(a: i32, b: i32) -> i32 {
-        let mut a = if a < 0 { -a as i64 } else { a as i64 };
-        let mut b = if b < 0 { -b as i64 } else { b as i64 };
+    fn gcd(a: i32, b: i32) -> i64 {
+        let mut a = (a as i64).abs();
+        let mut b = (b as i64).abs();
         while b != 0 {
             let r = a % b;
             a = b;
             b = r;
         }
-        a as i32
+        a
     }
 
     pub(crate) fn simplified(n: i32, d: i32) -> Self {
@@ -177,8 +177,8 @@ impl IFraction {
     pub(crate) fn simplify(&mut self) {
         let gcd = Self::gcd(self.0, self.1);
         if gcd > 1 {
-            self.0 /= gcd;
-            self.1 /= gcd;
+            self.0 = (self.0 as i64 / gcd) as i32;
+            self.1 = (self.1 as i64 / gcd) as i32;
         }
     }
 
@@ -266,5 +266,26 @@ mod tests {
         assert!(near_neg_one.0 < 0 && near_neg_one.1 > 0);
         assert_eq!(Fraction::from(f64::NAN), Fraction(0, 0));
         assert_eq!(Fraction::from(f64::NEG_INFINITY), Fraction(0, 0));
+    }
+
+    #[test]
+    fn ifraction_gcd_i32_min() {
+        assert_eq!(IFraction::simplified(i32::MIN, 1), IFraction(i32::MIN, 1));
+        assert_eq!(IFraction::simplified(1, i32::MIN), IFraction(1, i32::MIN));
+        assert_eq!(
+            IFraction::simplified(i32::MIN, 2),
+            IFraction(i32::MIN / 2, 1)
+        );
+        assert_eq!(IFraction::simplified(i32::MIN, i32::MIN), IFraction(-1, -1));
+        assert_eq!(IFraction::simplified(i32::MIN, 0), IFraction(-1, 0));
+        assert_eq!(IFraction::simplified(0, i32::MIN), IFraction(0, -1));
+
+        let mut f = IFraction(i32::MIN + 1, 1);
+        assert!(f.sub(&IFraction(1, 1)).is_ok());
+        assert_eq!(f, IFraction(i32::MIN, 1));
+
+        let mut g = IFraction(i32::MIN + 1, 1);
+        assert!(g.add(&IFraction(-1, 1)).is_ok());
+        assert_eq!(g, IFraction(i32::MIN, 1));
     }
 }
