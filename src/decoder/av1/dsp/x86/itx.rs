@@ -34,7 +34,13 @@ mod hbd_avx2;
 mod kernels;
 mod s16;
 
-use simd_tokens::Avx2Token;
+use std::arch::x86_64::*;
+
+use safe_unaligned_simd::x86_64::{
+    _mm_loadu_si128, _mm_loadu_si32, _mm_loadu_si64, _mm_storeu_si128, _mm_storeu_si32,
+    _mm_storeu_si64,
+};
+use simd_tokens::{simd_entry, Avx2Token, SimdToken};
 
 use super::Tier;
 use crate::decoder::av1::dsp::itx::{
@@ -240,6 +246,233 @@ pub(super) fn init_u16(dsp: &mut Dsp<u16>, bd: u32, tier: Tier) {
     if bd == 12 && tier.avx2().is_some() {
         dsp.itx = Some(&HBD12_AVX2);
     }
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn transpose4_128(m: [__m128i; 4]) -> [__m128i; 4] {
+    let t0 = _mm_unpacklo_epi32(m[0], m[1]);
+    let t1 = _mm_unpackhi_epi32(m[0], m[1]);
+    let t2 = _mm_unpacklo_epi32(m[2], m[3]);
+    let t3 = _mm_unpackhi_epi32(m[2], m[3]);
+    [
+        _mm_unpacklo_epi64(t0, t2),
+        _mm_unpackhi_epi64(t0, t2),
+        _mm_unpacklo_epi64(t1, t3),
+        _mm_unpackhi_epi64(t1, t3),
+    ]
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn iwht4_128<const SHIFT: i32>(t: [__m128i; 4]) -> [__m128i; 4] {
+    let mut a = if SHIFT == 0 { t[0] } else { _mm_srai_epi32::<SHIFT>(t[0]) };
+    let mut c = if SHIFT == 0 { t[1] } else { _mm_srai_epi32::<SHIFT>(t[1]) };
+    let mut d = if SHIFT == 0 { t[2] } else { _mm_srai_epi32::<SHIFT>(t[2]) };
+    let mut b = if SHIFT == 0 { t[3] } else { _mm_srai_epi32::<SHIFT>(t[3]) };
+    a = _mm_add_epi32(a, c);
+    d = _mm_sub_epi32(d, b);
+    let e = _mm_srai_epi32::<1>(_mm_sub_epi32(a, d));
+    b = _mm_sub_epi32(e, b);
+    c = _mm_sub_epi32(e, c);
+    a = _mm_sub_epi32(a, b);
+    d = _mm_add_epi32(d, c);
+    [a, b, c, d]
+}
+
+/// Lossless 8-bit 4x4 Walsh-Hadamard reconstruction directly from `i16`
+/// coefficients, widening to `i32` before `iwht4` for overflow-free exactness
+/// and zeroing `coeffs[..16]` in place. Returns `false` if `dst` is too small.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) fn inv_wht4x4_add_u8_avx2_inner(
+    dst: &mut [u8],
+    stride: usize,
+    coeffs: &mut [i16; 1024],
+) -> bool {
+    let Some(need) = stride.checked_mul(3).and_then(|n| n.checked_add(4)) else {
+        return false;
+    };
+    if stride < 4 {
+        return false;
+    }
+    let Some(dst) = dst.get_mut(..need) else {
+        return false;
+    };
+    let Some(c) = coeffs.first_chunk_mut::<16>() else {
+        return false;
+    };
+    let (c01, c23) = c.split_at_mut(8);
+    let (c0, c1) = c01.split_at_mut(4);
+    let (c2, c3) = c23.split_at_mut(4);
+    let (Some(c0), Some(c1), Some(c2), Some(c3)) = (
+        c0.first_chunk_mut::<4>(),
+        c1.first_chunk_mut::<4>(),
+        c2.first_chunk_mut::<4>(),
+        c3.first_chunk_mut::<4>(),
+    ) else {
+        return false;
+    };
+    let rows = [
+        _mm_cvtepi16_epi32(_mm_loadu_si64(c0)),
+        _mm_cvtepi16_epi32(_mm_loadu_si64(c1)),
+        _mm_cvtepi16_epi32(_mm_loadu_si64(c2)),
+        _mm_cvtepi16_epi32(_mm_loadu_si64(c3)),
+    ];
+    let (Some(c01), Some(c23)) = (c01.first_chunk_mut::<8>(), c23.first_chunk_mut::<8>()) else {
+        return false;
+    };
+    let z128 = _mm_setzero_si128();
+    _mm_storeu_si128(c01, z128);
+    _mm_storeu_si128(c23, z128);
+    let o = iwht4_128::<2>(transpose4_128(rows));
+    let lo = _mm_set1_epi32(-(1 << 15));
+    let hi = _mm_set1_epi32((1 << 15) - 1);
+    let o = [
+        _mm_min_epi32(_mm_max_epi32(o[0], lo), hi),
+        _mm_min_epi32(_mm_max_epi32(o[1], lo), hi),
+        _mm_min_epi32(_mm_max_epi32(o[2], lo), hi),
+        _mm_min_epi32(_mm_max_epi32(o[3], lo), hi),
+    ];
+    let r = iwht4_128::<0>(transpose4_128(o));
+    let r01 = _mm_packs_epi32(r[0], r[1]);
+    let r23 = _mm_packs_epi32(r[2], r[3]);
+    let (top, bot) = dst.split_at_mut(2 * stride);
+    let (d0, d1) = top.split_at_mut(stride);
+    let (d2, d3) = bot.split_at_mut(stride);
+    let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
+        d0.first_chunk_mut::<4>(),
+        d1.first_chunk_mut::<4>(),
+        d2.first_chunk_mut::<4>(),
+        d3.first_chunk_mut::<4>(),
+    ) else {
+        return false;
+    };
+    let p0 = _mm_loadu_si32(d0);
+    let p1 = _mm_loadu_si32(d1);
+    let p2 = _mm_loadu_si32(d2);
+    let p3 = _mm_loadu_si32(d3);
+    let p01 = _mm_cvtepu8_epi16(_mm_unpacklo_epi32(p0, p1));
+    let p23 = _mm_cvtepu8_epi16(_mm_unpacklo_epi32(p2, p3));
+    let s01 = _mm_adds_epi16(p01, r01);
+    let s23 = _mm_adds_epi16(p23, r23);
+    let packed = _mm_packus_epi16(s01, s23);
+    _mm_storeu_si32(d0, packed);
+    *d1 = _mm_extract_epi32::<1>(packed).to_ne_bytes();
+    *d2 = _mm_extract_epi32::<2>(packed).to_ne_bytes();
+    *d3 = _mm_extract_epi32::<3>(packed).to_ne_bytes();
+    true
+}
+
+/// Lossless 8/10/12-bit (`u16`) 4x4 Walsh-Hadamard reconstruction directly
+/// from `i32` coefficients with exact `col_range = (bd + 6).max(16)` clamping,
+/// zeroing `coeffs[..16]` in place. Returns `false` if `dst` is too small.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) fn inv_wht4x4_add_u16_avx2_inner(
+    dst: &mut [u16],
+    stride: usize,
+    coeffs: &mut [i32; 1024],
+    bd: u32,
+) -> bool {
+    let Some(need) = stride.checked_mul(3).and_then(|n| n.checked_add(4)) else {
+        return false;
+    };
+    if stride < 4 {
+        return false;
+    }
+    let Some(dst) = dst.get_mut(..need) else {
+        return false;
+    };
+    let Some(c) = coeffs.first_chunk_mut::<16>() else {
+        return false;
+    };
+    let (c01, c23) = c.split_at_mut(8);
+    let (c0, c1) = c01.split_at_mut(4);
+    let (c2, c3) = c23.split_at_mut(4);
+    let (Some(c0), Some(c1), Some(c2), Some(c3)) = (
+        c0.first_chunk_mut::<4>(),
+        c1.first_chunk_mut::<4>(),
+        c2.first_chunk_mut::<4>(),
+        c3.first_chunk_mut::<4>(),
+    ) else {
+        return false;
+    };
+    let rows = [
+        _mm_loadu_si128(c0),
+        _mm_loadu_si128(c1),
+        _mm_loadu_si128(c2),
+        _mm_loadu_si128(c3),
+    ];
+    let z128 = _mm_setzero_si128();
+    _mm_storeu_si128(c0, z128);
+    _mm_storeu_si128(c1, z128);
+    _mm_storeu_si128(c2, z128);
+    _mm_storeu_si128(c3, z128);
+    let o = iwht4_128::<2>(transpose4_128(rows));
+    let col_range = (bd + 6).max(16);
+    let lo = _mm_set1_epi32(-(1 << (col_range - 1)));
+    let hi = _mm_set1_epi32((1 << (col_range - 1)) - 1);
+    let o = [
+        _mm_min_epi32(_mm_max_epi32(o[0], lo), hi),
+        _mm_min_epi32(_mm_max_epi32(o[1], lo), hi),
+        _mm_min_epi32(_mm_max_epi32(o[2], lo), hi),
+        _mm_min_epi32(_mm_max_epi32(o[3], lo), hi),
+    ];
+    let r = iwht4_128::<0>(transpose4_128(o));
+    let (top, bot) = dst.split_at_mut(2 * stride);
+    let (d0, d1) = top.split_at_mut(stride);
+    let (d2, d3) = bot.split_at_mut(stride);
+    let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
+        d0.first_chunk_mut::<4>(),
+        d1.first_chunk_mut::<4>(),
+        d2.first_chunk_mut::<4>(),
+        d3.first_chunk_mut::<4>(),
+    ) else {
+        return false;
+    };
+    let p0 = _mm_cvtepu16_epi32(_mm_loadu_si64(d0));
+    let p1 = _mm_cvtepu16_epi32(_mm_loadu_si64(d1));
+    let p2 = _mm_cvtepu16_epi32(_mm_loadu_si64(d2));
+    let p3 = _mm_cvtepu16_epi32(_mm_loadu_si64(d3));
+    let z = _mm_setzero_si128();
+    let max = _mm_set1_epi32((1 << bd) - 1);
+    let s0 = _mm_min_epi32(_mm_max_epi32(_mm_add_epi32(p0, r[0]), z), max);
+    let s1 = _mm_min_epi32(_mm_max_epi32(_mm_add_epi32(p1, r[1]), z), max);
+    let s2 = _mm_min_epi32(_mm_max_epi32(_mm_add_epi32(p2, r[2]), z), max);
+    let s3 = _mm_min_epi32(_mm_max_epi32(_mm_add_epi32(p3, r[3]), z), max);
+    let p01 = _mm_packus_epi32(s0, s1);
+    let p23 = _mm_packus_epi32(s2, s3);
+    _mm_storeu_si64(d0, p01);
+    _mm_storeu_si64(d1, _mm_unpackhi_epi64(p01, p01));
+    _mm_storeu_si64(d2, p23);
+    _mm_storeu_si64(d3, _mm_unpackhi_epi64(p23, p23));
+    true
+}
+
+/// Safe AVX2 entry point for [`inv_wht4x4_add_u8_avx2_inner`].
+#[simd_entry]
+#[target_feature(enable = "avx2")]
+pub(crate) fn inv_wht4x4_add_u8_avx2(
+    dst: &mut [u8],
+    stride: usize,
+    coeffs: &mut [i16; 1024],
+    _token: impl SimdToken,
+) -> bool {
+    inv_wht4x4_add_u8_avx2_inner(dst, stride, coeffs)
+}
+
+/// Safe AVX2 entry point for [`inv_wht4x4_add_u16_avx2_inner`].
+#[simd_entry]
+#[target_feature(enable = "avx2")]
+pub(crate) fn inv_wht4x4_add_u16_avx2(
+    dst: &mut [u16],
+    stride: usize,
+    coeffs: &mut [i32; 1024],
+    bd: u32,
+    _token: impl SimdToken,
+) -> bool {
+    inv_wht4x4_add_u16_avx2_inner(dst, stride, coeffs, bd)
 }
 
 #[cfg(test)]

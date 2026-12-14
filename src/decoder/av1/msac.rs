@@ -370,8 +370,8 @@ fn inc_count(count: u16) -> u16 {
 
 const MR4_BASE: u32 = 0x0fff_0fff;
 const MR5_BASE: u64 = 0x07ff_07ff_07ff_07ff;
-const MR7_64: u64 = 0x0000_00ff_00ff_00ff;
-const MR5_64: u64 = 0x0000_03ff_03ff_03ff;
+const MR7_64: u64 = 0x0000_01ff_01ff_01ff;
+const MR5_64: u64 = 0x0000_07ff_07ff_07ff;
 const M1_ALL: u64 = 0x0000_0001_0001_0001;
 const TOP3_64: u64 = 0x0000_8000_8000_8000;
 
@@ -398,6 +398,44 @@ fn adapt5_m(f: u64, m1: u64) -> u64 {
         let add = (m1 << (10 - r_idx)) | (1u64 << 58);
         t.wrapping_add(add).wrapping_sub((t >> (5 + r_idx)) & mr)
     }
+}
+
+/// Computes all three 16-bit threshold lanes `[v0, v1, v2, 0]` of a `CdfRow5`
+/// with a single `u64` multiply by rewriting `((128 + r_lo) * q_i) >> 1` as
+/// `64 * q_i + ((r_lo * q_i) >> 1)`.
+#[cfg(any(target_arch = "x86_64", test))]
+#[inline(always)]
+fn thresh5_packed(f: u64, rng: u32) -> u64 {
+    let m = f & 0x0000_FFC0_FFC0_FFC0u64;
+    let r_lo = ((rng >> 8) & 127) as u64;
+    let prod = (m >> 6).wrapping_mul(r_lo);
+    m.wrapping_add(0x0000_0004_0008_000Cu64)
+        .wrapping_add((prod >> 1) & 0x0000_7FFF_7FFF_7FFFu64)
+}
+
+/// Extracts `(u, v, m1)` for `val in 0..=3` from packed thresholds
+/// `vp = [v0, v1, v2, 0]` by shifting `[rng, v0, v1, v2]` right by `val * 16`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn extract5_range(vp: u64, rng: u32, val: u32) -> (u32, u32, u64) {
+    let sh = val << 4;
+    let s = ((vp << 16) | (rng as u64)) >> sh;
+    let u = s as u16 as u32;
+    let v = (s >> 16) as u16 as u32;
+    let m1 = M1_ALL >> (48 - sh);
+    (u, v, m1)
+}
+
+/// Computes both 16-bit threshold lanes `[v0, v1]` of a 3-symbol CDF with a
+/// single `u32` multiply.
+#[cfg(any(target_arch = "x86_64", test))]
+#[inline(always)]
+fn thresh4_packed(f: u32, rng: u32) -> u32 {
+    let m = f & 0xFFC0_FFC0u32;
+    let r_lo = (rng >> 8) & 127;
+    let prod = (m >> 6).wrapping_mul(r_lo);
+    m.wrapping_add(0x0004_0008u32)
+        .wrapping_add((prod >> 1) & 0x7FFF_7FFFu32)
 }
 
 use crate::decoder::av1::tables::cdf::{CdfRow16, CdfRow3, CdfRow5, CdfRow8, CdfRow9};
@@ -1418,35 +1456,53 @@ impl<'a> SymbolDecoder<'a> {
     /// `symbol_n::<4>` for loops specialized on the adaptation flag.
     #[inline(always)]
     pub fn symbol4_c<const UPD: bool, const HOT: bool>(&mut self, cdf: &mut [u16; 4]) -> u32 {
-        use std::hint::select_unpredictable as sel;
         let c = (self.dif >> (WIN_SIZE - 16)) as u32;
-        let r = self.rng >> 8;
         let x = (cdf[0] as u32) | ((cdf[1] as u32) << 16);
         let f = 0x8000_8000u32.wrapping_sub(x);
-        let v0 = ((r.wrapping_mul((f >> 6) & 0x3ff)) >> 1).wrapping_add(8);
-        let v1 = ((r.wrapping_mul(f >> 22)) >> 1).wrapping_add(4);
-        let c0 = lt(c, v0);
-        let c1 = lt(c, v1);
-        let val0 = c0 as u32;
-        let u0 = sel(c0, v0, self.rng);
-        let vv0 = sel(c0, v1, v0);
-        let nm0 = sel(c0, 0x0001_0000u32, 0x0001_0001u32);
-
-        let val = val0.wrapping_add(c1 as u32);
-        let u = sel(c1, v1, u0);
-        let v = sel(c1, 0, vv0);
+        #[cfg(target_arch = "x86_64")]
+        let (val, u, v, m1) = {
+            let vp = thresh4_packed(f, self.rng);
+            let v0 = (vp as u16) as u32;
+            let v1 = vp >> 16;
+            let val = (c < v0) as u32 + (c < v1) as u32;
+            let sh = val << 4;
+            let s = (((vp as u64) << 16) | (self.rng as u64)) >> sh;
+            let u = s as u16 as u32;
+            let v = (s >> 16) as u16 as u32;
+            let m1 = (0x0001_0001u64 >> (32 - sh)) as u32;
+            (val, u, v, m1)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let (val, u, v, m1) = {
+            use std::hint::select_unpredictable as sel;
+            let r = self.rng >> 8;
+            let v0 = ((r.wrapping_mul((f >> 6) & 0x3ff)) >> 1).wrapping_add(8);
+            let v1 = ((r.wrapping_mul(f >> 22)) >> 1).wrapping_add(4);
+            let c0 = lt(c, v0);
+            let c1 = lt(c, v1);
+            let val0 = c0 as u32;
+            let u0 = sel(c0, v0, self.rng);
+            let vv0 = sel(c0, v1, v0);
+            let u = sel(c1, v1, u0);
+            let v = sel(c1, 0, vv0);
+            let m1 = (c0 as u32) | ((c1 as u32) << 16);
+            (val0.wrapping_add(c1 as u32), u, v, m1)
+        };
         let new_dif = self.dif.wrapping_sub((v as u64) << (WIN_SIZE - 16));
         let new_rng = u.wrapping_sub(v);
         if UPD {
+            // AV1 CDF entries stay strictly `< 32768` (`f in 1..=32768`), so
+            // `f.wrapping_sub(m1)` never underflows across lanes.
+            debug_assert!(cdf[0] < 32768 && cdf[1] < 32768);
             let count = cdf[3];
-            let nm1 = sel(c1, 0u32, nm0);
-            let t = x.wrapping_sub(nm1);
+            let t = f.wrapping_sub(m1);
             let r_idx = ((count as u32) >> 4).min(2);
             let mr = (MR4_BASE >> r_idx) & MR4_BASE;
             cdf[3] = inc_count(count);
-            let y = t
-                .wrapping_add(nm1 << (11 - r_idx))
+            let yf = t
+                .wrapping_add(m1 << (11 - r_idx))
                 .wrapping_sub((t >> (4 + r_idx)) & mr);
+            let y = 0x8000_8000u32.wrapping_sub(yf);
             cdf[0] = y as u16;
             cdf[1] = (y >> 16) as u16;
         }
@@ -1580,32 +1636,46 @@ impl<'a> SymbolDecoder<'a> {
     /// specialized on the adaptation flag.
     #[inline(always)]
     pub fn symbol5_c<const UPD: bool>(&mut self, cdf: &mut CdfRow5) -> u32 {
-        use std::hint::select_unpredictable as sel;
         let c = (self.dif >> (WIN_SIZE - 16)) as u32;
-        let r = self.rng >> 8;
         let f = cdf.0;
-        let v0 = ((r.wrapping_mul(((f as u32) >> 6) & 0x3ff)) >> 1).wrapping_add(12);
-        let v1 = ((r.wrapping_mul((f as u32) >> 22)) >> 1).wrapping_add(8);
-        let v2 = ((r.wrapping_mul(((f >> 38) as u32) & 0x3ff)) >> 1).wrapping_add(4);
-        let c0 = lt(c, v0);
-        let c1 = lt(c, v1);
-        let c2 = lt(c, v2);
-        let val0 = c0 as u32;
-        let u_lo = sel(c0, v0, self.rng);
-        let v_lo = sel(c0, v1, v0);
+        #[cfg(target_arch = "x86_64")]
+        let (val, u, v, m1) = {
+            let vp = thresh5_packed(f, self.rng);
+            let v0 = vp as u16 as u32;
+            let v1 = (vp >> 16) as u16 as u32;
+            let v2 = (vp >> 32) as u32;
+            let val = (c < v0) as u32 + (c < v1) as u32 + (c < v2) as u32;
+            let (u, v, m1) = extract5_range(vp, self.rng, val);
+            (val, u, v, m1)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let (val, u, v, m1) = {
+            use std::hint::select_unpredictable as sel;
+            let r = self.rng >> 8;
+            let v0 = ((r.wrapping_mul(((f as u32) >> 6) & 0x3ff)) >> 1).wrapping_add(12);
+            let v1 = ((r.wrapping_mul((f as u32) >> 22)) >> 1).wrapping_add(8);
+            let v2 = ((r.wrapping_mul(((f >> 38) as u32) & 0x3ff)) >> 1).wrapping_add(4);
+            let c0 = lt(c, v0);
+            let c1 = lt(c, v1);
+            let c2 = lt(c, v2);
+            let val0 = c0 as u32;
+            let u_lo = sel(c0, v0, self.rng);
+            let v_lo = sel(c0, v1, v0);
 
-        let val_hi = sel(c2, 3u32, 2u32);
-        let u_hi = sel(c2, v2, v1);
-        let v_hi = sel(c2, 0, v2);
-        let m_hi = sel(c2, M1_ALL, 0x0001_0001u64);
+            let val_hi = sel(c2, 3u32, 2u32);
+            let u_hi = sel(c2, v2, v1);
+            let v_hi = sel(c2, 0, v2);
+            let m_hi = sel(c2, M1_ALL, 0x0001_0001u64);
 
-        let val = sel(c1, val_hi, val0);
-        let u = sel(c1, u_hi, u_lo);
-        let v = sel(c1, v_hi, v_lo);
+            let val = sel(c1, val_hi, val0);
+            let u = sel(c1, u_hi, u_lo);
+            let v = sel(c1, v_hi, v_lo);
+            let m1 = sel(c1, m_hi, val0 as u64);
+            (val, u, v, m1)
+        };
         let new_dif = self.dif.wrapping_sub((v as u64) << (WIN_SIZE - 16));
         let new_rng = u.wrapping_sub(v);
         if UPD {
-            let m1 = sel(c1, m_hi, val0 as u64);
             cdf.0 = adapt5_m(f, m1);
         }
         self.norm_hot(new_dif, new_rng);
@@ -1627,91 +1697,137 @@ impl<'a> SymbolDecoder<'a> {
         pos: usize,
         k: &mut usize,
     ) -> (bool, u64) {
-        use std::hint::select_unpredictable as sel;
         let c = (self.dif >> (WIN_SIZE - 16)) as u32;
-        let r = self.rng >> 8;
-        let v0 = ((r.wrapping_mul(((f as u32) >> 6) & 0x3ff)) >> 1).wrapping_add(12);
-        let v1 = ((r.wrapping_mul((f as u32) >> 22)) >> 1).wrapping_add(8);
-        let v2 = ((r.wrapping_mul(((f >> 38) as u32) & 0x3ff)) >> 1).wrapping_add(4);
-        let c0 = lt(c, v0);
-        let c1 = lt(c, v1);
-        let c2 = lt(c, v2);
-        // Group all uses of c0, then c2, then c1 so each comparison only
-        // sets flags once and `m1` uses a 2-level select tree (2 cycles).
-        let val0 = c0 as u32;
-        let u_lo = sel(c0, v0, self.rng);
-        let v_lo = sel(c0, v1, v0);
-        let cur_k = *k;
-        *k = cur_k.wrapping_add(c0 as usize);
+        #[cfg(target_arch = "x86_64")]
+        let (val, is_hi, cur_k, u, v, m1) = {
+            let vp = thresh5_packed(f, self.rng);
+            let v0 = vp as u16 as u32;
+            let v1 = (vp >> 16) as u16 as u32;
+            let v2 = (vp >> 32) as u32;
+            let c0 = c < v0;
+            let c1 = c < v1;
+            let c2 = c < v2;
+            let val = c0 as u32 + c1 as u32 + c2 as u32;
+            let cur_k = *k;
+            *k = cur_k.wrapping_add(c0 as usize);
+            let (u, v, m1) = extract5_range(vp, self.rng, val);
+            (val, c2, cur_k, u, v, m1)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let (val, is_hi, cur_k, u, v, m1) = {
+            use std::hint::select_unpredictable as sel;
+            let r = self.rng >> 8;
+            let v0 = ((r.wrapping_mul(((f as u32) >> 6) & 0x3ff)) >> 1).wrapping_add(12);
+            let v1 = ((r.wrapping_mul((f as u32) >> 22)) >> 1).wrapping_add(8);
+            let v2 = ((r.wrapping_mul(((f >> 38) as u32) & 0x3ff)) >> 1).wrapping_add(4);
+            let c0 = lt(c, v0);
+            let c1 = lt(c, v1);
+            let c2 = lt(c, v2);
+            // Group all uses of c0, then c2, then c1 so each comparison only
+            // sets flags once and `m1` uses a 2-level select tree (2 cycles).
+            let val0 = c0 as u32;
+            let u_lo = sel(c0, v0, self.rng);
+            let v_lo = sel(c0, v1, v0);
+            let cur_k = *k;
+            *k = cur_k.wrapping_add(c0 as usize);
 
-        let val02 = val0.wrapping_add(c2 as u32);
-        let u_hi = sel(c2, v2, v1);
-        let v_hi = sel(c2, 0, v2);
-        let m_hi = sel(c2, M1_ALL, 0x0001_0001u64);
+            let val02 = val0.wrapping_add(c2 as u32);
+            let u_hi = sel(c2, v2, v1);
+            let v_hi = sel(c2, 0, v2);
+            let m_hi = sel(c2, M1_ALL, 0x0001_0001u64);
 
-        let val = val02.wrapping_add(c1 as u32);
-        let u = sel(c1, u_hi, u_lo);
-        let v = sel(c1, v_hi, v_lo);
+            let val = val02.wrapping_add(c1 as u32);
+            let u = sel(c1, u_hi, u_lo);
+            let v = sel(c1, v_hi, v_lo);
+            let m1 = sel(c1, m_hi, val0 as u64);
+            (val, c2, cur_k, u, v, m1)
+        };
         let new_dif = self.dif.wrapping_sub((v as u64) << (WIN_SIZE - 16));
         let new_rng = u.wrapping_sub(v);
         levels[idx & 2047] = (val.wrapping_mul(0x41)) as u8;
         nz[cur_k & 1023] = ((val as u16) << 10) | (pos as u16);
-        let new_f = if UPD {
-            let m1 = sel(c1, m_hi, val0 as u64);
-            adapt5_m(f, m1)
-        } else {
-            f
-        };
+        let new_f = if UPD { adapt5_m(f, m1) } else { f };
         self.norm_hot(new_dif, new_rng);
-        (c2, new_f)
+        (is_hi, new_f)
     }
 
     /// `hi_tok` for loops specialized on the adaptation flag.
     #[inline(always)]
     pub fn hi_tok_c<const UPD: bool>(&mut self, cdf: &mut CdfRow5) -> u32 {
-        use std::hint::select_unpredictable as sel;
         let mut f = cdf.0;
         let mut base = 3u32;
-        let (c, r, v2) = loop {
-            let c = (self.dif >> (WIN_SIZE - 16)) as u32;
-            let r = self.rng >> 8;
-            let v2 = ((r.wrapping_mul(((f >> 38) as u32) & 0x3ff)) >> 1).wrapping_add(4);
-            if !lt(c, v2) {
-                break (c, r, v2);
-            }
-            if UPD {
-                f = adapt5_m(f, M1_ALL);
-            }
-            let d = (v2.leading_zeros() ^ 16) as i32;
-            self.dif <<= (d as u32) & 63;
-            self.rng = v2 << ((d as u32) & 31);
-            self.cnt = self.cnt.wrapping_sub(d);
-            if base == 3 && self.cnt < 39 {
-                self.refill_hot();
-            }
-            base = base.wrapping_add(3);
-            if base == 15 {
-                if UPD {
-                    cdf.0 = f;
+        #[cfg(target_arch = "x86_64")]
+        let (tok, u, v, m1) = {
+            let (c, vp) = loop {
+                let c = (self.dif >> (WIN_SIZE - 16)) as u32;
+                let vp = thresh5_packed(f, self.rng);
+                let v2 = (vp >> 32) as u32;
+                if c >= v2 {
+                    break (c, vp);
                 }
-                return 15;
-            }
+                if UPD {
+                    f = adapt5_m(f, M1_ALL);
+                }
+                self.norm_hot(self.dif, v2);
+                base = base.wrapping_add(3);
+                if base == 15 {
+                    if UPD {
+                        cdf.0 = f;
+                    }
+                    return 15;
+                }
+            };
+            let v0 = vp as u16 as u32;
+            let v1 = (vp >> 16) as u16 as u32;
+            let val = (c < v0) as u32 + (c < v1) as u32;
+            let (u, v, m1) = extract5_range(vp, self.rng, val);
+            (base.wrapping_add(val), u, v, m1)
         };
-        let v0 = ((r.wrapping_mul(((f as u32) >> 6) & 0x3ff)) >> 1).wrapping_add(12);
-        let v1 = ((r.wrapping_mul((f as u32) >> 22)) >> 1).wrapping_add(8);
-        let c0 = lt(c, v0);
-        let c1 = lt(c, v1);
-        let val0 = c0 as u32;
-        let u0 = sel(c0, v0, self.rng);
-        let vv0 = sel(c0, v1, v0);
+        #[cfg(not(target_arch = "x86_64"))]
+        let (tok, u, v, m1) = {
+            use std::hint::select_unpredictable as sel;
+            let (c, r, v2) = loop {
+                let c = (self.dif >> (WIN_SIZE - 16)) as u32;
+                let r = self.rng >> 8;
+                let v2 = ((r.wrapping_mul(((f >> 38) as u32) & 0x3ff)) >> 1).wrapping_add(4);
+                if !lt(c, v2) {
+                    break (c, r, v2);
+                }
+                if UPD {
+                    f = adapt5_m(f, M1_ALL);
+                }
+                let d = (v2.leading_zeros() ^ 16) as i32;
+                self.dif <<= (d as u32) & 63;
+                self.rng = v2 << ((d as u32) & 31);
+                self.cnt = self.cnt.wrapping_sub(d);
+                if base == 3 && self.cnt < 39 {
+                    self.refill_hot();
+                }
+                base = base.wrapping_add(3);
+                if base == 15 {
+                    if UPD {
+                        cdf.0 = f;
+                    }
+                    return 15;
+                }
+            };
+            let v0 = ((r.wrapping_mul(((f as u32) >> 6) & 0x3ff)) >> 1).wrapping_add(12);
+            let v1 = ((r.wrapping_mul((f as u32) >> 22)) >> 1).wrapping_add(8);
+            let c0 = lt(c, v0);
+            let c1 = lt(c, v1);
+            let val0 = c0 as u32;
+            let u0 = sel(c0, v0, self.rng);
+            let vv0 = sel(c0, v1, v0);
 
-        let tok = base.wrapping_add(val0).wrapping_add(c1 as u32);
-        let u = sel(c1, v1, u0);
-        let v = sel(c1, v2, vv0);
+            let tok = base.wrapping_add(val0).wrapping_add(c1 as u32);
+            let u = sel(c1, v1, u0);
+            let v = sel(c1, v2, vv0);
+            let m1 = sel(c1, 0x0001_0001u64, val0 as u64);
+            (tok, u, v, m1)
+        };
         let new_dif = self.dif.wrapping_sub((v as u64) << (WIN_SIZE - 16));
         let new_rng = u.wrapping_sub(v);
         if UPD {
-            let m1 = sel(c1, 0x0001_0001u64, val0 as u64);
             cdf.0 = adapt5_m(f, m1);
         }
         self.norm_hot(new_dif, new_rng);
@@ -3091,6 +3207,181 @@ mod tests {
                 check_cdf16!(a, b, upd, 14, 15, &mut rnd);
                 check_cdf16!(a, b, upd, 15, 16, &mut rnd);
                 check_cdf16!(a, b, upd, 16, 17, &mut rnd);
+            }
+        }
+    }
+
+    #[test]
+    fn swar_threshold_formula_exact() {
+        // Exhaustively verify the single-multiply packed threshold formulas
+        // for all `q in 0..=512` (`0 <= f_i <= 32768`) and all `r8 in 128..=255`,
+        // including all lanes simultaneously at maximum (`f_i == 32768`, `r8 == 255`)
+        // to prove zero inter-lane carry.
+        for r8 in 128u32..=255 {
+            let rng = (r8 << 8) | 0xff;
+            for q in 0u32..=512 {
+                let f_lane = if q == 512 { 32768u64 } else { ((q as u64) << 6) | 63 };
+                // Pack identical max-remainder lanes plus max counter in bits 58..63.
+                let f5 = f_lane | (f_lane << 16) | (f_lane << 32) | (32u64 << 58);
+                let vp5 = thresh5_packed(f5, rng);
+                let base = (r8 * q) >> 1;
+                assert_eq!(vp5 as u16 as u32, base + 12, "r8={r8} q={q}");
+                assert_eq!((vp5 >> 16) as u16 as u32, base + 8, "r8={r8} q={q}");
+                assert_eq!((vp5 >> 32) as u16 as u32, base + 4, "r8={r8} q={q}");
+                assert_eq!(vp5 >> 48, 0, "r8={r8} q={q} leaked into lane 3");
+
+                let f4 = (f_lane as u32) | ((f_lane as u32) << 16);
+                let vp4 = thresh4_packed(f4, rng);
+                assert_eq!(vp4 as u16 as u32, base + 8, "4-sym r8={r8} q={q}");
+                assert_eq!(vp4 >> 16, base + 4, "4-sym r8={r8} q={q}");
+            }
+        }
+    }
+
+    #[test]
+    fn zero_cdf_entries_match_spec() {
+        let mut seed = 98765u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        let row5_cases = [
+            [0u16, 0, 0, 32768, 0],
+            [0u16, 0, 16000, 32768, 16],
+            [0u16, 12000, 24000, 32768, 32],
+        ];
+        let row4_cases = [[0u16, 0, 32768, 0], [0u16, 16000, 32768, 16]];
+        let mut levels = [0u8; 2200];
+        let mut nz = [0u16; 1024];
+
+        // Deterministically hit `val == 0` (`(rng & 0xff) > 12`, `c = rng - 1`)
+        // for every row5 and row4 zero-entry case so zero-entry increases
+        // (including `r_idx == 0`) are directly verified.
+        let zero_stream = [0u8; 32];
+        for &base5 in &row5_cases {
+            let mut a = SymbolDecoder::new(&zero_stream, false);
+            let mut b = SpecDecoder::new(&zero_stream);
+            let mut warm_a = [16384u16, 24576, 32768, 0];
+            let mut warm_b = warm_a;
+            assert_eq!(a.symbol4(&mut warm_a), b.symbol(&mut warm_b, true));
+
+            let mut c5_b = base5;
+            let mut c5_a = CdfRow5::from_spec(c5_b);
+            assert_eq!(
+                a.symbol5_c::<true>(&mut c5_a) as usize,
+                b.symbol(&mut c5_b, true)
+            );
+            assert!(c5_b[0] > 0, "expected row5 zero-entry increase");
+            assert_eq!(c5_a, c5_b);
+            assert_eq!(a.symbol_max_bits(), b.max_bits);
+        }
+        for &base4 in &row4_cases {
+            let mut a = SymbolDecoder::new(&zero_stream, false);
+            let mut b = SpecDecoder::new(&zero_stream);
+            let mut warm_a = [16384u16, 24576, 32768, 0];
+            let mut warm_b = warm_a;
+            assert_eq!(a.symbol4(&mut warm_a), b.symbol(&mut warm_b, true));
+
+            let mut c4a = base4;
+            let mut c4b = base4;
+            assert_eq!(
+                a.symbol4_c::<true, true>(&mut c4a) as usize,
+                b.symbol(&mut c4b, true)
+            );
+            assert!(c4b[0] > 0, "expected row4 zero-entry increase");
+            assert_eq!(c4a, c4b);
+            assert_eq!(a.symbol_max_bits(), b.max_bits);
+        }
+
+        for len in [0usize, 1, 2, 7, 9, 64] {
+            let mut data: Vec<u8> = (0..len).map(|_| rnd() as u8).collect();
+            if len >= 4 {
+                // Force both extreme ends of the unit interval in the stream.
+                data[0] = 0x00;
+                data[1] = 0xff;
+            }
+            for update in [false, true] {
+                let mut a = SymbolDecoder::new(&data, !update);
+                let mut b = SpecDecoder::new(&data);
+                let mut k = 0usize;
+                for i in 0..120 {
+                    for &base5 in &row5_cases {
+                        let mut c5_b = base5;
+                        let mut c5_a = CdfRow5::from_spec(c5_b);
+                        let sa = if update {
+                            a.symbol5_c::<true>(&mut c5_a)
+                        } else {
+                            a.symbol5_c::<false>(&mut c5_a)
+                        };
+                        let sb = b.symbol(&mut c5_b, update);
+                        assert_eq!(sa as usize, sb, "symbol5_c len {len} upd {update} iter {i}");
+                        assert_eq!(c5_a, c5_b);
+                        assert_eq!(a.symbol_max_bits(), b.max_bits);
+
+                        let mut coef_b = base5;
+                        let mut coef_a = CdfRow5::from_spec(coef_b);
+                        let idx = (rnd() % 1800) as usize;
+                        let pos = (rnd() % 1024) as usize;
+                        let k_before = k;
+                        let (is_hi, new_f) = if update {
+                            a.symbol5_coef::<true>(coef_a.0, &mut levels, &mut nz, idx, pos, &mut k)
+                        } else {
+                            a.symbol5_coef::<false>(
+                                coef_a.0,
+                                &mut levels,
+                                &mut nz,
+                                idx,
+                                pos,
+                                &mut k,
+                            )
+                        };
+                        coef_a.0 = new_f;
+                        let sb = b.symbol(&mut coef_b, update) as u32;
+                        assert_eq!(
+                            is_hi,
+                            sb == 3,
+                            "symbol5_coef len {len} upd {update} iter {i}"
+                        );
+                        assert_eq!(coef_a, coef_b);
+                        assert_eq!(levels[idx & 2047], (sb.wrapping_mul(0x41)) as u8);
+                        assert_eq!(nz[k_before & 1023], ((sb as u16) << 10) | (pos as u16));
+                        assert_eq!(k, k_before + (sb != 0) as usize);
+                        assert_eq!(a.symbol_max_bits(), b.max_bits);
+
+                        let mut br_b = base5;
+                        let mut br_a = CdfRow5::from_spec(br_b);
+                        let ta = if update {
+                            a.hi_tok_c::<true>(&mut br_a)
+                        } else {
+                            a.hi_tok_c::<false>(&mut br_a)
+                        };
+                        let mut tb = 3;
+                        for _ in 0..4 {
+                            let s = b.symbol(&mut br_b, update) as u32;
+                            tb += s;
+                            if s < 3 {
+                                break;
+                            }
+                        }
+                        assert_eq!(ta, tb, "hi_tok_c len {len} upd {update} iter {i}");
+                        assert_eq!(br_a, br_b);
+                        assert_eq!(a.symbol_max_bits(), b.max_bits);
+                    }
+                    for &base4 in &row4_cases {
+                        let mut c4a = base4;
+                        let mut c4b = base4;
+                        let sa = match (update, i % 2 == 0) {
+                            (true, true) => a.symbol4_c::<true, false>(&mut c4a),
+                            (true, false) => a.symbol4_c::<true, true>(&mut c4a),
+                            (false, true) => a.symbol4_c::<false, false>(&mut c4a),
+                            (false, false) => a.symbol4_c::<false, true>(&mut c4a),
+                        };
+                        let sb = b.symbol(&mut c4b, update);
+                        assert_eq!(sa as usize, sb, "symbol4_c len {len} upd {update} iter {i}");
+                        assert_eq!(c4a, c4b);
+                        assert_eq!(a.symbol_max_bits(), b.max_bits);
+                    }
+                }
             }
         }
     }

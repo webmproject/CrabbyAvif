@@ -664,3 +664,164 @@ fn bench_itx_real() {
         tot[2] / 1e6
     );
 }
+
+#[test]
+fn lossless_wht4x4_avx2_matches_portable() {
+    let Some(token) = Tier::detect().avx2() else {
+        return;
+    };
+    let mut rng = Rng(0x2026_1212_aaaa_bbbb);
+    // 8-bit u8 including extreme i16 inputs (i16::MIN, i16::MAX).
+    for iter in 0..512 {
+        let stride = 4 + (iter % 5) * 8;
+        let mut coeffs16 = [0i16; 1024];
+        let mut coeffs32 = [0i32; 1024];
+        for i in 0..16 {
+            let v = match iter {
+                0 => {
+                    if i % 4 < 2 {
+                        i16::MAX
+                    } else {
+                        i16::MIN
+                    }
+                }
+                1 => {
+                    if i == 0 {
+                        4
+                    } else {
+                        0
+                    }
+                }
+                _ => rng.range(i16::MIN as i64, i16::MAX as i64) as i16,
+            };
+            coeffs16[i] = v;
+            coeffs32[i] = v as i32;
+        }
+        let mut want = vec![0u8; stride * 4];
+        for px in &mut want {
+            *px = rng.range(0, 255) as u8;
+        }
+        let mut got = want.clone();
+        portable::inv_txfm_add(
+            &mut want,
+            stride,
+            &mut coeffs32,
+            TxSize::Tx4x4,
+            TxType::DCT_DCT,
+            true,
+            16,
+            8,
+        );
+        assert!(inv_wht4x4_add_u8_avx2(
+            &mut got,
+            stride,
+            &mut coeffs16,
+            token
+        ));
+        assert_eq!(got, want, "u8 iter {iter}");
+        assert!(coeffs16[..16].iter().all(|&x| x == 0));
+    }
+
+    // 8/10/12-bit u16 including full cf_max range.
+    for bd in [8u32, 10, 12] {
+        let cf_max = (1i64 << (7 + bd)) - 1;
+        let cf_min = -(1i64 << (7 + bd));
+        let px_max = (1i64 << bd) - 1;
+        for iter in 0..256 {
+            let stride = 4 + (iter % 5) * 8;
+            let mut c_want = [0i32; 1024];
+            let mut c_got = [0i32; 1024];
+            for i in 0..16 {
+                let v = if iter == 0 {
+                    if i % 2 == 0 {
+                        cf_max as i32
+                    } else {
+                        cf_min as i32
+                    }
+                } else {
+                    rng.range(cf_min, cf_max) as i32
+                };
+                c_want[i] = v;
+                c_got[i] = v;
+            }
+            let mut want = vec![0u16; stride * 4];
+            for px in &mut want {
+                *px = rng.range(0, px_max) as u16;
+            }
+            let mut got = want.clone();
+            portable::inv_txfm_add(
+                &mut want,
+                stride,
+                &mut c_want,
+                TxSize::Tx4x4,
+                TxType::DCT_DCT,
+                true,
+                16,
+                bd,
+            );
+            assert!(inv_wht4x4_add_u16_avx2(
+                &mut got, stride, &mut c_got, bd, token
+            ));
+            assert_eq!(got, want, "u16 bd={bd} iter {iter}");
+            assert!(c_got[..16].iter().all(|&x| x == 0));
+        }
+    }
+
+    // Exact minimum length (`3 * stride + 4`) succeeds; short slices and `stride < 4` fail
+    // without touching coefficients.
+    let stride = 8usize;
+    let mut coeffs16 = [7i16; 1024];
+    let mut short_u8 = vec![0u8; 3 * stride + 3];
+    assert!(!inv_wht4x4_add_u8_avx2(
+        &mut short_u8,
+        stride,
+        &mut coeffs16,
+        token
+    ));
+    assert!(coeffs16[..16].iter().all(|&x| x == 7));
+    let mut bad_stride_u8 = vec![0u8; 16];
+    assert!(!inv_wht4x4_add_u8_avx2(
+        &mut bad_stride_u8,
+        3,
+        &mut coeffs16,
+        token
+    ));
+    assert!(coeffs16[..16].iter().all(|&x| x == 7));
+    let mut exact_u8 = vec![10u8; 3 * stride + 4];
+    assert!(inv_wht4x4_add_u8_avx2(
+        &mut exact_u8,
+        stride,
+        &mut coeffs16,
+        token
+    ));
+    assert!(coeffs16[..16].iter().all(|&x| x == 0));
+
+    let mut coeffs32 = [7i32; 1024];
+    let mut short_u16 = vec![0u16; 3 * stride + 3];
+    assert!(!inv_wht4x4_add_u16_avx2(
+        &mut short_u16,
+        stride,
+        &mut coeffs32,
+        10,
+        token
+    ));
+    assert!(coeffs32[..16].iter().all(|&x| x == 7));
+    let mut bad_stride_u16 = vec![0u16; 16];
+    assert!(!inv_wht4x4_add_u16_avx2(
+        &mut bad_stride_u16,
+        3,
+        &mut coeffs32,
+        10,
+        token
+    ));
+    assert!(coeffs32[..16].iter().all(|&x| x == 7));
+    let mut exact_u16 = vec![10u16; 3 * stride + 4];
+    assert!(inv_wht4x4_add_u16_avx2(
+        &mut exact_u16,
+        stride,
+        &mut coeffs32,
+        10,
+        token
+    ));
+    assert!(coeffs32[..16].iter().all(|&x| x == 0));
+}

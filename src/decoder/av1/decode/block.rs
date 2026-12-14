@@ -22,6 +22,7 @@ use crate::decoder::av1::pixel::{ceil_log2, Pixel};
 use crate::decoder::av1::tables::block::*;
 use crate::decoder::av1::tables::cdf::CdfContext;
 use crate::decoder::av1::types::*;
+use crate::internal_utils::VecExtension;
 
 use super::state::{sgr_radius, FrameCtx, FrameState, TileState};
 
@@ -971,7 +972,6 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         Ok(())
     }
 
-    #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn residual_chroma_multi(
@@ -1003,6 +1003,17 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         if let Some(s) = self.sc.block_decoded[1].get(by0..by0 + 16) {
             saved.copy_from_slice(s);
         }
+        #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+        if cc.coefs()
+            && uv_base_x + uv_n4w * 4 <= f.max_x[1]
+            && uv_base_y + uv_n4h * 4 <= f.max_y[1]
+        {
+            if let Some(token) = x86::avx2() {
+                return self.residual_chroma_multi_avx2(
+                    cc, uv_base_x, uv_base_y, uv_plan, uv_n4w, uv_n4h, by0, &saved, token,
+                );
+            }
+        }
         for plane in 1..3 {
             if plane == 2 {
                 if let Some(d) = self.sc.block_decoded[1].get_mut(by0..by0 + 16) {
@@ -1024,11 +1035,32 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         Ok(())
     }
 
-    #[cold]
     #[inline(never)]
     fn residual_fused_slow(&mut self) -> BlockResult {
         #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
         if let Some(token) = x86::avx2() {
+            let f = self.f;
+            let b = &self.b;
+            if b.skip && !self.recon && !f.fh.allow_intrabc {
+                return Ok(());
+            }
+            let bw = b.bw4;
+            let bh = b.bh4;
+            let y_tx = if b.lossless { TxSize::Tx4x4 } else { b.tx_size };
+            let ym = TX_META[y_tx as usize];
+            let y_step_x = 1usize << ym.w4_log2.min(4);
+            let y_step_y = 1usize << ym.h4_log2.min(4);
+            let y_base_x = b.mi_col * MI_SIZE;
+            let y_base_y = b.mi_row * MI_SIZE;
+            let tree = b.is_inter && !b.lossless;
+            if !tree
+                && !b.skip
+                && (bw > y_step_x || bh > y_step_y)
+                && y_base_x + bw * 4 <= f.max_x[0]
+                && y_base_y + bh * 4 <= f.max_y[0]
+            {
+                return self.residual_multi_fused_avx2(token);
+            }
             return self.residual_fused_slow_avx2(token);
         }
         self.residual_fused_slow_body()
@@ -1211,6 +1243,16 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         // At most `32 * 32 * 3 = 3072` 4x4 transform blocks in a 128x128 coding block.
         if let super::stage::DecoderStage::Parse(log) = &mut self.stage {
             log.tx_headers.reserve(3072);
+        }
+
+        #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+        if (bw > y_step_x || bh > y_step_y)
+            && y_base_x + bw * 4 <= y_max_x
+            && y_base_y + bh * 4 <= y_max_y
+        {
+            if let Some(token) = x86::avx2() {
+                return self.residual_multi_parse_avx2(token);
+            }
         }
 
         for chunk_y in 0..height_chunks {
@@ -1969,26 +2011,8 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         let use_qm = qm_level < 15 && (self.plane_tx_type as usize) < TxType::IDTX as usize;
         let q2 = if use_qm { dc_q_qm(dc_q, qm_level, ptype, tx_sz) } else { dc_q };
         let dq_shift = (plan.dq_shift & 31) as u32;
-        let mut q = dc_tok;
-        let dq = if q < 15 {
-            // No `& 0xFFFFFF` / `cf_max` clamp needed: with `q <= 14` and
-            // QM DC weights `<= QM_MAX_DC_WEIGHT` (35, checked at compile
-            // time in tables/qm.rs) the worst case at 12-bit is
-            // `14 * ((21387 * 35 + 16) >> 5) = 327488 < cf_max = 524287`
-            // (see the `qm_dequant_fast_paths` test).
-            let d = (q.wrapping_mul(q2) >> dq_shift) as i32;
-            std::hint::select_unpredictable(sign, d.wrapping_neg(), d)
-        } else {
-            let g = self.t.msac.golomb_coef()?;
-            q = g.wrapping_add(14) & 0xFFFFF;
-            // Largest magnitude of a positive coefficient; negative ones
-            // may be one larger.
-            let cf_max = (1u64 << (7 + f.bd)) - 1;
-            let d = (((q as u64).wrapping_mul(q2 as u64) & 0xFFFFFF) >> dq_shift)
-                .min(cf_max.wrapping_add(sign as u64)) as i32;
-            std::hint::select_unpredictable(sign, d.wrapping_neg(), d)
-        };
-        Some((q, 2u8.wrapping_sub(sign as u8), dq))
+        let cf_max = (1u64 << (7 + f.bd)) - 1;
+        decode_dc_coef::<false>(&mut self.t.msac, sign, q2, dq_shift, cf_max, dc_tok)
     }
 
     #[inline(always)]
@@ -2043,159 +2067,31 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         dc_dq: i32,
         eob_has_dc: usize,
     ) -> Option<u32> {
-        #[cold]
-        #[inline(always)]
-        fn cold_hi_tok() {}
-
-        let has_dc = (eob_has_dc & 1) != 0;
-        let eob = eob_has_dc >> 1;
-        let ac_q_sh2 = ac_q << (2 - (dq_shift & 3));
         let mut m = self.t.msac.clone();
-        let sc = &mut *self.sc;
-        let mut cul_level = 0u32;
-        let mut out_idx = if PARSE && has_dc {
-            sc.parse_entries[0] = super::stage::pack_tx_entry(0, dc_dq);
-            1usize
-        } else {
-            0usize
-        };
-        let mut i = n_ac;
-        // Phase A: step bit-by-bit until `rng` locks into `(rng & 0xff) == 8`.
-        while i > 0 && !m.equi_locked() {
-            i -= 1;
-            let e = sc.nz[i & 1023] as u32;
-            let rc = (e & 0x3FF) as usize;
-            if CLS0 {
-                sc.levels[rc] = 0;
-            } else {
-                sc.levels[((rc as u32).wrapping_add((rc as u32 >> lbwl) << 2) & 2047) as usize] = 0;
-            }
-            let q = e >> 10;
-            let dq = if q < 15 {
-                let d = (q.wrapping_mul(ac_q_sh2) >> 2) as i32;
-                cul_level = cul_level.wrapping_add(q);
-                let mut tmp = 0i32;
-                m.bool_store_neg(&mut tmp, d);
-                tmp
-            } else {
-                cold_hi_tok();
-                let (q_hi, dq_hi) = m.ac_golomb(ac_q, dq_shift, cf_max);
-                if q_hi == 0 {
-                    self.t.msac.copy_state(&m);
-                    return None;
-                }
-                cul_level = cul_level.wrapping_add(q_hi & 0xFFFFF);
-                dq_hi
-            };
-            if PARSE {
-                sc.parse_entries[out_idx & 1023] = super::stage::pack_tx_entry(rc, dq);
-                out_idx += 1;
-            } else if T::MAX_BITDEPTH == 8 {
-                sc.coeffs16[rc] = dq as i16;
-            } else {
-                sc.coeffs[rc] = dq;
-            }
-        }
-        // Phase B: `rng` is locked, so `recip` and `r_sh48` are loop-invariant
-        // across all remaining signs and Golomb tokens.
-        if i > 0 {
-            let recip = m.equi_recip();
-            let r_sh48 = m.equi_r_sh48();
-            while i > 0 {
-                let t16 = m.equi_peek16_with(recip);
-                let mut sbits = (t16 as i32) << 16;
-                let max_k = i.min(16);
-                let mut k = 0usize;
-                while k < max_k {
-                    let e = sc.nz[(i - 1 - k) & 1023] as u32;
-                    let q = e >> 10;
-                    if q >= 15 {
-                        break;
-                    }
-                    let rc = (e & 0x3FF) as usize;
-                    if CLS0 {
-                        sc.levels[rc] = 0;
-                    } else {
-                        sc.levels[((rc as u32).wrapping_add((rc as u32 >> lbwl) << 2) & 2047)
-                            as usize] = 0;
-                    }
-                    let d = (q.wrapping_mul(ac_q_sh2) >> 2) as i32;
-                    cul_level = cul_level.wrapping_add(q);
-                    let dq = std::hint::select_unpredictable(sbits < 0, d, d.wrapping_neg());
-                    sbits = sbits.wrapping_shl(1);
-                    if PARSE {
-                        sc.parse_entries[out_idx & 1023] = super::stage::pack_tx_entry(rc, dq);
-                        out_idx += 1;
-                    } else if T::MAX_BITDEPTH == 8 {
-                        sc.coeffs16[rc] = dq as i16;
-                    } else {
-                        sc.coeffs[rc] = dq;
-                    }
-                    k += 1;
-                }
-                if k > 0 {
-                    m.equi_consume_with(t16, k as u32, r_sh48);
-                    i -= k;
-                }
-                if k < max_k {
-                    cold_hi_tok();
-                    i -= 1;
-                    let e = sc.nz[i & 1023] as u32;
-                    let rc = (e & 0x3FF) as usize;
-                    if CLS0 {
-                        sc.levels[rc] = 0;
-                    } else {
-                        sc.levels[((rc as u32).wrapping_add((rc as u32 >> lbwl) << 2) & 2047)
-                            as usize] = 0;
-                    }
-                    let g16 = if k == 0 { t16 } else { m.equi_peek16_with(recip) };
-                    let u = (!g16) & 0x7fff;
-                    let (q_hi, dq_hi) = if u >= 128 {
-                        let z = u.leading_zeros().wrapping_sub(17);
-                        let x = (1u32 << (z & 7))
-                            | (((!g16) >> (14u32.wrapping_sub(z << 1) & 15))
-                                & ((1u32 << (z & 7)) - 1));
-                        let q = x.wrapping_add(14);
-                        let sign = ((g16 >> 15) ^ 1) as u64;
-                        let d = (((q as u64).wrapping_mul(ac_q as u64) & 0xFFFFFF)
-                            >> (dq_shift & 31))
-                            .min(cf_max.wrapping_add(sign)) as i32;
-                        let dq = std::hint::select_unpredictable(sign != 0, d.wrapping_neg(), d);
-                        m.equi_consume_with(g16, (z << 1).wrapping_add(2), r_sh48);
-                        (q, dq)
-                    } else {
-                        let (q_hi, dq_hi) = m.ac_golomb(ac_q, dq_shift, cf_max);
-                        if q_hi == 0 {
-                            self.t.msac.copy_state(&m);
-                            return None;
-                        }
-                        (q_hi & 0xFFFFF, dq_hi)
-                    };
-                    cul_level = cul_level.wrapping_add(q_hi);
-                    if PARSE {
-                        sc.parse_entries[out_idx & 1023] = super::stage::pack_tx_entry(rc, dq_hi);
-                        out_idx += 1;
-                    } else if T::MAX_BITDEPTH == 8 {
-                        sc.coeffs16[rc] = dq_hi as i16;
-                    } else {
-                        sc.coeffs[rc] = dq_hi;
-                    }
-                }
-            }
-        }
-        self.t.msac.copy_state(&m);
-        if PARSE {
+        let log_opt = if PARSE {
             if let super::stage::DecoderStage::Parse(log) = &mut self.stage {
-                let count = out_idx.min(1024);
-                log.tx_entries.extend_from_slice(&sc.parse_entries[..count]);
-                log.tx_headers.push(super::stage::TxRecHeader {
-                    eob: eob as u16,
-                    tx_type: self.plane_tx_type,
-                    count: count as u16,
-                });
+                Some(&mut **log)
+            } else {
+                None
             }
-        }
-        Some(cul_level)
+        } else {
+            None
+        };
+        let res = coeffs_ac_no_qm_core::<T, PARSE, CLS0, false>(
+            &mut m,
+            self.sc,
+            log_opt,
+            self.plane_tx_type,
+            n_ac,
+            ac_q,
+            dq_shift,
+            cf_max,
+            lbwl,
+            dc_dq,
+            eob_has_dc,
+        );
+        self.t.msac.copy_state(&m);
+        res
     }
 
     /// `coeffs_nz` for `eob > 1`: coefficient tokens, then signs, golomb
@@ -2922,113 +2818,1270 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         ptype: usize,
         height: usize,
     ) -> (u32, usize) {
-        const { assert!(BWL >= 2 && BWL <= 5) };
-        // Work on a local copy of the decoder state so that it stays in
-        // registers.
         let mut m = self.t.msac.clone();
-        let msac = &mut m;
-        let cdf = &mut *self.t.cdf;
-        let ts_ctx = tx_sz_ctx.min(4);
-        let pt = ptype & 1;
-        let eob_cdf = &mut cdf.coeff_base_eob[ts_ctx][pt];
-        let lo_cdf = &mut cdf.coeff_base[ts_ctx][pt];
-        let hi_cdf = &mut cdf.coeff_br[tx_sz_ctx.min(3)][pt];
-        let sc = &mut *self.sc;
-        let levels = &mut sc.levels;
-        let nz = &mut sc.nz;
+        let res = coef_tokens_core::<CLS, BWL, UPD>(
+            &mut m,
+            &mut self.t.cdf,
+            self.sc,
+            scan,
+            tx_sz_ctx,
+            ptype,
+            height,
+        );
+        self.t.msac.copy_state(&m);
+        res
+    }
+}
 
-        // Last coefficient (coeff_base_eob, with last = eob - 1 >= 1).
-        // All levels are still zero, so the coeff_br magnitude is 0.
-        let Some((&last_p, rest)) = scan.split_last() else {
-            return (0, 0);
-        };
-        let Some((_, ac_scan)) = rest.split_first() else {
-            return (0, 0);
-        };
-        let last = rest.len();
-        let area = height << BWL;
-        let pos = (last_p & 0x3FF) as usize;
-        let ctx = if last <= area / 8 {
-            1
-        } else if last <= area / 4 {
-            2
+#[inline(always)]
+fn decode_dc_coef<const LOSSLESS_Q4: bool>(
+    m: &mut crate::decoder::av1::msac::SymbolDecoder<'_>,
+    sign: bool,
+    q2: u32,
+    dq_shift: u32,
+    cf_max: u64,
+    dc_tok: u32,
+) -> Option<(u32, u8, i32)> {
+    let (q2, dq_shift) = if LOSSLESS_Q4 { (4, 0) } else { (q2, dq_shift) };
+    let mut q = dc_tok;
+    let dq = if q < 15 {
+        // No `& 0xFFFFFF` / `cf_max` clamp needed: with `q <= 14` and
+        // QM DC weights `<= QM_MAX_DC_WEIGHT` (35, checked at compile
+        // time in tables/qm.rs) the worst case at 12-bit is
+        // `14 * ((21387 * 35 + 16) >> 5) = 327488 < cf_max = 524287`
+        // (see the `qm_dequant_fast_paths` test).
+        let d = (q.wrapping_mul(q2) >> dq_shift) as i32;
+        std::hint::select_unpredictable(sign, d.wrapping_neg(), d)
+    } else {
+        let g = m.golomb_coef()?;
+        q = g.wrapping_add(14) & 0xFFFFF;
+        let d = (((q as u64).wrapping_mul(q2 as u64) & 0xFFFFFF) >> dq_shift)
+            .min(cf_max.wrapping_add(sign as u64)) as i32;
+        std::hint::select_unpredictable(sign, d.wrapping_neg(), d)
+    };
+    Some((q, 2u8.wrapping_sub(sign as u8), dq))
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn coeffs_ac_no_qm_core<T: Pixel, const PARSE: bool, const CLS0: bool, const LOSSLESS_Q4: bool>(
+    m: &mut crate::decoder::av1::msac::SymbolDecoder<'_>,
+    sc: &mut Scratch,
+    log: Option<&mut super::stage::LogChunk>,
+    tx_type: TxType,
+    n_ac: usize,
+    ac_q: u32,
+    dq_shift: u32,
+    cf_max: u64,
+    lbwl: usize,
+    dc_dq: i32,
+    eob_has_dc: usize,
+) -> Option<u32> {
+    #[cold]
+    #[inline(always)]
+    fn cold_hi_tok() {}
+
+    let (ac_q, dq_shift) = if LOSSLESS_Q4 { (4, 0) } else { (ac_q, dq_shift) };
+    let has_dc = (eob_has_dc & 1) != 0;
+    let eob = eob_has_dc >> 1;
+    let ac_q_sh2 = ac_q << (2 - (dq_shift & 3));
+    let mut cul_level = 0u32;
+    let mut out_idx = if PARSE && has_dc {
+        sc.parse_entries[0] = super::stage::pack_tx_entry(0, dc_dq);
+        1usize
+    } else {
+        0usize
+    };
+    let mut i = n_ac;
+    // Phase A: step bit-by-bit until `rng` locks into `(rng & 0xff) == 8`.
+    while i > 0 && !m.equi_locked() {
+        i -= 1;
+        let e = sc.nz[i & 1023] as u32;
+        let rc = (e & 0x3FF) as usize;
+        if CLS0 {
+            sc.levels[rc] = 0;
         } else {
-            3
-        };
-        #[cold]
-        #[inline(always)]
-        fn cold_hi_tok() {}
-
-        let mut tok = msac
-            .symbol4_c::<UPD, true>(&mut eob_cdf[ctx])
-            .wrapping_add(1);
-        let lb = if tok == 3 {
+            sc.levels[((rc as u32).wrapping_add((rc as u32 >> lbwl) << 2) & 2047) as usize] = 0;
+        }
+        let q = e >> 10;
+        let dq = if q < 15 {
+            let d = (q.wrapping_mul(ac_q_sh2) >> 2) as i32;
+            cul_level = cul_level.wrapping_add(q);
+            let mut tmp = 0i32;
+            m.bool_store_neg(&mut tmp, d);
+            tmp
+        } else {
             cold_hi_tok();
-            tok = msac.hi_tok_c::<UPD>(&mut hi_cdf[br_pos_ctx::<CLS, BWL>(pos)]);
-            (tok as u8) | (3 << 6)
-        } else {
-            (tok as u8).wrapping_mul(0x41)
+            let (q_hi, dq_hi) = m.ac_golomb(ac_q, dq_shift, cf_max);
+            if q_hi == 0 {
+                return None;
+            }
+            cul_level = cul_level.wrapping_add(q_hi & 0xFFFFF);
+            dq_hi
         };
-        // `& 2047` is a no-op (level indices are < 2048) that drops bounds checks.
-        levels[level_idx::<CLS, BWL>(pos) & 2047] = lb;
-        nz[0] = ((tok as u16) << 10) | pos as u16;
-        let mut k = 1usize;
-
-        // The adapted `coeff_base` CDF of the previous position stays in a
-        // register (`p_f`, row `p_row`) and is stored only after the next
-        // row has been loaded: consecutive positions often share a context,
-        // and reloading a just-stored row would put a store-to-load forward
-        // on the serial CDF dependency chain.
-        let mut p_row = 0usize;
-        let mut p_f = lo_cdf[0].0;
-        for &p in ac_scan.iter().rev() {
-            let p32 = p as u32;
-            let pos = (p32 & 0x3FF) as usize;
-            let idx = level_idx::<CLS, BWL>(pos);
-            let ctx = lo_ctx::<CLS, BWL>(levels, idx, p32);
-            let row = if CLS == 0 { ctx } else { 22 + ctx };
-            let loaded = lo_cdf[row].0;
-            let f = if UPD {
-                lo_cdf[p_row.min(41)].0 = p_f;
-                std::hint::select_unpredictable(row == p_row, p_f, loaded)
-            } else {
-                loaded
-            };
-            let (is_hi, new_f) = msac.symbol5_coef::<UPD>(f, levels, nz, idx, pos, &mut k);
-            p_row = row;
-            p_f = new_f;
-            if is_hi {
-                // With high-quality content a third of the AC tokens are
-                // >= 3, so the cold hint only hurts there on x86.
-                #[cfg(not(all(feature = "native_av1_simd_tokens", target_arch = "x86_64")))]
+        if PARSE {
+            sc.parse_entries[out_idx & 1023] = super::stage::pack_tx_entry(rc, dq);
+            out_idx += 1;
+        } else if T::MAX_BITDEPTH == 8 {
+            sc.coeffs16[rc] = dq as i16;
+        } else {
+            sc.coeffs[rc] = dq;
+        }
+    }
+    // Phase B: `rng` is locked, so `recip` and `r_sh48` are loop-invariant
+    // across all remaining signs and Golomb tokens.
+    if i > 0 {
+        let recip = m.equi_recip();
+        let r_sh48 = m.equi_r_sh48();
+        while i > 0 {
+            let t16 = m.equi_peek16_with(recip);
+            let mut sbits = (t16 as i32) << 16;
+            let max_k = i.min(16);
+            let mut k = 0usize;
+            while k < max_k {
+                let e = sc.nz[(i - 1 - k) & 1023] as u32;
+                let q = e >> 10;
+                if q >= 15 {
+                    break;
+                }
+                let rc = (e & 0x3FF) as usize;
+                if CLS0 {
+                    sc.levels[rc] = 0;
+                } else {
+                    sc.levels
+                        [((rc as u32).wrapping_add((rc as u32 >> lbwl) << 2) & 2047) as usize] = 0;
+                }
+                let d = (q.wrapping_mul(ac_q_sh2) >> 2) as i32;
+                cul_level = cul_level.wrapping_add(q);
+                let dq = std::hint::select_unpredictable(sbits < 0, d, d.wrapping_neg());
+                sbits = sbits.wrapping_shl(1);
+                if PARSE {
+                    sc.parse_entries[out_idx & 1023] = super::stage::pack_tx_entry(rc, dq);
+                    out_idx += 1;
+                } else if T::MAX_BITDEPTH == 8 {
+                    sc.coeffs16[rc] = dq as i16;
+                } else {
+                    sc.coeffs[rc] = dq;
+                }
+                k += 1;
+            }
+            if k > 0 {
+                m.equi_consume_with(t16, k as u32, r_sh48);
+                i -= k;
+            }
+            if k < max_k {
                 cold_hi_tok();
-                let idx3 = level_idx::<CLS, BWL>(pos);
-                let hi = hi_mag::<CLS, BWL>(levels, idx3);
-                let tok = msac.hi_tok_c::<UPD>(
-                    &mut hi_cdf[br_pos_ctx::<CLS, BWL>(pos).wrapping_add(hi_ctx(hi))],
-                );
-                levels[idx3 & 2047] = (tok as u8) | (3 << 6);
-                nz[k.wrapping_sub(1) & 1023] = ((tok as u16) << 10) | (pos as u16);
+                i -= 1;
+                let e = sc.nz[i & 1023] as u32;
+                let rc = (e & 0x3FF) as usize;
+                if CLS0 {
+                    sc.levels[rc] = 0;
+                } else {
+                    sc.levels
+                        [((rc as u32).wrapping_add((rc as u32 >> lbwl) << 2) & 2047) as usize] = 0;
+                }
+                let g16 = if k == 0 { t16 } else { m.equi_peek16_with(recip) };
+                let u = (!g16) & 0x7fff;
+                let (q_hi, dq_hi) = if u >= 128 {
+                    let z = u.leading_zeros().wrapping_sub(17);
+                    let x = (1u32 << (z & 7))
+                        | (((!g16) >> (14u32.wrapping_sub(z << 1) & 15)) & ((1u32 << (z & 7)) - 1));
+                    let q = x.wrapping_add(14);
+                    let sign = ((g16 >> 15) ^ 1) as u64;
+                    let d = (((q as u64).wrapping_mul(ac_q as u64) & 0xFFFFFF) >> (dq_shift & 31))
+                        .min(cf_max.wrapping_add(sign)) as i32;
+                    let dq = std::hint::select_unpredictable(sign != 0, d.wrapping_neg(), d);
+                    m.equi_consume_with(g16, (z << 1).wrapping_add(2), r_sh48);
+                    (q, dq)
+                } else {
+                    let (q_hi, dq_hi) = m.ac_golomb(ac_q, dq_shift, cf_max);
+                    if q_hi == 0 {
+                        return None;
+                    }
+                    (q_hi & 0xFFFFF, dq_hi)
+                };
+                cul_level = cul_level.wrapping_add(q_hi);
+                if PARSE {
+                    sc.parse_entries[out_idx & 1023] = super::stage::pack_tx_entry(rc, dq_hi);
+                    out_idx += 1;
+                } else if T::MAX_BITDEPTH == 8 {
+                    sc.coeffs16[rc] = dq_hi as i16;
+                } else {
+                    sc.coeffs[rc] = dq_hi;
+                }
             }
         }
-        if UPD {
-            lo_cdf[p_row.min(41)].0 = p_f;
+    }
+    if PARSE {
+        if let Some(log) = log {
+            let count = out_idx.min(1024);
+            log.tx_entries
+                .try_extend_from_slice(&sc.parse_entries[..count])
+                .ok()?;
+            log.tx_headers
+                .try_push(super::stage::TxRecHeader {
+                    eob: eob as u16,
+                    tx_type,
+                    count: count as u16,
+                })
+                .ok()?;
         }
+    }
+    Some(cul_level)
+}
 
-        // DC (`(4 << 11) | (1 << 10)` encodes 1D relative offset `4` + rounding bit `10`).
-        let mut tok = if CLS == 0 {
-            msac.symbol5_c::<UPD>(&mut lo_cdf[0])
+#[inline(always)]
+fn coef_tokens_core<const CLS: usize, const BWL: usize, const UPD: bool>(
+    msac: &mut crate::decoder::av1::msac::SymbolDecoder<'_>,
+    cdf: &mut CdfContext,
+    sc: &mut Scratch,
+    scan: &[u16],
+    tx_sz_ctx: usize,
+    ptype: usize,
+    height: usize,
+) -> (u32, usize) {
+    const { assert!(BWL >= 2 && BWL <= 5) };
+    let ts_ctx = tx_sz_ctx.min(4);
+    let pt = ptype & 1;
+    let eob_cdf = &mut cdf.coeff_base_eob[ts_ctx][pt];
+    let lo_cdf = &mut cdf.coeff_base[ts_ctx][pt];
+    let hi_cdf = &mut cdf.coeff_br[tx_sz_ctx.min(3)][pt];
+    let levels = &mut sc.levels;
+    let nz = &mut sc.nz;
+
+    let Some((&last_p, rest)) = scan.split_last() else {
+        return (0, 0);
+    };
+    let Some((_, ac_scan)) = rest.split_first() else {
+        return (0, 0);
+    };
+    let last = rest.len();
+    let area = height << BWL;
+    let pos = (last_p & 0x3FF) as usize;
+    let ctx = if last <= area / 8 {
+        1
+    } else if last <= area / 4 {
+        2
+    } else {
+        3
+    };
+    #[cold]
+    #[inline(always)]
+    fn cold_hi_tok() {}
+
+    let mut tok = msac
+        .symbol4_c::<UPD, true>(&mut eob_cdf[ctx])
+        .wrapping_add(1);
+    let lb = if tok == 3 {
+        cold_hi_tok();
+        tok = msac.hi_tok_c::<UPD>(&mut hi_cdf[br_pos_ctx::<CLS, BWL>(pos)]);
+        (tok as u8) | (3 << 6)
+    } else {
+        (tok as u8).wrapping_mul(0x41)
+    };
+    levels[level_idx::<CLS, BWL>(pos) & 2047] = lb;
+    nz[0] = ((tok as u16) << 10) | pos as u16;
+    let mut k = 1usize;
+
+    // The adapted `coeff_base` CDF of the previous position stays in a
+    // register (`p_f`, row `p_row`) and is stored only after the next
+    // row has been loaded: consecutive positions often share a context,
+    // and reloading a just-stored row would put a store-to-load forward
+    // on the serial CDF dependency chain.
+    let mut p_row = 0usize;
+    let mut p_f = lo_cdf[0].0;
+    for &p in ac_scan.iter().rev() {
+        let p32 = p as u32;
+        let pos = (p32 & 0x3FF) as usize;
+        let idx = level_idx::<CLS, BWL>(pos);
+        let ctx = lo_ctx::<CLS, BWL>(levels, idx, p32);
+        let row = if CLS == 0 { ctx } else { 22 + ctx };
+        let loaded = lo_cdf[row].0;
+        let f = if UPD {
+            lo_cdf[p_row.min(41)].0 = p_f;
+            std::hint::select_unpredictable(row == p_row, p_f, loaded)
         } else {
-            let ctx = lo_ctx::<CLS, BWL>(levels, 0, (4 << 11) | (1 << 10));
-            msac.symbol5_c::<UPD>(&mut lo_cdf[22 + ctx])
+            loaded
         };
-        if tok == 3 {
+        let (is_hi, new_f) = msac.symbol5_coef::<UPD>(f, levels, nz, idx, pos, &mut k);
+        p_row = row;
+        p_f = new_f;
+        if is_hi {
+            // With high-quality content a third of the AC tokens are
+            // >= 3, so the cold hint only hurts there on x86.
+            #[cfg(not(all(feature = "native_av1_simd_tokens", target_arch = "x86_64")))]
             cold_hi_tok();
-            let hi = hi_mag::<CLS, BWL>(levels, 0);
-            tok = msac.hi_tok_c::<UPD>(&mut hi_cdf[hi_ctx(hi)]);
+            let idx3 = level_idx::<CLS, BWL>(pos);
+            let hi = hi_mag::<CLS, BWL>(levels, idx3);
+            let tok = msac
+                .hi_tok_c::<UPD>(&mut hi_cdf[br_pos_ctx::<CLS, BWL>(pos).wrapping_add(hi_ctx(hi))]);
+            levels[idx3 & 2047] = (tok as u8) | (3 << 6);
+            nz[k.wrapping_sub(1) & 1023] = ((tok as u16) << 10) | (pos as u16);
+        }
+    }
+    if UPD {
+        lo_cdf[p_row.min(41)].0 = p_f;
+    }
+
+    let mut tok = if CLS == 0 {
+        msac.symbol5_c::<UPD>(&mut lo_cdf[0])
+    } else {
+        let ctx = lo_ctx::<CLS, BWL>(levels, 0, (4 << 11) | (1 << 10));
+        msac.symbol5_c::<UPD>(&mut lo_cdf[22 + ctx])
+    };
+    if tok == 3 {
+        cold_hi_tok();
+        let hi = hi_mag::<CLS, BWL>(levels, 0);
+        tok = msac.hi_tok_c::<UPD>(&mut hi_cdf[hi_ctx(hi)]);
+    }
+    (tok, k)
+}
+
+#[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+#[allow(clippy::too_many_arguments)]
+fn coef_tokens_no_upd_m(
+    m: &mut crate::decoder::av1::msac::SymbolDecoder<'_>,
+    cdf: &mut CdfContext,
+    sc: &mut Scratch,
+    tx_cls: usize,
+    bwl: usize,
+    scan: &[u16],
+    tx_sz_ctx: usize,
+    ptype: usize,
+    height: usize,
+) -> (u32, usize) {
+    match (tx_cls, bwl) {
+        (0, 2) => coef_tokens_core::<0, 2, false>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (0, 3) => coef_tokens_core::<0, 3, false>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (0, 4) => coef_tokens_core::<0, 4, false>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (0, _) => coef_tokens_core::<0, 5, false>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (1, 2) => coef_tokens_core::<1, 2, false>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (1, 3) => coef_tokens_core::<1, 3, false>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (1, _) => coef_tokens_core::<1, 4, false>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (_, 2) => coef_tokens_core::<2, 2, false>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (_, 3) => coef_tokens_core::<2, 3, false>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (_, _) => coef_tokens_core::<2, 4, false>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+    }
+}
+
+#[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+fn eob1_tok_no_upd_avx2(
+    m: &mut crate::decoder::av1::msac::SymbolDecoder<'_>,
+    cdf: &mut CdfContext,
+    tx_sz_ctx: usize,
+    pt: usize,
+) -> u32 {
+    let mut tok = m
+        .symbol4_c::<false, true>(&mut cdf.coeff_base_eob[tx_sz_ctx][pt][0])
+        .wrapping_add(1);
+    if tok == 3 {
+        tok = m.hi_tok_c::<false>(&mut cdf.coeff_br[tx_sz_ctx.min(3)][pt][0]);
+    }
+    tok
+}
+
+#[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+#[inline(never)]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+#[allow(clippy::too_many_arguments)]
+fn coef_tokens_m_avx2(
+    m: &mut crate::decoder::av1::msac::SymbolDecoder<'_>,
+    cdf: &mut CdfContext,
+    sc: &mut Scratch,
+    tx_cls: usize,
+    bwl: usize,
+    scan: &[u16],
+    tx_sz_ctx: usize,
+    ptype: usize,
+    height: usize,
+) -> (u32, usize) {
+    match (tx_cls, bwl) {
+        (0, 2) => coef_tokens_core::<0, 2, true>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (0, 3) => coef_tokens_core::<0, 3, true>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (0, 4) => coef_tokens_core::<0, 4, true>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (0, _) => coef_tokens_core::<0, 5, true>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (1, 2) => coef_tokens_core::<1, 2, true>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (1, 3) => coef_tokens_core::<1, 3, true>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (1, _) => coef_tokens_core::<1, 4, true>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (_, 2) => coef_tokens_core::<2, 2, true>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (_, 3) => coef_tokens_core::<2, 3, true>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+        (_, _) => coef_tokens_core::<2, 4, true>(m, cdf, sc, scan, tx_sz_ctx, ptype, height),
+    }
+}
+
+#[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+#[inline(never)]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+#[allow(clippy::too_many_arguments)]
+fn coeffs_ac_no_qm_m_avx2<T: Pixel, const PARSE: bool, const CLS0: bool>(
+    m: &mut crate::decoder::av1::msac::SymbolDecoder<'_>,
+    sc: &mut Scratch,
+    log: Option<&mut super::stage::LogChunk>,
+    tx_type: TxType,
+    n_ac: usize,
+    ac_q: u32,
+    dq_shift: u32,
+    cf_max: u64,
+    lbwl: usize,
+    dc_dq: i32,
+    eob_has_dc: usize,
+) -> Option<u32> {
+    coeffs_ac_no_qm_core::<T, PARSE, CLS0, false>(
+        m, sc, log, tx_type, n_ac, ac_q, dq_shift, cf_max, lbwl, dc_dq, eob_has_dc,
+    )
+}
+
+#[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    fn residual_chunk_plane_body<
+        const CHROMA: bool,
+        const PARSE: bool,
+        const LOSSLESS: bool,
+        const TX4X4: bool,
+    >(
+        &mut self,
+        m: &mut crate::decoder::av1::msac::SymbolDecoder<'b>,
+        lc: TxLoop,
+        plane: usize,
+        base_x: usize,
+        base_y: usize,
+        plan: TxPlan,
+        ox: usize,
+        oy: usize,
+        n_w: usize,
+        n_h: usize,
+    ) -> BlockResult {
+        const { assert!(!LOSSLESS || TX4X4) };
+        let f = self.f;
+        let pt = CHROMA as usize;
+        let sx = if !CHROMA { 0 } else { f.ss_x };
+        let tx_sz = if TX4X4 { TxSize::Tx4x4 } else { plan.tx_sz };
+        let w4_log2 = if TX4X4 { 0 } else { plan.w4_log2.min(4) };
+        let h4_log2 = if TX4X4 { 0 } else { plan.h4_log2.min(4) };
+        let step_x = if TX4X4 { 1 } else { 1usize << w4_log2 };
+        let step_y = if TX4X4 { 1 } else { 1usize << h4_log2 };
+        let tx_sz_ctx = if TX4X4 { 0 } else { (plan.tx_sz_ctx as usize).min(4) };
+        let eob_multisize = if TX4X4 { 0 } else { plan.eob_multisize };
+        let dq_shift = if LOSSLESS { 0 } else { (plan.dq_shift & 31) as u32 };
+        let zero_ctx_base = (plan.dir_and_zbase >> 4) as usize;
+        let intra_dir = (plan.dir_and_zbase & 15).min(12) as usize;
+        let dc_q = if LOSSLESS { 4 } else { self.b.dc_q[plane] };
+        let ac_q = if LOSSLESS { 4 } else { self.b.ac_q[plane] };
+        let qm_level = if LOSSLESS { 15 } else { self.b.qm_level[plane] as usize };
+        let qm_enabled = !LOSSLESS && qm_level < 15;
+        let dc_q_qm_val =
+            if !LOSSLESS && qm_enabled { dc_q_qm(dc_q, qm_level, pt, tx_sz) } else { dc_q };
+        let cf_max = (1u64 << (7 + f.bd)) - 1;
+        let n_w = n_w.min(16);
+        let n_h = n_h.min(16);
+        let chunk_ax0 = (base_x >> 2) + ox - (self.s.above.col0 >> sx);
+        let chunk_ly = ((base_y >> 2) + oy) & (f.sb_mask_y[pt] & 31);
+        let mut above_buf = load_ctx16(&self.s.above.coef_ctx[plane], chunk_ax0, n_w);
+        let mut left_buf = if TX4X4 {
+            [0u8; 16]
+        } else {
+            load_ctx16(&self.s.left.coef_ctx[plane], chunk_ly, n_h)
+        };
+        let mut y = 0;
+        while y < n_h {
+            let cy = oy + y;
+            let start_y = base_y + 4 * cy;
+            let sub_y = (start_y >> 2) & (f.sb_mask_y[pt] & 31);
+            let by = sub_y + 1;
+            let mut left_c =
+                if TX4X4 { self.s.left.coef_ctx[plane][(chunk_ly + y) & 31] } else { 0 };
+            let mut x = 0;
+            while x < n_w {
+                let cx = ox + x;
+                let start_x = base_x + 4 * cx;
+                let sub_x = if !PARSE { (start_x >> 2) & (f.sb_mask_x[pt] & 31) } else { 0 };
+                let bx = sub_x + 1;
+                if !PARSE {
+                    if lc.predict() {
+                        let have_left = lc.avail_l() || cx > 0;
+                        let have_above = lc.avail_u() || cy > 0;
+                        let bd = &self.sc.block_decoded[pt];
+                        let have_above_right = ((bd[sub_y].0 >> (bx + step_x)) & 1) != 0;
+                        let have_below_left = ((bd[by + step_y].0 >> sub_x) & 1) != 0;
+                        self.predict_intra(
+                            plane,
+                            start_x,
+                            start_y,
+                            have_left,
+                            have_above,
+                            have_above_right,
+                            have_below_left,
+                        );
+                        if CHROMA && lc.cfl() {
+                            self.predict_cfl(plane, start_x, start_y, tx_sz);
+                        }
+                    } else if lc.palette() {
+                        self.predict_palette(plane, start_x, start_y, cx, cy, tx_sz);
+                    }
+                }
+                if PARSE || lc.coefs() {
+                    let all_zero_ctx = if !CHROMA && zero_ctx_base == 0 {
+                        0
+                    } else if !CHROMA {
+                        let (tc, lc_cat) = if TX4X4 {
+                            let ab = above_buf[x & 15] & 63;
+                            let lb = left_c & 63;
+                            (
+                                (ab != 0) as u32 + (ab > 3) as u32,
+                                (lb != 0) as u32 + (lb > 3) as u32,
+                            )
+                        } else {
+                            (
+                                level_cat(&above_buf, x, step_x),
+                                level_cat(&left_buf, y, step_y),
+                            )
+                        };
+                        ((0x653_0542_0321u64 >> ((tc << 4) | (lc_cat << 2))) & 7) as usize
+                    } else {
+                        let (above, left) = if TX4X4 {
+                            (above_buf[x & 15] != 0, left_c != 0)
+                        } else {
+                            (any_nz(&above_buf, x, step_x), any_nz(&left_buf, y, step_y))
+                        };
+                        zero_ctx_base.min(10) + above as usize + left as usize
+                    };
+                    let all_zero =
+                        m.bool_adapt3::<true>(&mut self.t.cdf.txb_skip[tx_sz_ctx][all_zero_ctx]);
+                    if all_zero {
+                        if TX4X4 {
+                            above_buf[x & 15] = 0;
+                            left_c = 0;
+                        } else {
+                            set_ctx_log2(&mut above_buf, x, w4_log2, 0);
+                            set_ctx_log2(&mut left_buf, y, h4_log2, 0);
+                        }
+                        if PARSE {
+                            if let super::stage::DecoderStage::Parse(log) = &mut self.stage {
+                                log.tx_headers
+                                    .try_push(super::stage::TxRecHeader {
+                                        eob: 0,
+                                        tx_type: TxType::DCT_DCT,
+                                        count: 0,
+                                    })
+                                    .map_err(|_| "oom")?;
+                            }
+                        }
+                    } else {
+                        let tx_type = if LOSSLESS || plan.tx_mode >= 24 {
+                            debug_assert!(LOSSLESS || plan.tx_mode == 24);
+                            TxType::DCT_DCT
+                        } else if plan.tx_mode < 16 {
+                            TxType::ALL[(plan.tx_mode & 15) as usize]
+                        } else if plan.tx_mode < 18 {
+                            let v = m.symbol_cdf(
+                                &mut self.t.cdf.intra_tx_type_set1[(plan.tx_mode & 1) as usize]
+                                    [intra_dir],
+                            );
+                            TX_TYPE_INTRA_INV_SET1[v & 7]
+                        } else {
+                            let sqr = (plan.tx_mode.wrapping_sub(18) as usize).min(2);
+                            let v = m.symbol6_c::<true, true>(
+                                &mut self.t.cdf.intra_tx_type_set2[sqr][intra_dir],
+                            );
+                            TX_TYPE_INTRA_INV_SET2[v.min(4)]
+                        };
+                        if !LOSSLESS && !PARSE {
+                            self.plane_tx_type = tx_type;
+                        }
+                        let tx_cls = if LOSSLESS { 0 } else { tx_class(tx_type) };
+                        let eob_ctx = (tx_cls != 0) as usize;
+                        let eob_bin = if LOSSLESS || eob_multisize == 0 {
+                            m.symbol6_c::<true, true>(&mut self.t.cdf.eob_pt_16[pt][eob_ctx])
+                        } else {
+                            match eob_multisize {
+                                1 => m.symbol_cdf(&mut self.t.cdf.eob_pt_32[pt][eob_ctx]),
+                                2 => m.symbol_cdf(&mut self.t.cdf.eob_pt_64[pt][eob_ctx]),
+                                3 => m.symbol_cdf(&mut self.t.cdf.eob_pt_128[pt][eob_ctx]),
+                                4 => m.symbol_cdf(&mut self.t.cdf.eob_pt_256[pt][eob_ctx]),
+                                5 => m.symbol_cdf(&mut self.t.cdf.eob_pt_512[pt]),
+                                _ => m.symbol_cdf(&mut self.t.cdf.eob_pt_1024[pt]),
+                            }
+                        };
+                        let mut last = eob_bin;
+                        if eob_bin >= 2 {
+                            let eb = (eob_bin - 2).min(8);
+                            let hi = m
+                                .bool_adapt3::<true>(&mut self.t.cdf.eob_extra[tx_sz_ctx][pt][eb])
+                                as usize;
+                            last = ((hi | 2) << eb) | if eb != 0 { m.literal_short(eb) } else { 0 };
+                        }
+                        let eob = last + 1;
+                        let upd = m.allow_update();
+                        let use_qm =
+                            !LOSSLESS && qm_enabled && (tx_type as usize) < TxType::IDTX as usize;
+                        let dc_q2 = if LOSSLESS {
+                            4
+                        } else if use_qm {
+                            dc_q_qm_val
+                        } else {
+                            dc_q
+                        };
+                        if eob == 1 {
+                            let tok = if upd {
+                                let mut t = m
+                                    .symbol4_c::<true, true>(
+                                        &mut self.t.cdf.coeff_base_eob[tx_sz_ctx][pt][0],
+                                    )
+                                    .wrapping_add(1);
+                                if t == 3 {
+                                    t = m.hi_tok_c::<true>(
+                                        &mut self.t.cdf.coeff_br[tx_sz_ctx.min(3)][pt][0],
+                                    );
+                                }
+                                t
+                            } else {
+                                eob1_tok_no_upd_avx2(m, &mut self.t.cdf, tx_sz_ctx, pt)
+                            };
+                            let ctx = if TX4X4 {
+                                let da = (above_buf[x & 15] >> COEF_CTX_DC_SHIFT) as i32;
+                                let dl = (left_c >> COEF_CTX_DC_SHIFT) as i32;
+                                let dc_sign = (da >> 1)
+                                    .wrapping_add(dl >> 1)
+                                    .wrapping_sub(da & 1)
+                                    .wrapping_sub(dl & 1);
+                                (dc_sign < 0) as usize + 2 * (dc_sign > 0) as usize
+                            } else {
+                                dc_sign_ctx_local(&above_buf, x, step_x, &left_buf, y, step_y)
+                            };
+                            let sign = m.bool_adapt3::<true>(&mut self.t.cdf.dc_sign[pt][ctx]);
+                            let Some((q, dc_category, dq)) =
+                                decode_dc_coef::<LOSSLESS>(m, sign, dc_q2, dq_shift, cf_max, tok)
+                            else {
+                                return Err("coef");
+                            };
+                            let ctx_b = coef_ctx_byte(q.min(63) as u8, dc_category);
+                            if TX4X4 {
+                                above_buf[x & 15] = ctx_b;
+                                left_c = ctx_b;
+                            } else {
+                                set_ctx_log2(&mut above_buf, x, w4_log2, ctx_b);
+                                set_ctx_log2(&mut left_buf, y, h4_log2, ctx_b);
+                            }
+                            if PARSE {
+                                if let super::stage::DecoderStage::Parse(log) = &mut self.stage {
+                                    log.tx_entries
+                                        .try_push(super::stage::pack_tx_entry(0, dq))
+                                        .map_err(|_| "oom")?;
+                                    log.tx_headers
+                                        .try_push(super::stage::TxRecHeader {
+                                            eob: 1,
+                                            tx_type,
+                                            count: 1,
+                                        })
+                                        .map_err(|_| "oom")?;
+                                }
+                            } else if lc.recon() {
+                                if T::MAX_BITDEPTH == 8 {
+                                    self.sc.coeffs16[0] = dq as i16;
+                                } else {
+                                    self.sc.coeffs[0] = dq;
+                                }
+                                if LOSSLESS {
+                                    self.reconstruct_lossless_avx2_direct(
+                                        plane, start_x, start_y, 1,
+                                    );
+                                } else {
+                                    self.reconstruct(plane, start_x, start_y, tx_sz, 1);
+                                }
+                            }
+                        } else {
+                            let Some(scan) = coef_scan(tx_sz, tx_cls).get(..eob) else {
+                                return Err("coef");
+                            };
+                            let (dc_tok, num_ac, lbwl) = if LOSSLESS {
+                                let (dc_tok, num_ac) = if upd {
+                                    coef_tokens_core::<0, 2, true>(
+                                        m,
+                                        &mut self.t.cdf,
+                                        self.sc,
+                                        scan,
+                                        0,
+                                        pt,
+                                        4,
+                                    )
+                                } else {
+                                    coef_tokens_no_upd_m(
+                                        m,
+                                        &mut self.t.cdf,
+                                        self.sc,
+                                        0,
+                                        2,
+                                        scan,
+                                        0,
+                                        pt,
+                                        4,
+                                    )
+                                };
+                                (dc_tok, num_ac, 10)
+                            } else {
+                                let adj_bh = ADJ_BWL_HLOG2[tx_sz as usize];
+                                let bwl = ((adj_bh & 15) as usize).clamp(2, 5);
+                                let height = 1usize << ((adj_bh >> 4) & 7);
+                                let (dc_tok, num_ac) = if upd {
+                                    coef_tokens_m_avx2(
+                                        m,
+                                        &mut self.t.cdf,
+                                        self.sc,
+                                        tx_cls,
+                                        bwl,
+                                        scan,
+                                        tx_sz_ctx,
+                                        pt,
+                                        height,
+                                    )
+                                } else {
+                                    coef_tokens_no_upd_m(
+                                        m,
+                                        &mut self.t.cdf,
+                                        self.sc,
+                                        tx_cls,
+                                        bwl,
+                                        scan,
+                                        tx_sz_ctx,
+                                        pt,
+                                        height,
+                                    )
+                                };
+                                (dc_tok, num_ac, if tx_cls == 0 { 10 } else { bwl })
+                            };
+                            let mut cul_level = 0u32;
+                            let mut dc_category = 0u8;
+                            let mut dc_dq = 0i32;
+                            let has_dc = dc_tok != 0;
+                            if has_dc {
+                                let ctx = if TX4X4 {
+                                    let da = (above_buf[x & 15] >> COEF_CTX_DC_SHIFT) as i32;
+                                    let dl = (left_c >> COEF_CTX_DC_SHIFT) as i32;
+                                    let dc_sign = (da >> 1)
+                                        .wrapping_add(dl >> 1)
+                                        .wrapping_sub(da & 1)
+                                        .wrapping_sub(dl & 1);
+                                    (dc_sign < 0) as usize + 2 * (dc_sign > 0) as usize
+                                } else {
+                                    dc_sign_ctx_local(&above_buf, x, step_x, &left_buf, y, step_y)
+                                };
+                                let sign = m.bool_adapt3::<true>(&mut self.t.cdf.dc_sign[pt][ctx]);
+                                let Some((q, cat, dq)) = decode_dc_coef::<LOSSLESS>(
+                                    m, sign, dc_q2, dq_shift, cf_max, dc_tok,
+                                ) else {
+                                    reset_scratch_on_err(self.sc);
+                                    return Err("coef");
+                                };
+                                cul_level = q;
+                                dc_category = cat;
+                                if PARSE {
+                                    if use_qm {
+                                        if T::MAX_BITDEPTH == 8 {
+                                            self.sc.coeffs16[0] = dq as i16;
+                                        } else {
+                                            self.sc.coeffs[0] = dq;
+                                        }
+                                    } else {
+                                        dc_dq = dq;
+                                    }
+                                } else if lc.recon() || use_qm {
+                                    if T::MAX_BITDEPTH == 8 {
+                                        self.sc.coeffs16[0] = dq as i16;
+                                    } else {
+                                        self.sc.coeffs[0] = dq;
+                                    }
+                                }
+                            }
+                            let n_ac = num_ac.min(1023);
+                            if !LOSSLESS && use_qm {
+                                if n_ac != 0 {
+                                    self.t.msac.copy_state(m);
+                                    let Some(c) = self.dequant_ac_qm(
+                                        n_ac,
+                                        ac_q,
+                                        qm_level,
+                                        pt,
+                                        tx_sz,
+                                        dq_shift,
+                                        tx_cls,
+                                        lbwl.max(2),
+                                    ) else {
+                                        reset_scratch_on_err(self.sc);
+                                        m.copy_state(&self.t.msac);
+                                        return Err("coef");
+                                    };
+                                    m.copy_state(&self.t.msac);
+                                    cul_level = cul_level.wrapping_add(c);
+                                }
+                                if PARSE {
+                                    if let super::stage::DecoderStage::Parse(log) = &mut self.stage
+                                    {
+                                        record_parse_tx_qm::<T>(
+                                            self.sc, tx_type, log, eob, has_dc, n_ac,
+                                        );
+                                    }
+                                } else if !lc.recon() {
+                                    self.clear_coeffs(tx_sz);
+                                }
+                            } else {
+                                let eob_has_dc = (eob << 1) | (has_dc as usize);
+                                let log_opt = if PARSE {
+                                    if let super::stage::DecoderStage::Parse(log) = &mut self.stage
+                                    {
+                                        Some(&mut **log)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                let Some(c) = (if LOSSLESS {
+                                    coeffs_ac_no_qm_core::<T, PARSE, true, true>(
+                                        m,
+                                        self.sc,
+                                        log_opt,
+                                        tx_type,
+                                        n_ac,
+                                        ac_q,
+                                        dq_shift,
+                                        cf_max,
+                                        lbwl.max(2),
+                                        dc_dq,
+                                        eob_has_dc,
+                                    )
+                                } else if tx_cls == 0 {
+                                    coeffs_ac_no_qm_m_avx2::<T, PARSE, true>(
+                                        m,
+                                        self.sc,
+                                        log_opt,
+                                        tx_type,
+                                        n_ac,
+                                        ac_q,
+                                        dq_shift,
+                                        cf_max,
+                                        lbwl.max(2),
+                                        dc_dq,
+                                        eob_has_dc,
+                                    )
+                                } else {
+                                    coeffs_ac_no_qm_m_avx2::<T, PARSE, false>(
+                                        m,
+                                        self.sc,
+                                        log_opt,
+                                        tx_type,
+                                        n_ac,
+                                        ac_q,
+                                        dq_shift,
+                                        cf_max,
+                                        lbwl.max(2),
+                                        dc_dq,
+                                        eob_has_dc,
+                                    )
+                                }) else {
+                                    reset_scratch_on_err(self.sc);
+                                    return Err("coef");
+                                };
+                                cul_level = cul_level.wrapping_add(c);
+                                if !PARSE && !lc.recon() {
+                                    self.clear_coeffs(tx_sz);
+                                }
+                            }
+                            let ctx_b = coef_ctx_byte(cul_level.min(63) as u8, dc_category);
+                            if TX4X4 {
+                                above_buf[x & 15] = ctx_b;
+                                left_c = ctx_b;
+                            } else {
+                                set_ctx_log2(&mut above_buf, x, w4_log2, ctx_b);
+                                set_ctx_log2(&mut left_buf, y, h4_log2, ctx_b);
+                            }
+                            if !PARSE && lc.recon() {
+                                if LOSSLESS {
+                                    self.reconstruct_lossless_avx2_direct(
+                                        plane, start_x, start_y, eob,
+                                    );
+                                } else {
+                                    self.reconstruct(plane, start_x, start_y, tx_sz, eob);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !PARSE {
+                    let bd_plane = &mut self.sc.block_decoded[pt];
+                    if let Some(bd) = bd_plane[by..].first_chunk_mut::<16>() {
+                        set_block_decoded(bd, bx, w4_log2, h4_log2);
+                    }
+                }
+                x += step_x;
+            }
+            if TX4X4 {
+                self.s.left.coef_ctx[plane][(chunk_ly + y) & 31] = left_c;
+            }
+            y += step_y;
+        }
+        store_ctx16(
+            &mut self.s.above.coef_ctx[plane],
+            chunk_ax0,
+            n_w,
+            &above_buf,
+        );
+        if !TX4X4 {
+            store_ctx16(&mut self.s.left.coef_ctx[plane], chunk_ly, n_h, &left_buf);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    fn residual_luma_multi_avx2_body(
+        &mut self,
+        lc: TxLoop,
+        y_base_x: usize,
+        y_base_y: usize,
+        y_plan: TxPlan,
+        y_n4w: usize,
+        y_n4h: usize,
+        y_step_x: usize,
+        y_step_y: usize,
+    ) -> BlockResult {
+        if lc.coefs()
+            && y_base_x + y_n4w * 4 <= self.f.max_x[0]
+            && y_base_y + y_n4h * 4 <= self.f.max_y[0]
+        {
+            let mut m = self.t.msac.clone();
+            let res = if y_plan.tx_sz == TxSize::Tx4x4 {
+                self.residual_chunk_plane_body::<false, false, false, true>(
+                    &mut m, lc, 0, y_base_x, y_base_y, y_plan, 0, 0, y_n4w, y_n4h,
+                )
+            } else {
+                self.residual_chunk_plane_body::<false, false, false, false>(
+                    &mut m, lc, 0, y_base_x, y_base_y, y_plan, 0, 0, y_n4w, y_n4h,
+                )
+            };
+            self.t.msac.copy_state(&m);
+            return res;
+        }
+        self.residual_luma_multi_body(
+            lc, y_base_x, y_base_y, y_plan, y_n4w, y_n4h, y_step_x, y_step_y,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    fn residual_chroma_multi_avx2_body(
+        &mut self,
+        cc: TxLoop,
+        uv_base_x: usize,
+        uv_base_y: usize,
+        uv_plan: TxPlan,
+        uv_n4w: usize,
+        uv_n4h: usize,
+        by0: usize,
+        saved: &[BlockDecodedRow; 16],
+    ) -> BlockResult {
+        // Non-lossless multi-TU chroma is always >= 16x32 (`state.rs`).
+        debug_assert_ne!(uv_plan.tx_sz, TxSize::Tx4x4);
+        let mut m = self.t.msac.clone();
+        for plane in 1..3 {
+            if plane == 2 {
+                if let Some(d) = self.sc.block_decoded[1].get_mut(by0..by0 + 16) {
+                    d.copy_from_slice(saved);
+                }
+            }
+            let res = self.residual_chunk_plane_body::<true, false, false, false>(
+                &mut m, cc, plane, uv_base_x, uv_base_y, uv_plan, 0, 0, uv_n4w, uv_n4h,
+            );
+            if res.is_err() {
+                self.t.msac.copy_state(&m);
+                return res;
+            }
         }
         self.t.msac.copy_state(&m);
-        (tok, k)
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn residual_chroma_edge_parse(
+        &mut self,
+        m: &mut crate::decoder::av1::msac::SymbolDecoder<'b>,
+        plane: usize,
+        uv_base_x: usize,
+        uv_base_y: usize,
+        uv_plan: TxPlan,
+        ox: usize,
+        oy: usize,
+        uv_n4w: usize,
+        uv_n4h: usize,
+        uv_step_x: usize,
+        uv_step_y: usize,
+    ) -> BlockResult {
+        self.t.msac.copy_state(m);
+        let f = self.f;
+        let uv_max_x = f.max_x[1];
+        let uv_max_y = f.max_y[1];
+        let uv_sb_mask = f.sb_mask_y[1] & 31;
+        let mut err = Ok(());
+        let mut y = 0;
+        while y < uv_n4h {
+            let start_y = uv_base_y + 4 * (y + oy);
+            if start_y < uv_max_y {
+                let sub_y = (start_y >> 2) & uv_sb_mask;
+                let mut x = 0;
+                while x < uv_n4w {
+                    let start_x = uv_base_x + 4 * (x + ox);
+                    if start_x < uv_max_x
+                        && self.coeffs::<true, true>(plane, start_x, start_y, sub_y, uv_plan)
+                            == u32::MAX
+                    {
+                        err = Err("coef");
+                        break;
+                    }
+                    x += uv_step_x;
+                }
+                if err.is_err() {
+                    break;
+                }
+            }
+            y += uv_step_y;
+        }
+        m.copy_state(&self.t.msac);
+        err
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn residual_chroma_edge_fused(
+        &mut self,
+        m: &mut crate::decoder::av1::msac::SymbolDecoder<'b>,
+        cc: TxLoop,
+        plane: usize,
+        uv_base_x: usize,
+        uv_base_y: usize,
+        uv_plan: TxPlan,
+        ox: usize,
+        oy: usize,
+        uv_n4w: usize,
+        uv_n4h: usize,
+        uv_step_x: usize,
+        uv_step_y: usize,
+    ) -> BlockResult {
+        self.t.msac.copy_state(m);
+        let mut err = Ok(());
+        let mut y = 0;
+        while y < uv_n4h {
+            let mut x = 0;
+            while x < uv_n4w {
+                if let Err(e) = self.transform_block_fused::<true>(
+                    cc,
+                    plane,
+                    uv_base_x,
+                    uv_base_y,
+                    uv_plan,
+                    x + ox,
+                    y + oy,
+                ) {
+                    err = Err(e);
+                    break;
+                }
+                x += uv_step_x;
+            }
+            if err.is_err() {
+                break;
+            }
+            y += uv_step_y;
+        }
+        m.copy_state(&self.t.msac);
+        err
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    fn residual_multi_avx2_body<const PARSE: bool>(&mut self) -> BlockResult {
+        let f = self.f;
+        let b = &self.b;
+        if b.lossless {
+            if !PARSE {
+                self.plane_tx_type = TxType::DCT_DCT;
+            }
+            let q4 = !f.fh.delta_q_present
+                || (b.dc_q[0] == 4
+                    && b.ac_q[0] == 4
+                    && (!b.has_chroma
+                        || (b.dc_q[1] == 4 && b.ac_q[1] == 4 && b.dc_q[2] == 4 && b.ac_q[2] == 4)));
+            if q4 {
+                self.residual_multi_impl::<PARSE, true, true>()
+            } else {
+                self.residual_multi_impl::<PARSE, false, true>()
+            }
+        } else if b.tx_size == TxSize::Tx4x4 {
+            self.residual_multi_impl::<PARSE, false, true>()
+        } else {
+            self.residual_multi_impl::<PARSE, false, false>()
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    fn residual_multi_impl<const PARSE: bool, const LOSSLESS: bool, const TX4X4: bool>(
+        &mut self,
+    ) -> BlockResult {
+        let f = self.f;
+        let b = &self.b;
+        let bw = b.bw4;
+        let bh = b.bh4;
+        let width_chunks = 1.max(bw >> 4);
+        let height_chunks = 1.max(bh >> 4);
+        let y_tx = if TX4X4 { TxSize::Tx4x4 } else { b.tx_size };
+        let ym = TX_META[y_tx as usize];
+        let y_step_x = if TX4X4 { 1 } else { 1usize << ym.w4_log2.min(4) };
+        let y_step_y = if TX4X4 { 1 } else { 1usize << ym.h4_log2.min(4) };
+        let y_zero_base = !(bw == y_step_x && bh == y_step_y) as u8;
+        let y_plan = TxPlan::luma(f, b, y_tx, y_zero_base);
+        let y_n4w = bw.min(16);
+        let y_n4h = bh.min(16);
+        let y_base_x = b.mi_col * MI_SIZE;
+        let y_base_y = b.mi_row * MI_SIZE;
+        let has_chroma = b.has_chroma;
+        let cfl = !PARSE && has_chroma && b.uv_mode == IntraMode::UV_CFL_PRED;
+        let pred = !PARSE && !b.is_inter && self.recon;
+        let lc = if PARSE {
+            TxLoop(0)
+        } else {
+            TxLoop::new(
+                pred && b.palette_size_y == 0,
+                pred && b.palette_size_y > 0,
+                false,
+                b.avail_l,
+                b.avail_u,
+                true,
+                self.recon,
+            )
+        };
+        let (sx, sy) = (f.ss_x, f.ss_y);
+        let mi_size_chunk = if (bw | bh) >= 32 { BlockSize::B64x64 } else { b.bsize };
+        let uv_tx = if LOSSLESS || b.lossless {
+            TxSize::Tx4x4
+        } else {
+            f.uv_tx_size[b.bsize as usize]
+        };
+        let uvm = TX_META[uv_tx as usize];
+        let uv_step_x = if LOSSLESS { 1 } else { 1usize << uvm.w4_log2.min(4) };
+        let uv_step_y = if LOSSLESS { 1 } else { 1usize << uvm.h4_log2.min(4) };
+        let plane_sz = f.uv_residual_size[mi_size_chunk as usize];
+        let uv_bsize = f.uv_residual_size[b.bsize as usize];
+        let uv_zero_base =
+            if (bw4(uv_bsize) != uv_step_x) | (bh4(uv_bsize) != uv_step_y) { 10 } else { 7 };
+        let uv_plan = TxPlan::chroma(f, b, uv_tx, uv_zero_base);
+        let uv_n4w = bw4(plane_sz);
+        let uv_n4h = bh4(plane_sz);
+        let uv_base_x = (b.mi_col >> sx) * MI_SIZE;
+        let uv_base_y = (b.mi_row >> sy) * MI_SIZE;
+        let cc = if PARSE {
+            TxLoop(0)
+        } else {
+            TxLoop::new(
+                pred && b.palette_size_uv == 0,
+                pred && b.palette_size_uv > 0,
+                cfl,
+                b.avail_l_chroma,
+                b.avail_u_chroma,
+                true,
+                self.recon,
+            )
+        };
+        let uv_multi = !PARSE && (uv_n4w > uv_step_x || uv_n4h > uv_step_y);
+        let uv_tx4 = LOSSLESS || uv_tx == TxSize::Tx4x4;
+
+        let mut m = self.t.msac.clone();
+        for chunk_y in 0..height_chunks {
+            for chunk_x in 0..width_chunks {
+                let ox0 = chunk_x << 4;
+                let oy0 = chunk_y << 4;
+                if let Err(e) = self.residual_chunk_plane_body::<false, PARSE, LOSSLESS, TX4X4>(
+                    &mut m, lc, 0, y_base_x, y_base_y, y_plan, ox0, oy0, y_n4w, y_n4h,
+                ) {
+                    self.t.msac.copy_state(&m);
+                    return Err(e);
+                }
+                if !PARSE && cfl {
+                    let sw = y_step_x * 4;
+                    let sh = y_step_y * 4;
+                    let f = self.f;
+                    self.b.max_luma_w =
+                        y_base_x + ((f.max_x[0] - y_base_x + sw - 1) & !(sw - 1)).min(y_n4w * 4);
+                    self.b.max_luma_h =
+                        y_base_y + ((f.max_y[0] - y_base_y + sh - 1) & !(sh - 1)).min(y_n4h * 4);
+                }
+                if has_chroma {
+                    let ox = ox0 >> sx;
+                    let oy = oy0 >> sy;
+                    let by0 = (((self.b.mi_row >> sy) + oy) & (f.sb_mask_y[1] & 31)) + 1;
+                    let mut saved = [BlockDecodedRow(0); 16];
+                    if !PARSE && uv_multi {
+                        if let Some(s) = self.sc.block_decoded[1].get(by0..by0 + 16) {
+                            saved.copy_from_slice(s);
+                        }
+                    }
+                    let uv_in = uv_base_x + (ox + uv_n4w) * 4 <= f.max_x[1]
+                        && uv_base_y + (oy + uv_n4h) * 4 <= f.max_y[1];
+                    for plane in 1..3 {
+                        if !PARSE && uv_multi && plane == 2 {
+                            if let Some(d) = self.sc.block_decoded[1].get_mut(by0..by0 + 16) {
+                                d.copy_from_slice(&saved);
+                            }
+                        }
+                        let res = if uv_in {
+                            if LOSSLESS {
+                                self.residual_chunk_plane_body::<true, PARSE, true, true>(
+                                    &mut m, cc, plane, uv_base_x, uv_base_y, uv_plan, ox, oy,
+                                    uv_n4w, uv_n4h,
+                                )
+                            } else if uv_tx4 {
+                                self.residual_chunk_plane_body::<true, PARSE, false, true>(
+                                    &mut m, cc, plane, uv_base_x, uv_base_y, uv_plan, ox, oy,
+                                    uv_n4w, uv_n4h,
+                                )
+                            } else {
+                                self.residual_chunk_plane_body::<true, PARSE, false, false>(
+                                    &mut m, cc, plane, uv_base_x, uv_base_y, uv_plan, ox, oy,
+                                    uv_n4w, uv_n4h,
+                                )
+                            }
+                        } else if PARSE {
+                            self.residual_chroma_edge_parse(
+                                &mut m, plane, uv_base_x, uv_base_y, uv_plan, ox, oy, uv_n4w,
+                                uv_n4h, uv_step_x, uv_step_y,
+                            )
+                        } else {
+                            self.residual_chroma_edge_fused(
+                                &mut m, cc, plane, uv_base_x, uv_base_y, uv_plan, ox, oy, uv_n4w,
+                                uv_n4h, uv_step_x, uv_step_y,
+                            )
+                        };
+                        if res.is_err() {
+                            self.t.msac.copy_state(&m);
+                            return res;
+                        }
+                    }
+                }
+            }
+        }
+        self.t.msac.copy_state(&m);
+        Ok(())
     }
 }
 
@@ -3289,6 +4342,119 @@ fn dc_sign_ctx(
         .wrapping_mul(ONES)
         >> 56;
     (sum < 32) as usize + 2 * (sum > 32) as usize
+}
+
+#[cfg(any(test, all(feature = "native_av1_simd_tokens", target_arch = "x86_64")))]
+#[inline(always)]
+fn dc_sign_ctx_local(
+    above: &[u8; 16],
+    x: usize,
+    w4: usize,
+    left: &[u8; 16],
+    y: usize,
+    h4: usize,
+) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let va = u128::from_le_bytes(*above) >> ((x & 15) << 3);
+    let a0 = (va as u64) & prefix_mask8(w4.min(8));
+    let a1 = ((va >> 64) as u64) & prefix_mask8(w4.saturating_sub(8));
+    let vl = u128::from_le_bytes(*left) >> ((y & 15) << 3);
+    let l0 = (vl as u64) & prefix_mask8(h4.min(8));
+    let l1 = ((vl >> 64) as u64) & prefix_mask8(h4.saturating_sub(8));
+    let pos = ((a0 >> 7) & ONES)
+        .wrapping_add((a1 >> 7) & ONES)
+        .wrapping_add((l0 >> 7) & ONES)
+        .wrapping_add((l1 >> 7) & ONES);
+    let neg = ((a0 >> 6) & ONES)
+        .wrapping_add((a1 >> 6) & ONES)
+        .wrapping_add((l0 >> 6) & ONES)
+        .wrapping_add((l1 >> 6) & ONES);
+    let sum = 0x0404_0404_0404_0404u64
+        .wrapping_add(pos)
+        .wrapping_sub(neg)
+        .wrapping_mul(ONES)
+        >> 56;
+    (sum < 32) as usize + 2 * (sum > 32) as usize
+}
+
+#[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+#[inline(always)]
+fn load_ctx16(src: &[u8], pos: usize, n: usize) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let Some(s) = src.get(pos..) else {
+        return out;
+    };
+    match n {
+        16 => {
+            if let Some(c) = s.first_chunk::<16>() {
+                out = *c;
+            }
+        }
+        8 => {
+            if let (Some(c), Some(o)) = (s.first_chunk::<8>(), out.first_chunk_mut::<8>()) {
+                *o = *c;
+            }
+        }
+        4 => {
+            if let (Some(c), Some(o)) = (s.first_chunk::<4>(), out.first_chunk_mut::<4>()) {
+                *o = *c;
+            }
+        }
+        2 => {
+            if let (Some(c), Some(o)) = (s.first_chunk::<2>(), out.first_chunk_mut::<2>()) {
+                *o = *c;
+            }
+        }
+        1 => {
+            if let Some(&v) = s.first() {
+                out[0] = v;
+            }
+        }
+        _ => {
+            let k = n.min(s.len()).min(16);
+            out[..k].copy_from_slice(&s[..k]);
+        }
+    }
+    out
+}
+
+#[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+#[inline(always)]
+fn store_ctx16(dst: &mut [u8], pos: usize, n: usize, buf: &[u8; 16]) {
+    let Some(d) = dst.get_mut(pos..) else {
+        return;
+    };
+    match n {
+        16 => {
+            if let Some(c) = d.first_chunk_mut::<16>() {
+                *c = *buf;
+            }
+        }
+        8 => {
+            if let (Some(c), Some(b)) = (d.first_chunk_mut::<8>(), buf.first_chunk::<8>()) {
+                *c = *b;
+            }
+        }
+        4 => {
+            if let (Some(c), Some(b)) = (d.first_chunk_mut::<4>(), buf.first_chunk::<4>()) {
+                *c = *b;
+            }
+        }
+        2 => {
+            if let (Some(c), Some(b)) = (d.first_chunk_mut::<2>(), buf.first_chunk::<2>()) {
+                *c = *b;
+            }
+        }
+        1 => {
+            if let Some(v) = d.first_mut() {
+                *v = buf[0];
+            }
+        }
+        _ => {
+            let k = n.min(d.len()).min(16);
+            d[..k].copy_from_slice(&buf[..k]);
+        }
+    }
 }
 
 /// Sets `a[pos..pos + (1 << log2)]` (`log2 <= 4`) to `v` with one store.
@@ -3553,7 +4719,7 @@ fn hi_ctx(hi: u32) -> usize {
 
 mod modeinfo;
 #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
-mod x86;
+pub(super) mod x86;
 
 #[cfg(test)]
 mod tests {
@@ -3681,6 +4847,27 @@ mod tests {
                                 "len={short_len} ax0={ax0} kx={kx} ly={ly} ky={ky}"
                             );
                         }
+                    }
+                }
+            }
+        }
+        let ab16: [u8; 16] = above[..16].try_into().unwrap();
+        let lf16: [u8; 16] = left[..16].try_into().unwrap();
+        for x in 0..16usize {
+            for w4 in [1usize, 2, 4, 8, 16] {
+                if x + w4 > 16 {
+                    continue;
+                }
+                for y in 0..16usize {
+                    for h4 in [1usize, 2, 4, 8, 16] {
+                        if y + h4 > 16 {
+                            continue;
+                        }
+                        assert_eq!(
+                            dc_sign_ctx_local(&ab16, x, w4, &lf16, y, h4),
+                            ref_dc_sign_ctx(&ab16, x, w4, &left, y, h4),
+                            "local x={x} w4={w4} y={y} h4={h4}"
+                        );
                     }
                 }
             }

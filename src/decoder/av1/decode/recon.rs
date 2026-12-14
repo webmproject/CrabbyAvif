@@ -524,12 +524,12 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         tx_sz: TxSize,
         eob: usize,
     ) {
-        let pl = &mut self.s.planes[plane.min(2)];
-        let stride = pl.stride;
         // Also leaves the coefficients zero for the next block.
         if T::MAX_BITDEPTH == 8 {
             #[cfg(feature = "native_av1_simd")]
             if let (Some(tbl), false) = (self.dsp.itx16, self.b.lossless) {
+                let pl = &mut self.s.planes[plane.min(2)];
+                let stride = pl.stride;
                 let ty = self.plane_tx_type as usize;
                 let f = tbl[(tx_sz as usize).min(18)][ty & 15];
                 f(
@@ -541,17 +541,11 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
                 );
                 return;
             }
-            let n = txw(tx_sz).min(32) * txh(tx_sz).min(32);
-            for (d, s) in self.sc.coeffs[..n]
-                .iter_mut()
-                .zip(&mut self.sc.coeffs16[..n])
-            {
-                *d = *s as i32;
-                *s = 0;
-            }
         } else {
             #[cfg(feature = "native_av1_simd")]
             if let (Some(tbl), false) = (self.dsp.itx, self.b.lossless) {
+                let pl = &mut self.s.planes[plane.min(2)];
+                let stride = pl.stride;
                 let ty = self.plane_tx_type as usize;
                 let f = tbl[(tx_sz as usize).min(18)][ty & 15];
                 f(
@@ -564,6 +558,42 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
                 return;
             }
         }
+        #[cfg(all(
+            feature = "native_av1_simd",
+            feature = "native_av1_simd_tokens",
+            target_arch = "x86_64"
+        ))]
+        if self.b.lossless && self.plane_tx_type == TxType::DCT_DCT && tx_sz == TxSize::Tx4x4 {
+            if let Some(token) = super::block::x86::avx2() {
+                if self.try_reconstruct_lossless_avx2(plane, x, y, token) {
+                    return;
+                }
+            }
+        }
+        self.reconstruct_portable(plane, x, y, tx_sz, eob);
+    }
+
+    #[inline(always)]
+    fn reconstruct_portable(
+        &mut self,
+        plane: usize,
+        x: usize,
+        y: usize,
+        tx_sz: TxSize,
+        eob: usize,
+    ) {
+        if T::MAX_BITDEPTH == 8 {
+            let n = txw(tx_sz).min(32) * txh(tx_sz).min(32);
+            for (d, s) in self.sc.coeffs[..n]
+                .iter_mut()
+                .zip(&mut self.sc.coeffs16[..n])
+            {
+                *d = *s as i32;
+                *s = 0;
+            }
+        }
+        let pl = &mut self.s.planes[plane.min(2)];
+        let stride = pl.stride;
         (self.dsp.inv_txfm_add)(
             pl.slice_mut(x, y),
             stride,
@@ -574,6 +604,109 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
             eob,
             self.f.bd,
         );
+    }
+
+    /// Direct AVX2 lossless 4x4 WHT reconstruction without `coeffs16 -> coeffs`
+    /// scalar copy (entry point from non-AVX2 code with a `SimdToken`).
+    #[cfg(all(
+        feature = "native_av1_simd",
+        feature = "native_av1_simd_tokens",
+        target_arch = "x86_64"
+    ))]
+    #[inline(always)]
+    pub(super) fn try_reconstruct_lossless_avx2(
+        &mut self,
+        plane: usize,
+        x: usize,
+        y: usize,
+        token: impl simd_tokens::SimdToken + simd_tokens::Has<simd_tokens::x86::Avx2>,
+    ) -> bool {
+        if T::MAX_BITDEPTH == 8 {
+            if self.dsp.itx16.is_none() {
+                return false;
+            }
+            let pl: &mut dyn std::any::Any = &mut self.s.planes[plane.min(2)];
+            if let Some(pl) = pl.downcast_mut::<super::buffers::PlaneWin<u8>>() {
+                let stride = pl.stride;
+                return crate::decoder::av1::dsp::x86::itx::inv_wht4x4_add_u8_avx2(
+                    pl.slice_mut(x, y),
+                    stride,
+                    &mut self.sc.coeffs16,
+                    token,
+                );
+            }
+        } else {
+            if self.dsp.itx.is_none() {
+                return false;
+            }
+            let pl: &mut dyn std::any::Any = &mut self.s.planes[plane.min(2)];
+            if let Some(pl) = pl.downcast_mut::<super::buffers::PlaneWin<u16>>() {
+                let stride = pl.stride;
+                return crate::decoder::av1::dsp::x86::itx::inv_wht4x4_add_u16_avx2(
+                    pl.slice_mut(x, y),
+                    stride,
+                    &mut self.sc.coeffs,
+                    self.f.bd,
+                    token,
+                );
+            }
+        }
+        false
+    }
+
+    /// Lossless 4x4 WHT reconstruction called from within `#[target_feature(enable = "avx2")]`
+    /// code (zero `Avx2Token::try_new()` check or indirect `inv_txfm_add` call),
+    /// falling back to `reconstruct_portable` only when `Dsp::portable()` is used.
+    #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn reconstruct_lossless_avx2_direct(
+        &mut self,
+        plane: usize,
+        x: usize,
+        y: usize,
+        eob: usize,
+    ) {
+        #[cfg(feature = "native_av1_simd")]
+        {
+            if T::MAX_BITDEPTH == 8 {
+                if self.dsp.itx16.is_some() {
+                    let pl: &mut dyn std::any::Any = &mut self.s.planes[plane.min(2)];
+                    if let Some(pl) = pl.downcast_mut::<super::buffers::PlaneWin<u8>>() {
+                        let stride = pl.stride;
+                        if crate::decoder::av1::dsp::x86::itx::inv_wht4x4_add_u8_avx2_inner(
+                            pl.slice_mut(x, y),
+                            stride,
+                            &mut self.sc.coeffs16,
+                        ) {
+                            return;
+                        }
+                    }
+                }
+            } else if self.dsp.itx.is_some() {
+                let pl: &mut dyn std::any::Any = &mut self.s.planes[plane.min(2)];
+                if let Some(pl) = pl.downcast_mut::<super::buffers::PlaneWin<u16>>() {
+                    let stride = pl.stride;
+                    if crate::decoder::av1::dsp::x86::itx::inv_wht4x4_add_u16_avx2_inner(
+                        pl.slice_mut(x, y),
+                        stride,
+                        &mut self.sc.coeffs,
+                        self.f.bd,
+                    ) {
+                        return;
+                    }
+                }
+            }
+        }
+        self.reconstruct_lossless_fallback(plane, x, y, eob);
+    }
+
+    #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
+    #[cold]
+    #[inline(never)]
+    fn reconstruct_lossless_fallback(&mut self, plane: usize, x: usize, y: usize, eob: usize) {
+        self.plane_tx_type = TxType::DCT_DCT;
+        self.reconstruct_portable(plane, x, y, TxSize::Tx4x4, eob);
     }
 
     pub(super) fn clear_coeffs(&mut self, tx_sz: TxSize) {
