@@ -2340,9 +2340,13 @@ impl Decoder {
         };
         let operating_point = first_tile.operating_point;
         let all_layers = first_tile.input.all_layers;
+        let compression_format = first_tile.codec_config.compression_format();
         for tiles in &self.tiles {
             for tile in tiles {
-                if tile.operating_point != operating_point || tile.input.all_layers != all_layers {
+                if tile.operating_point != operating_point
+                    || tile.input.all_layers != all_layers
+                    || tile.codec_config.compression_format() != compression_format
+                {
                     return Ok(false);
                 }
                 #[cfg(feature = "avm")]
@@ -4785,6 +4789,27 @@ mod tests {
     }
 
     #[test]
+    fn can_use_single_codec_checks_compression_format() {
+        let mut decoder = Decoder {
+            image_count: 1,
+            ..Default::default()
+        };
+        for decoding_item in [DecodingItem::COLOR, DecodingItem::ALPHA] {
+            decoder.tiles[decoding_item.usize()] =
+                vec![make_test_sequence_tile(), make_test_sequence_tile()];
+            decoder.tile_info[decoding_item.usize()].tile_count = 2;
+        }
+        // Tiles with the same compression format can share a single codec instance.
+        assert_eq!(decoder.can_use_single_codec(), Ok(true));
+
+        // Tiles with different compression formats cannot share a single codec instance.
+        for tile in &mut decoder.tiles[DecodingItem::ALPHA.usize()] {
+            tile.codec_config = CodecConfiguration::Hevc(HevcCodecConfiguration::default());
+        }
+        assert_eq!(decoder.can_use_single_codec(), Ok(false));
+    }
+
+    #[test]
     fn can_decode_alpha_concurrently_checks_settings() {
         let mut tiles: [Vec<Tile>; DecodingItem::COUNT] = Default::default();
         tiles[DecodingItem::COLOR.usize()].push(make_test_sequence_tile());
@@ -5035,8 +5060,10 @@ mod tests {
     #[cfg(feature = "avm")]
     #[test]
     fn av2_heterogeneous_grid_disables_single_codec() {
-        let mut decoder = Decoder::default();
-        decoder.image_count = 1;
+        let mut decoder = Decoder {
+            image_count: 1,
+            ..Default::default()
+        };
         let color_cfg = CodecConfiguration::Av2(Av2CodecConfiguration {
             config_obus_count: 1,
             config_obus: vec![1, 2, 3],
