@@ -273,6 +273,7 @@ enum avifCodecChoice {
     AVIF_CODEC_CHOICE_SVT = 5,
     AVIF_CODEC_CHOICE_AVM = 6,
     AVIF_CODEC_CHOICE_NATIVE = 7,
+    AVIF_CODEC_CHOICE_ANDROID_MEDIA_CODEC = 8,
 };
 
 enum avifCodecFlag {

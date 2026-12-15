@@ -248,6 +248,9 @@ pub enum avifCodecChoice {
     // Pure Rust AV1 keyframe-only decoder. Only available when built with the native_av1
     // feature. WARNING: experimental.
     Native = 7,
+    // AVIF (AV1-HEIF) and HEIC (HEVC-HEIF) decoder on Android. Only available when built with
+    // the android_mediacodec feature.
+    AndroidMediaCodec = 8,
 }
 
 impl avifCodecChoice {
@@ -259,6 +262,8 @@ impl avifCodecChoice {
             (Self::Dav1d, "dav1d"),
             #[cfg(feature = "native_av1")]
             (Self::Native, "native"),
+            #[cfg(feature = "android_mediacodec")]
+            (Self::AndroidMediaCodec, "android_mediacodec"),
         ];
         for available_codec in available_codecs {
             if name == available_codec.1 {

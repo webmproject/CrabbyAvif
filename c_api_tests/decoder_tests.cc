@@ -2052,6 +2052,31 @@ INSTANTIATE_TEST_SUITE_P(
          AVIF_FALSE, false},
     }));
 
+TEST(AndroidMediaCodecChoiceTest, FromName) {
+  // The name is only recognized when crabbyavif is built with the
+  // android_mediacodec feature.
+  char codec_versions[256] = {};
+  avifCodecVersions(codec_versions);
+  const bool has_android_mediacodec =
+      std::strstr(codec_versions, "android_mediacodec") != nullptr;
+  EXPECT_EQ(avifCodecChoiceFromName("android_mediacodec"),
+            has_android_mediacodec ? AVIF_CODEC_CHOICE_ANDROID_MEDIA_CODEC
+                                   : AVIF_CODEC_CHOICE_AUTO);
+}
+
+TEST(AndroidMediaCodecChoiceTest, Decode) {
+  // When crabbyavif is built without the android_mediacodec feature, the
+  // choice is treated the same as AVIF_CODEC_CHOICE_AUTO, so decoding succeeds
+  // either way.
+  auto decoder = CreateDecoder("alpha_premultiplied.avif",
+                               AVIF_CODEC_CHOICE_ANDROID_MEDIA_CODEC);
+  ASSERT_NE(decoder, nullptr);
+  ASSERT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_OK);
+  ASSERT_EQ(avifDecoderNextImage(decoder.get()), AVIF_RESULT_OK);
+  ASSERT_NE(decoder->image, nullptr);
+  EXPECT_NE(decoder->image->alphaPlane, nullptr);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Codecs, DecoderTest, testing::ValuesIn(GetCodecChoices()),
     [](const testing::TestParamInfo<avifCodecChoice>& info) {

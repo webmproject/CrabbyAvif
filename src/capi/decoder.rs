@@ -261,6 +261,8 @@ impl TryFrom<&avifDecoder> for Settings {
                 avifCodecChoice::Avm => CodecChoice::Avm,
                 #[cfg(feature = "native_av1")]
                 avifCodecChoice::Native => CodecChoice::Native,
+                #[cfg(feature = "android_mediacodec")]
+                avifCodecChoice::AndroidMediaCodec => CodecChoice::MediaCodec,
                 // Silently treat all other choices the same as Auto.
                 _ => CodecChoice::Auto,
             },
@@ -816,4 +818,24 @@ pub unsafe extern "C" fn crabby_avifPeekCompatibleFileType(input: *const avifROD
 pub unsafe extern "C" fn crabby_avifDecoderReset(decoder: *mut avifDecoder) -> avifResult {
     check_pointer!(decoder);
     avif_decoder_parse(deref_mut!(decoder))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_mediacodec_codec_choice() {
+        let mut decoder = avifDecoder::default();
+        decoder.codecChoice = avifCodecChoice::AndroidMediaCodec;
+        let settings: AvifResult<Settings> = (&decoder).try_into();
+        // The choice is treated the same as Auto when built without the android_mediacodec
+        // feature.
+        let expected = if cfg!(feature = "android_mediacodec") {
+            CodecChoice::MediaCodec
+        } else {
+            CodecChoice::Auto
+        };
+        assert!(matches!(settings, Ok(settings) if settings.codec_choice == expected));
+    }
 }
