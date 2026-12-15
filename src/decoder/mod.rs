@@ -1045,18 +1045,29 @@ impl Decoder {
             return Ok(());
         };
 
-        // For HEVC, the CICP values were parsed from the VUI of the SPS in the codec configuration.
-        if let CodecConfiguration::Hevc(config) = &tile.codec_config {
-            self.image.color_primaries = config.color_primaries;
-            self.image.transfer_characteristics = config.transfer_characteristics;
-            self.image.matrix_coefficients = config.matrix_coefficients;
-            self.image.yuv_range = config.yuv_range;
-            return Ok(());
-        }
-
-        // Only AV1 OBUs can be parsed for CICP values for now.
-        if !matches!(tile.codec_config, CodecConfiguration::Av1(_)) {
-            return Ok(());
+        match &tile.codec_config {
+            // For HEVC, the CICP values were parsed from the VUI of the SPS in the codec
+            // configuration.
+            CodecConfiguration::Hevc(config) => {
+                self.image.color_primaries = config.color_primaries;
+                self.image.transfer_characteristics = config.transfer_characteristics;
+                self.image.matrix_coefficients = config.matrix_coefficients;
+                self.image.yuv_range = config.yuv_range;
+                return Ok(());
+            }
+            // For AV2, the CICP values were parsed from the Content Interpretation OBU in av2C.
+            #[cfg(feature = "avm")]
+            CodecConfiguration::Av2(config) => {
+                self.image.color_primaries = config.color_primaries;
+                self.image.transfer_characteristics = config.transfer_characteristics;
+                self.image.matrix_coefficients = config.matrix_coefficients;
+                self.image.yuv_range = config.yuv_range;
+                return Ok(());
+            }
+            // For AV1, the CICP values are parsed from the sequence header OBU in the first sample.
+            CodecConfiguration::Av1(_) => {}
+            #[cfg(feature = "jpegxl")]
+            CodecConfiguration::JpegXl(_) => return Ok(()),
         }
 
         if let Some(sequence_header) =
@@ -5107,5 +5118,174 @@ mod tests {
         let av1_cfg = CodecConfiguration::Av1(Av1CodecConfiguration::default());
         decoder.tiles[DecodingItem::ALPHA.usize()] = vec![make_tile(&av1_cfg), make_tile(&av1_cfg)];
         assert_eq!(decoder.can_use_single_codec(), Ok(false));
+    }
+
+    #[cfg(all(feature = "avm", feature = "encoder"))]
+    #[test]
+    fn av2_cicp_from_colr_box_or_ci_obu() -> AvifResult<()> {
+        use crate::codecs::avm::{AV2_OBU_CONTENT_INTERPRETATION, AV2_OBU_SEQUENCE_HEADER};
+        use crate::internal_utils::stream::OStream;
+
+        // (colour_primaries, transfer_characteristics, matrix_coefficients, full_range_flag)
+        // of an optional nclx colr box.
+        type Nclx = (u16, u16, u16, bool);
+        let build_av2_file = |config_obus_count: u8, config_obus: &[u8], nclx: Option<Nclx>| {
+            let mut s = OStream::default();
+            s.start_box("ftyp")?;
+            s.write_str("av2f")?;
+            s.write_u32(0)?;
+            s.write_str("av2f")?;
+            s.write_str("mif1")?;
+            s.write_str("miaf")?;
+            s.finish_box()?;
+
+            s.start_full_box("meta", (0, 0))?;
+
+            s.start_full_box("hdlr", (0, 0))?;
+            s.write_u32(0)?;
+            s.write_str("pict")?;
+            s.write_slice(&[0u8; 12])?;
+            s.write_u8(0)?;
+            s.finish_box()?;
+
+            s.start_full_box("pitm", (0, 0))?;
+            s.write_u16(1)?;
+            s.finish_box()?;
+
+            s.start_full_box("iloc", (0, 0))?;
+            s.write_bits(4, 4)?; // offset_size
+            s.write_bits(4, 4)?; // length_size
+            s.write_bits(0, 4)?; // base_offset_size
+            s.write_bits(0, 4)?; // reserved
+            s.write_u16(1)?; // item_count
+            s.write_u16(1)?; // item_id
+            s.write_u16(0)?; // data_reference_index
+            s.write_u16(1)?; // extent_count
+            let extent_offset_pos = s.offset();
+            s.write_u32(0)?; // placeholder for mdat payload offset
+            s.write_u32(1)?; // extent_length
+            s.finish_box()?;
+
+            s.start_full_box("iinf", (0, 0))?;
+            s.write_u16(1)?;
+            s.start_full_box("infe", (2, 0))?;
+            s.write_u16(1)?; // item_id
+            s.write_u16(0)?; // item_protection_index
+            s.write_str("av02")?;
+            s.write_u8(0)?;
+            s.finish_box()?;
+            s.finish_box()?;
+
+            s.start_box("iprp")?;
+            s.start_box("ipco")?;
+            s.start_full_box("ispe", (0, 0))?;
+            s.write_u32(4)?;
+            s.write_u32(4)?;
+            s.finish_box()?;
+            s.start_full_box("pixi", (0, 0))?;
+            s.write_u8(3)?;
+            s.write_slice(&[8, 8, 8])?;
+            s.finish_box()?;
+            s.start_box("av2C")?;
+            s.write_u8(0)?; // reserved1
+            s.write_u8(config_obus_count - 1)?;
+            s.write_slice(config_obus)?;
+            s.finish_box()?;
+            if let Some((cp, tc, mc, full_range)) = nclx {
+                s.start_box("colr")?;
+                s.write_str("nclx")?;
+                s.write_u16(cp)?;
+                s.write_u16(tc)?;
+                s.write_u16(mc)?;
+                s.write_u8(if full_range { 0x80 } else { 0 })?; // full_range_flag, reserved
+                s.finish_box()?;
+            }
+            s.finish_box()?; // ipco
+
+            s.start_full_box("ipma", (0, 0))?;
+            s.write_u32(1)?; // entry_count
+            s.write_u16(1)?; // item_id
+            s.write_u8(if nclx.is_some() { 4 } else { 3 })?; // association_count
+            s.write_u8(1)?; // ispe (non-essential)
+            s.write_u8(2)?; // pixi (non-essential)
+            s.write_u8(0x80 | 3)?; // av2C (essential)
+            if nclx.is_some() {
+                s.write_u8(4)?; // colr (non-essential)
+            }
+            s.finish_box()?;
+            s.finish_box()?; // iprp
+            s.finish_box()?; // meta
+
+            s.start_box("mdat")?;
+            let mdat_payload_offset = s.offset() as u32;
+            s.write_u8(0)?;
+            s.finish_box()?;
+            s.write_u32_at_offset(mdat_payload_offset, extent_offset_pos)?;
+            Ok::<Vec<u8>, AvifError>(s.data)
+        };
+
+        // Sequence header OBU: profile 1 (Main_420_10_IP1), 4:2:0, 8-bit.
+        let mut sh = OStream::default();
+        sh.write_bits(0, 1)?;
+        sh.write_bits(AV2_OBU_SEQUENCE_HEADER.into(), 5)?;
+        sh.write_bits(0, 2)?;
+        sh.write_bits(1, 1)?; // seq_header_id = 0 (uvlc)
+        sh.write_bits(1, 5)?; // seq_profile_idc = 1
+        sh.write_bits(1, 1)?; // single_picture_header_flag
+        sh.write_bits(0, 5)?; // seq_level_idx = 0
+        sh.write_bits(1, 1)?; // chroma_format_idc = 0 (4:2:0)
+        sh.write_bits(0b010, 3)?; // bit_depth_idc = 1 (8-bit)
+        sh.pad()?;
+        let mut sh_only = vec![sh.data.len() as u8];
+        sh_only.extend_from_slice(&sh.data);
+
+        // (a) Base-layer CI OBU present without colr box: CICP and full range propagate.
+        let mut ci = OStream::default();
+        ci.write_bits(0, 1)?; // ext = 0 -> mlayer_id = 0, xlayer_id = 0
+        ci.write_bits(AV2_OBU_CONTENT_INTERPRETATION.into(), 5)?;
+        ci.write_bits(0, 2)?;
+        ci.write_bits(1, 2)?; // progressive
+        ci.write_bits(1, 1)?; // color_description_present_flag
+        ci.write_bits(0, 1)?; // chroma_sample_position_present_flag
+        ci.write_bits(0, 4)?;
+        ci.write_bits(0b010, 3)?; // preset 2 (BT.2100 PQ) in rg(2)
+        ci.write_bits(1, 1)?; // ci_full_range_flag = 1
+        ci.pad()?;
+        let mut sh_and_ci = sh_only.clone();
+        sh_and_ci.push(ci.data.len() as u8);
+        sh_and_ci.extend_from_slice(&ci.data);
+
+        let mut decoder_with_ci = Decoder::default();
+        decoder_with_ci.set_io_vec(build_av2_file(2, &sh_and_ci, None)?);
+        decoder_with_ci.parse()?;
+        let img = decoder_with_ci.image().unwrap();
+        assert_eq!(img.color_primaries, ColorPrimaries::Bt2100);
+        assert_eq!(img.transfer_characteristics, TransferCharacteristics::Pq);
+        assert_eq!(img.matrix_coefficients, MatrixCoefficients::Bt2020Ncl);
+        assert_eq!(img.yuv_range, YuvRange::Full);
+
+        // (b) No CI OBU and no colr box: defaults to Unspecified CICP and YuvRange::Limited.
+        let mut decoder_no_ci = Decoder::default();
+        decoder_no_ci.set_io_vec(build_av2_file(1, &sh_only, None)?);
+        decoder_no_ci.parse()?;
+        let img = decoder_no_ci.image().unwrap();
+        assert_eq!(img.color_primaries, ColorPrimaries::Unspecified);
+        assert_eq!(
+            img.transfer_characteristics,
+            TransferCharacteristics::Unspecified
+        );
+        assert_eq!(img.matrix_coefficients, MatrixCoefficients::Unspecified);
+        assert_eq!(img.yuv_range, YuvRange::Limited);
+
+        // (c) A colr nclx box takes precedence over a conflicting base-layer CI OBU.
+        let mut decoder_with_colr = Decoder::default();
+        decoder_with_colr.set_io_vec(build_av2_file(2, &sh_and_ci, Some((1, 13, 1, false)))?);
+        decoder_with_colr.parse()?;
+        let img = decoder_with_colr.image().unwrap();
+        assert_eq!(img.color_primaries, ColorPrimaries::Bt709);
+        assert_eq!(img.transfer_characteristics, TransferCharacteristics::Srgb);
+        assert_eq!(img.matrix_coefficients, MatrixCoefficients::Bt709);
+        assert_eq!(img.yuv_range, YuvRange::Limited);
+        Ok(())
     }
 }

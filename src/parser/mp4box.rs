@@ -288,6 +288,11 @@ pub struct Av2CodecConfiguration {
     pub pixel_format: PixelFormat,
     pub depth: u8,
     pub chroma_sample_position: ChromaSamplePosition,
+    // Color information from the Content Interpretation OBU (mlayer_id == 0, xlayer_id == 0).
+    pub color_primaries: ColorPrimaries,
+    pub transfer_characteristics: TransferCharacteristics,
+    pub matrix_coefficients: MatrixCoefficients,
+    pub yuv_range: YuvRange,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -1087,7 +1092,12 @@ impl Av2CodecConfiguration {
     pub(crate) fn parse(stream: &mut IStream) -> AvifResult<Av2CodecConfiguration> {
         // https://aomediacodec.github.io/av2-isobmff/pr/40/index.html#av2c
         // unsigned int (8) reserved1 = 0;
-        stream.skip_bits(8)?;
+        let reserved1 = stream.read_u8()?;
+        if reserved1 != 0 {
+            return AvifError::bmff_parse_failed(format!(
+                "Invalid reserved1 byte ({reserved1}) in av2C"
+            ));
+        }
         // unsigned int(8) config_obus_count_minus1;
         let config_obus_count = stream.read_u8()? as usize + 1;
         // unsigned int(8) config_obu[];

@@ -378,7 +378,7 @@ impl IStream<'_> {
         while !self.read_bool()? {
             num_bits += 1;
             if num_bits == 32 {
-                return Ok(0xFFFFFFFF);
+                return AvifError::bmff_parse_failed("uvlc value exceeds 32 bits");
             }
         }
         Ok(if num_bits != 0 {
@@ -402,14 +402,20 @@ impl IStream<'_> {
     #[cfg(feature = "avm")]
     // Rice-Golomb coding with parameter n.
     pub(crate) fn read_rg(&mut self, n: u32) -> AvifResult<u32> {
-        for q in 0..32 {
+        // With q <= 31 and remainder <= (1 << n) - 1, capping n at 27 guarantees that
+        // (q << n) + remainder <= (31 << 27) + (2^27 - 1) == u32::MAX, so neither the shift nor the
+        // addition below can overflow.
+        if n > 27 {
+            return AvifError::bmff_parse_failed("Rice-Golomb parameter exceeds 27");
+        }
+        for q in 0..32u32 {
             let rg_bit = self.read_bit()?;
             if rg_bit == 0 {
                 let remainder = self.read_bits(n as usize)?;
                 return Ok((q << n) + remainder);
             }
         }
-        Ok(0xFFFFFFFF)
+        AvifError::bmff_parse_failed("Rice-Golomb quotient must be less than 32")
     }
 }
 
@@ -697,6 +703,41 @@ mod tests {
         assert_eq!(stream.read_uvlc(), Ok(1));
         assert_eq!(stream.read_uvlc(), Ok(2));
         assert_eq!(stream.read_uvlc(), Ok(3));
+
+        // 32 leading zeros must fail instead of returning Ok(0xFFFFFFFF).
+        let overflow = [0u8, 0, 0, 0, 0x80];
+        let mut overflow_stream = IStream::create(&overflow);
+        assert!(matches!(
+            overflow_stream.read_uvlc(),
+            Err(AvifError::BmffParseFailed(_))
+        ));
+    }
+
+    #[cfg(feature = "avm")]
+    #[test]
+    fn read_rg() {
+        // n=2: 0_00 -> 0, 0_01 -> 1, 10_10 -> (1 << 2) + 2 = 6.
+        let data = [0b000_001_10, 0b10_000000];
+        let mut stream = IStream::create(&data);
+        assert_eq!(stream.read_rg(2), Ok(0));
+        assert_eq!(stream.read_rg(2), Ok(1));
+        assert_eq!(stream.read_rg(2), Ok(6));
+
+        // 32 leading ones must fail instead of returning Ok(0xFFFFFFFF).
+        let overflow = [0xFFu8, 0xFF, 0xFF, 0xFF, 0x00];
+        let mut overflow_stream = IStream::create(&overflow);
+        assert!(matches!(
+            overflow_stream.read_rg(2),
+            Err(AvifError::BmffParseFailed(_))
+        ));
+
+        // n = 27 at q = 31 and max remainder yields u32::MAX; n = 28 must be rejected.
+        let max_rg27 = [0xFFu8, 0xFF, 0xFF, 0xFE, 0xFF, 0xFF, 0xFF, 0xE0];
+        assert_eq!(IStream::create(&max_rg27).read_rg(27), Ok(u32::MAX));
+        assert!(matches!(
+            IStream::create(&[0u8; 8]).read_rg(28),
+            Err(AvifError::BmffParseFailed(_))
+        ));
     }
 
     #[cfg(feature = "heic")]
