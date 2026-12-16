@@ -34,6 +34,9 @@ use std::sync::mpsc::channel;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::TryRecvError;
+use std::sync::Condvar;
+use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::thread;
 
 #[cfg(android_soong)]
@@ -1040,6 +1043,82 @@ impl MediaCodec {
     }
 }
 
+const DEFAULT_MAX_CONCURRENT_DECODES: usize = 2;
+
+struct Semaphore {
+    available: Mutex<usize>,
+    condvar: Condvar,
+}
+
+#[must_use]
+struct SemaphorePermit<'a> {
+    semaphore: &'a Semaphore,
+}
+
+impl Semaphore {
+    fn new(permits: usize) -> Self {
+        Self {
+            available: Mutex::new(permits.max(1)),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> SemaphorePermit<'_> {
+        let mut available = match self.available.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while *available == 0 {
+            available = match self.condvar.wait(available) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        *available -= 1;
+        SemaphorePermit { semaphore: self }
+    }
+}
+
+impl Drop for SemaphorePermit<'_> {
+    fn drop(&mut self) {
+        let mut available = match self.semaphore.available.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *available += 1;
+        drop(available);
+        self.semaphore.condvar.notify_one();
+    }
+}
+
+#[cfg(any(android_soong, test))]
+fn parse_max_concurrent_decodes(value: &str) -> usize {
+    match value.trim().parse::<i32>() {
+        Ok(parsed) => usize::try_from(parsed).map_or(1, |n| n.max(1)),
+        Err(_) => DEFAULT_MAX_CONCURRENT_DECODES,
+    }
+}
+
+fn max_concurrent_decodes() -> usize {
+    #[cfg(android_soong)]
+    {
+        if let Ok(Some(value)) =
+            rustutils::android::system_properties::read("media.crabbyavif.max_concurrent_decodes")
+        {
+            return parse_max_concurrent_decodes(&value);
+        }
+    }
+    DEFAULT_MAX_CONCURRENT_DECODES
+}
+
+// Bounds concurrent active `get_next_image` / `get_next_image_grid` decode calls rather than
+// total live `AMediaCodec` instances: `get_next_image` keeps the decoded `AMediaCodec` alive so
+// `image` can borrow its output buffer zero-copy until `MediaCodec` is dropped.
+fn decode_semaphore() -> &'static Semaphore {
+    static SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| Semaphore::new(max_concurrent_decodes()))
+}
+
 impl Decoder for MediaCodec {
     fn codec(&self) -> CodecChoice {
         CodecChoice::MediaCodec
@@ -1065,6 +1144,7 @@ impl Decoder for MediaCodec {
         _item: Option<&Item>,
         signal_eos: bool,
     ) -> AvifResult<()> {
+        let _permit = decode_semaphore().acquire();
         image.free_planes(category.planes());
         while self.codec_index < self.codec_initializers.len() {
             let res = self.get_next_image_impl(payload, spatial_id, image, category, signal_eos);
@@ -1087,10 +1167,14 @@ impl Decoder for MediaCodec {
         _spatial_id: u8,
         grid_image_helper: &mut GridImageHelper,
     ) -> AvifResult<()> {
+        let _permit = decode_semaphore().acquire();
         let starting_cell_index = grid_image_helper.cell_index;
         while self.codec_index < self.codec_initializers.len() {
             let res = self.get_next_image_grid_impl(payloads, grid_image_helper);
             if res.is_ok() {
+                // Grid cells were copied into `grid_image_helper` and EOS was queued, so drop
+                // the started `AMediaCodec` before releasing `_permit`.
+                self.drop_impl();
                 return Ok(());
             }
             // Drop the current codec and try the next one.
@@ -1159,5 +1243,123 @@ impl Drop for MediaFormat {
 impl Drop for MediaCodec {
     fn drop(&mut self) {
         self.drop_impl();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::sync::Barrier;
+
+    #[test]
+    fn semaphore_bounds_concurrency() {
+        const MAX_PERMITS: usize = 2;
+        const THREAD_COUNT: usize = 8;
+        let semaphore = Arc::new(Semaphore::new(MAX_PERMITS));
+        let barrier = Arc::new(Barrier::new(MAX_PERMITS));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(THREAD_COUNT);
+        for _ in 0..THREAD_COUNT {
+            let semaphore = Arc::clone(&semaphore);
+            let barrier = Arc::clone(&barrier);
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let completed = Arc::clone(&completed);
+            handles.push(thread::spawn(move || {
+                let _permit = semaphore.acquire();
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                assert!(current <= MAX_PERMITS);
+                barrier.wait();
+                active.fetch_sub(1, Ordering::SeqCst);
+                completed.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(completed.load(Ordering::SeqCst), THREAD_COUNT);
+        assert_eq!(max_active.load(Ordering::SeqCst), MAX_PERMITS);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn semaphore_releases_on_panic() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let semaphore_clone = Arc::clone(&semaphore);
+        let handle = thread::spawn(move || {
+            let _permit = semaphore_clone.acquire();
+            panic!("simulated panic while holding permit");
+        });
+        assert!(handle.join().is_err());
+
+        assert_eq!(*semaphore.available.lock().unwrap(), 1);
+        let _permit = semaphore.acquire();
+        assert_eq!(*semaphore.available.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn semaphore_releases_on_early_return() {
+        fn acquire_and_fail(semaphore: &Semaphore) -> AvifResult<()> {
+            let _permit = semaphore.acquire();
+            AvifError::unknown_error("simulated decode error")
+        }
+
+        let semaphore = Semaphore::new(1);
+        assert_eq!(*semaphore.available.lock().unwrap(), 1);
+        assert!(acquire_and_fail(&semaphore).is_err());
+        assert_eq!(*semaphore.available.lock().unwrap(), 1);
+        let _permit = semaphore.acquire();
+        assert_eq!(*semaphore.available.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn semaphore_clamps_zero_permits() {
+        let semaphore = Semaphore::new(0);
+        assert_eq!(*semaphore.available.lock().unwrap(), 1);
+        let permit = semaphore.acquire();
+        assert_eq!(*semaphore.available.lock().unwrap(), 0);
+        drop(permit);
+        assert_eq!(*semaphore.available.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn parse_max_concurrent_decodes_handles_valid_and_invalid_inputs() {
+        assert_eq!(
+            parse_max_concurrent_decodes(""),
+            DEFAULT_MAX_CONCURRENT_DECODES
+        );
+        assert_eq!(
+            parse_max_concurrent_decodes("   "),
+            DEFAULT_MAX_CONCURRENT_DECODES
+        );
+        assert_eq!(
+            parse_max_concurrent_decodes("abc"),
+            DEFAULT_MAX_CONCURRENT_DECODES
+        );
+        assert_eq!(parse_max_concurrent_decodes("0"), 1);
+        assert_eq!(parse_max_concurrent_decodes("-5"), 1);
+        assert_eq!(parse_max_concurrent_decodes(&i32::MIN.to_string()), 1);
+        assert_eq!(parse_max_concurrent_decodes("1"), 1);
+        assert_eq!(parse_max_concurrent_decodes(" 4 \n"), 4);
+        assert_eq!(
+            parse_max_concurrent_decodes("2147483648"),
+            DEFAULT_MAX_CONCURRENT_DECODES
+        );
+    }
+
+    #[test]
+    fn default_decode_semaphore_acquires() {
+        #[cfg(not(android_soong))]
+        assert_eq!(max_concurrent_decodes(), DEFAULT_MAX_CONCURRENT_DECODES);
+        let _permit = decode_semaphore().acquire();
     }
 }
