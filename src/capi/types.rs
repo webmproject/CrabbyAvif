@@ -21,12 +21,102 @@ use std::os::raw::c_int;
 use std::os::raw::c_uint;
 use std::os::raw::c_void;
 
+use crate::decoder::CompressionFormat;
+use crate::decoder::ProgressiveState;
+use crate::decoder::Source;
+use crate::image::YuvRange;
+use crate::reformat::rgb;
 use crate::utils::clap::*;
 use crate::*;
 
+/// Defines a `#[repr(transparent)]` FFI wrapper around `$raw_ty` with exhaustive `From<$enum_ty>`
+/// and validated `TryFrom<$wrapper> for $enum_ty`.
+///
+/// Accepting raw integer wrappers instead of Rust enums across FFI avoids validity UB when C
+/// callers pass out-of-range integer values.
+macro_rules! ffi_enum {
+    (
+        $wrapper:ident,
+        $enum_ty:ty,
+        $raw_ty:ty,
+        { $($val:expr => $variant:path),+ $(,)? }
+    ) => {
+        /// cbindgen:ignore
+        #[repr(transparent)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct $wrapper(pub $raw_ty);
+
+        impl Default for $wrapper {
+            fn default() -> Self {
+                Self::from(<$enum_ty>::default())
+            }
+        }
+
+        impl From<$enum_ty> for $wrapper {
+            fn from(value: $enum_ty) -> Self {
+                Self(match value {
+                    $($variant => $val,)+
+                })
+            }
+        }
+
+        impl TryFrom<$wrapper> for $enum_ty {
+            type Error = AvifError;
+
+            fn try_from(value: $wrapper) -> AvifResult<Self> {
+                match value.0 {
+                    $($val => Ok($variant),)+
+                    _ => AvifError::invalid_argument(),
+                }
+            }
+        }
+
+        const _: () = {
+            assert!(std::mem::size_of::<$wrapper>() == std::mem::size_of::<$enum_ty>());
+            assert!(std::mem::align_of::<$wrapper>() == std::mem::align_of::<$enum_ty>());
+            $(assert!(($variant as $raw_ty) == $val);)+
+        };
+    };
+}
+
+/// Defines a `#[repr(transparent)]` FFI wrapper around `$raw_ty` for enums that already map
+/// unknown integer values to a default variant via `From<$raw_ty>`.
+macro_rules! ffi_enum_with_from {
+    ($wrapper:ident, $enum_ty:ty, $raw_ty:ty) => {
+        /// cbindgen:ignore
+        #[repr(transparent)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct $wrapper(pub $raw_ty);
+
+        impl Default for $wrapper {
+            fn default() -> Self {
+                Self::from(<$enum_ty>::default())
+            }
+        }
+
+        impl From<$enum_ty> for $wrapper {
+            fn from(value: $enum_ty) -> Self {
+                Self(value as $raw_ty)
+            }
+        }
+
+        impl From<$wrapper> for $enum_ty {
+            fn from(value: $wrapper) -> Self {
+                Self::from(value.0)
+            }
+        }
+
+        const _: () = {
+            assert!(std::mem::size_of::<$wrapper>() == std::mem::size_of::<$enum_ty>());
+            assert!(std::mem::align_of::<$wrapper>() == std::mem::align_of::<$enum_ty>());
+        };
+    };
+}
+
 #[repr(C)]
-#[derive(PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum avifResult {
+    #[default]
     Ok = 0,
     UnknownError = 1,
     InvalidFtyp = 2,
@@ -61,6 +151,137 @@ pub enum avifResult {
     DecodeGainMapFailed = 31,
     InvalidToneMappedImage = 32,
 }
+
+ffi_enum!(FfiAvifResult, avifResult, c_uint, {
+    0 => avifResult::Ok,
+    1 => avifResult::UnknownError,
+    2 => avifResult::InvalidFtyp,
+    3 => avifResult::NoContent,
+    4 => avifResult::NoYuvFormatSelected,
+    5 => avifResult::ReformatFailed,
+    6 => avifResult::UnsupportedDepth,
+    7 => avifResult::EncodeColorFailed,
+    8 => avifResult::EncodeAlphaFailed,
+    9 => avifResult::BmffParseFailed,
+    10 => avifResult::MissingImageItem,
+    11 => avifResult::DecodeColorFailed,
+    12 => avifResult::DecodeAlphaFailed,
+    13 => avifResult::ColorAlphaSizeMismatch,
+    14 => avifResult::IspeSizeMismatch,
+    15 => avifResult::NoCodecAvailable,
+    16 => avifResult::NoImagesRemaining,
+    17 => avifResult::InvalidExifPayload,
+    18 => avifResult::InvalidImageGrid,
+    19 => avifResult::InvalidCodecSpecificOption,
+    20 => avifResult::TruncatedData,
+    21 => avifResult::IoNotSet,
+    22 => avifResult::IoError,
+    23 => avifResult::WaitingOnIo,
+    24 => avifResult::InvalidArgument,
+    25 => avifResult::NotImplemented,
+    26 => avifResult::OutOfMemory,
+    27 => avifResult::CannotChangeSetting,
+    28 => avifResult::IncompatibleImage,
+    29 => avifResult::InternalError,
+    30 => avifResult::EncodeGainMapFailed,
+    31 => avifResult::DecodeGainMapFailed,
+    32 => avifResult::InvalidToneMappedImage,
+});
+
+ffi_enum!(FfiPixelFormat, PixelFormat, c_uint, {
+    0 => PixelFormat::None,
+    1 => PixelFormat::Yuv444,
+    2 => PixelFormat::Yuv422,
+    3 => PixelFormat::Yuv420,
+    4 => PixelFormat::Yuv400,
+    5 => PixelFormat::AndroidP010,
+    6 => PixelFormat::AndroidNv12,
+    7 => PixelFormat::AndroidNv21,
+});
+
+ffi_enum!(FfiDecoderSource, Source, c_uint, {
+    0 => Source::Auto,
+    1 => Source::PrimaryItem,
+    2 => Source::Tracks,
+    3 => Source::Thumbnail,
+});
+
+ffi_enum!(FfiRGBFormat, rgb::Format, c_uint, {
+    0 => rgb::Format::Rgb,
+    1 => rgb::Format::Rgba,
+    2 => rgb::Format::Argb,
+    3 => rgb::Format::Bgr,
+    4 => rgb::Format::Bgra,
+    5 => rgb::Format::Abgr,
+    6 => rgb::Format::Rgb565,
+    7 => rgb::Format::Rgba1010102,
+    8 => rgb::Format::Gray,
+    9 => rgb::Format::GrayA,
+    10 => rgb::Format::AGray,
+});
+
+ffi_enum!(FfiChromaUpsampling, rgb::ChromaUpsampling, c_uint, {
+    0 => rgb::ChromaUpsampling::Automatic,
+    1 => rgb::ChromaUpsampling::Fastest,
+    2 => rgb::ChromaUpsampling::BestQuality,
+    3 => rgb::ChromaUpsampling::Nearest,
+    4 => rgb::ChromaUpsampling::Bilinear,
+});
+
+ffi_enum!(FfiChromaDownsampling, rgb::ChromaDownsampling, c_uint, {
+    0 => rgb::ChromaDownsampling::Automatic,
+    1 => rgb::ChromaDownsampling::Fastest,
+    2 => rgb::ChromaDownsampling::BestQuality,
+    3 => rgb::ChromaDownsampling::Average,
+    4 => rgb::ChromaDownsampling::SharpYuv,
+});
+
+ffi_enum!(FfiYuvRange, YuvRange, c_uint, {
+    0 => YuvRange::Limited,
+    1 => YuvRange::Full,
+});
+
+ffi_enum!(FfiProgressiveState, ProgressiveState, c_uint, {
+    0 => ProgressiveState::Unavailable,
+    1 => ProgressiveState::Available,
+    2 => ProgressiveState::Active,
+});
+
+ffi_enum_with_from!(FfiChromaSamplePosition, ChromaSamplePosition, c_uint);
+ffi_enum_with_from!(FfiColorPrimaries, ColorPrimaries, u16);
+ffi_enum_with_from!(FfiTransferCharacteristics, TransferCharacteristics, u16);
+ffi_enum_with_from!(FfiMatrixCoefficients, MatrixCoefficients, u16);
+ffi_enum_with_from!(
+    FfiAndroidMediaCodecOutputColorFormat,
+    AndroidMediaCodecOutputColorFormat,
+    i32
+);
+
+/// cbindgen:ignore
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FfiCompressionFormat(pub c_uint);
+
+impl Default for FfiCompressionFormat {
+    fn default() -> Self {
+        Self::from(CompressionFormat::default())
+    }
+}
+
+impl From<CompressionFormat> for FfiCompressionFormat {
+    fn from(value: CompressionFormat) -> Self {
+        Self(value as c_uint)
+    }
+}
+
+const _: () = {
+    assert!(
+        std::mem::size_of::<FfiCompressionFormat>() == std::mem::size_of::<CompressionFormat>()
+    );
+    assert!(
+        std::mem::align_of::<FfiCompressionFormat>() == std::mem::align_of::<CompressionFormat>()
+    );
+};
 
 impl From<&AvifError> for avifResult {
     fn from(err: &AvifError) -> Self {
@@ -274,6 +495,18 @@ impl avifCodecChoice {
     }
 }
 
+ffi_enum!(FfiCodecChoice, avifCodecChoice, c_uint, {
+    0 => avifCodecChoice::Auto,
+    1 => avifCodecChoice::Aom,
+    2 => avifCodecChoice::Dav1d,
+    3 => avifCodecChoice::Libgav1,
+    4 => avifCodecChoice::Rav1e,
+    5 => avifCodecChoice::Svt,
+    6 => avifCodecChoice::Avm,
+    7 => avifCodecChoice::Native,
+    8 => avifCodecChoice::AndroidMediaCodec,
+});
+
 /// # Safety
 /// If `name` is non-null, it must point to a valid, nul-terminated C string that remains valid for
 /// reads for the duration of this call. Passing null is safe and returns `avifCodecChoice::Auto`.
@@ -302,7 +535,7 @@ macro_rules! cstr_ptr {
 
 #[no_mangle]
 pub extern "C" fn crabby_avifCodecName(
-    _choice: avifCodecChoice,
+    _choice: FfiCodecChoice,
     requiredFlags: avifCodecFlags,
 ) -> *const c_char {
     // This function will just return "dav1d" or "aom" based on whether encoder or decoder is being
@@ -315,15 +548,15 @@ pub extern "C" fn crabby_avifCodecName(
 }
 
 #[no_mangle]
-pub extern "C" fn crabby_avifPixelFormatToString(format: PixelFormat) -> *const c_char {
-    match format {
-        PixelFormat::Yuv444 => cstr_ptr!(b"YUV444\0"),
-        PixelFormat::Yuv422 => cstr_ptr!(b"YUV422\0"),
-        PixelFormat::Yuv420 => cstr_ptr!(b"YUV420\0"),
-        PixelFormat::Yuv400 => cstr_ptr!(b"YUV400\0"),
-        PixelFormat::AndroidP010 => cstr_ptr!(b"P010\0"),
-        PixelFormat::AndroidNv12 => cstr_ptr!(b"NV12\0"),
-        PixelFormat::AndroidNv21 => cstr_ptr!(b"NV21\0"),
+pub extern "C" fn crabby_avifPixelFormatToString(format: FfiPixelFormat) -> *const c_char {
+    match PixelFormat::try_from(format) {
+        Ok(PixelFormat::Yuv444) => cstr_ptr!(b"YUV444\0"),
+        Ok(PixelFormat::Yuv422) => cstr_ptr!(b"YUV422\0"),
+        Ok(PixelFormat::Yuv420) => cstr_ptr!(b"YUV420\0"),
+        Ok(PixelFormat::Yuv400) => cstr_ptr!(b"YUV400\0"),
+        Ok(PixelFormat::AndroidP010) => cstr_ptr!(b"P010\0"),
+        Ok(PixelFormat::AndroidNv12) => cstr_ptr!(b"NV12\0"),
+        Ok(PixelFormat::AndroidNv21) => cstr_ptr!(b"NV21\0"),
         _ => cstr_ptr!(b"Unknown\0"),
     }
 }
@@ -337,7 +570,10 @@ pub(crate) fn to_avifBool(val: bool) -> avifBool {
 }
 
 #[no_mangle]
-pub extern "C" fn crabby_avifResultToString(res: avifResult) -> *const c_char {
+pub extern "C" fn crabby_avifResultToString(res: FfiAvifResult) -> *const c_char {
+    let Ok(res) = avifResult::try_from(res) else {
+        return cstr_ptr!(b"Unknown Error\0");
+    };
     match res {
         avifResult::Ok => cstr_ptr!(b"OK\0"),
         avifResult::UnknownError => cstr_ptr!(b"Unknown Error\0"),
@@ -395,14 +631,17 @@ pub unsafe extern "C" fn crabby_avifCropRectConvertCleanApertureBox(
     clap: *const avifCleanApertureBox,
     imageW: u32,
     imageH: u32,
-    yuvFormat: PixelFormat,
+    yuvFormat: FfiPixelFormat,
     _diag: *mut avifDiagnostics,
 ) -> avifBool {
     if cropRect.is_null() || clap.is_null() {
         return AVIF_FALSE;
     }
+    let Ok(yuv_format) = PixelFormat::try_from(yuvFormat) else {
+        return AVIF_FALSE;
+    };
     let rust_clap: CleanAperture = deref_const!(clap).into();
-    let Ok(rect) = CropRect::create_from(&rust_clap, imageW, imageH, yuvFormat) else {
+    let Ok(rect) = CropRect::create_from(&rust_clap, imageW, imageH, yuv_format) else {
         return AVIF_FALSE;
     };
     *deref_mut!(cropRect) = rect;
@@ -423,13 +662,16 @@ pub unsafe extern "C" fn crabby_avifCleanApertureBoxConvertCropRect(
     cropRect: *const avifCropRect,
     imageW: u32,
     imageH: u32,
-    yuvFormat: PixelFormat,
+    yuvFormat: FfiPixelFormat,
     _diag: *mut avifDiagnostics,
 ) -> avifBool {
     if cropRect.is_null() || clap.is_null() {
         return AVIF_FALSE;
     }
-    let Ok(x) = CleanAperture::create_from(deref_const!(cropRect), imageW, imageH, yuvFormat)
+    let Ok(yuv_format) = PixelFormat::try_from(yuvFormat) else {
+        return AVIF_FALSE;
+    };
+    let Ok(x) = CleanAperture::create_from(deref_const!(cropRect), imageW, imageH, yuv_format)
     else {
         return AVIF_FALSE;
     };
@@ -474,14 +716,14 @@ pub struct avifPixelFormatInfo {
 /// Passing null is safe and is a no-op.
 #[no_mangle]
 pub unsafe extern "C" fn crabby_avifGetPixelFormatInfo(
-    format: PixelFormat,
+    format: FfiPixelFormat,
     info: *mut avifPixelFormatInfo,
 ) {
     check_pointer_or_return!(info);
-    let (monochrome, chromaShiftX, chromaShiftY) = match format {
-        PixelFormat::Yuv422 => (AVIF_FALSE, 1, 0),
-        PixelFormat::Yuv420 => (AVIF_FALSE, 1, 1),
-        PixelFormat::Yuv400 => (AVIF_TRUE, 1, 1),
+    let (monochrome, chromaShiftX, chromaShiftY) = match PixelFormat::try_from(format) {
+        Ok(PixelFormat::Yuv422) => (AVIF_FALSE, 1, 0),
+        Ok(PixelFormat::Yuv420) => (AVIF_FALSE, 1, 1),
+        Ok(PixelFormat::Yuv400) => (AVIF_TRUE, 1, 1),
         _ => (AVIF_FALSE, 0, 0),
     };
     // SAFETY: `info` is non-null (checked above) and, by caller precondition, properly aligned
@@ -624,5 +866,129 @@ mod tests {
         if let Some(pkg_version) = option_env!("CARGO_PKG_VERSION") {
             assert_eq!(version, Ok(pkg_version));
         }
+    }
+
+    #[test]
+    fn ffi_enum_wrappers_match_layout_and_reject_invalid() {
+        use std::mem::{align_of, size_of};
+
+        assert_eq!(size_of::<FfiAvifResult>(), size_of::<avifResult>());
+        assert_eq!(align_of::<FfiAvifResult>(), align_of::<avifResult>());
+        assert_eq!(size_of::<FfiCodecChoice>(), size_of::<avifCodecChoice>());
+        assert_eq!(align_of::<FfiCodecChoice>(), align_of::<avifCodecChoice>());
+        assert_eq!(size_of::<FfiPixelFormat>(), size_of::<PixelFormat>());
+        assert_eq!(align_of::<FfiPixelFormat>(), align_of::<PixelFormat>());
+        assert_eq!(size_of::<FfiDecoderSource>(), size_of::<Source>());
+        assert_eq!(align_of::<FfiDecoderSource>(), align_of::<Source>());
+        assert_eq!(size_of::<FfiRGBFormat>(), size_of::<rgb::Format>());
+        assert_eq!(align_of::<FfiRGBFormat>(), align_of::<rgb::Format>());
+        assert_eq!(size_of::<FfiYuvRange>(), size_of::<YuvRange>());
+        assert_eq!(align_of::<FfiYuvRange>(), align_of::<YuvRange>());
+        assert_eq!(size_of::<FfiColorPrimaries>(), size_of::<ColorPrimaries>());
+        assert_eq!(
+            align_of::<FfiColorPrimaries>(),
+            align_of::<ColorPrimaries>()
+        );
+        assert_eq!(
+            size_of::<FfiAndroidMediaCodecOutputColorFormat>(),
+            size_of::<AndroidMediaCodecOutputColorFormat>()
+        );
+        assert_eq!(
+            align_of::<FfiAndroidMediaCodecOutputColorFormat>(),
+            align_of::<AndroidMediaCodecOutputColorFormat>()
+        );
+
+        assert!(avifResult::try_from(FfiAvifResult(0)) == Ok(avifResult::Ok));
+        assert!(avifResult::try_from(FfiAvifResult(32)) == Ok(avifResult::InvalidToneMappedImage));
+        assert!(avifResult::try_from(FfiAvifResult(33)).is_err());
+        assert!(avifResult::try_from(FfiAvifResult(999_999)).is_err());
+        assert!(avifResult::try_from(FfiAvifResult(u32::MAX)).is_err());
+
+        assert!(PixelFormat::try_from(FfiPixelFormat(0)) == Ok(PixelFormat::None));
+        assert!(PixelFormat::try_from(FfiPixelFormat(7)) == Ok(PixelFormat::AndroidNv21));
+        assert!(PixelFormat::try_from(FfiPixelFormat(8)).is_err());
+        assert!(PixelFormat::try_from(FfiPixelFormat(99_999)).is_err());
+
+        assert!(rgb::Format::try_from(FfiRGBFormat(0)) == Ok(rgb::Format::Rgb));
+        assert!(rgb::Format::try_from(FfiRGBFormat(10)) == Ok(rgb::Format::AGray));
+        assert!(rgb::Format::try_from(FfiRGBFormat(11)).is_err());
+        assert!(rgb::Format::try_from(FfiRGBFormat(123_456)).is_err());
+
+        assert!(Source::try_from(FfiDecoderSource(0)) == Ok(Source::Auto));
+        assert!(Source::try_from(FfiDecoderSource(3)) == Ok(Source::Thumbnail));
+        assert!(Source::try_from(FfiDecoderSource(4)).is_err());
+
+        assert!(avifCodecChoice::try_from(FfiCodecChoice(0)).is_ok());
+        assert!(avifCodecChoice::try_from(FfiCodecChoice(8)).is_ok());
+        assert!(avifCodecChoice::try_from(FfiCodecChoice(9)).is_err());
+
+        assert!(YuvRange::try_from(FfiYuvRange(0)) == Ok(YuvRange::Limited));
+        assert!(YuvRange::try_from(FfiYuvRange(1)) == Ok(YuvRange::Full));
+        assert!(YuvRange::try_from(FfiYuvRange(2)).is_err());
+
+        assert!(matches!(
+            rgb::ChromaUpsampling::try_from(FfiChromaUpsampling(0)),
+            Ok(rgb::ChromaUpsampling::Automatic)
+        ));
+        assert!(matches!(
+            rgb::ChromaUpsampling::try_from(FfiChromaUpsampling(4)),
+            Ok(rgb::ChromaUpsampling::Bilinear)
+        ));
+        assert!(rgb::ChromaUpsampling::try_from(FfiChromaUpsampling(5)).is_err());
+
+        assert!(
+            rgb::ChromaDownsampling::try_from(FfiChromaDownsampling(0))
+                == Ok(rgb::ChromaDownsampling::Automatic)
+        );
+        assert!(
+            rgb::ChromaDownsampling::try_from(FfiChromaDownsampling(4))
+                == Ok(rgb::ChromaDownsampling::SharpYuv)
+        );
+        assert!(rgb::ChromaDownsampling::try_from(FfiChromaDownsampling(5)).is_err());
+
+        assert!(matches!(
+            ProgressiveState::try_from(FfiProgressiveState(0)),
+            Ok(ProgressiveState::Unavailable)
+        ));
+        assert!(matches!(
+            ProgressiveState::try_from(FfiProgressiveState(2)),
+            Ok(ProgressiveState::Active)
+        ));
+        assert!(ProgressiveState::try_from(FfiProgressiveState(3)).is_err());
+
+        assert_eq!(
+            ChromaSamplePosition::from(FfiChromaSamplePosition(999)),
+            ChromaSamplePosition::default()
+        );
+        assert_eq!(
+            ColorPrimaries::from(FfiColorPrimaries(999)),
+            ColorPrimaries::default()
+        );
+        assert_eq!(
+            TransferCharacteristics::from(FfiTransferCharacteristics(999)),
+            TransferCharacteristics::default()
+        );
+        assert_eq!(
+            MatrixCoefficients::from(FfiMatrixCoefficients(999)),
+            MatrixCoefficients::default()
+        );
+        assert_eq!(
+            AndroidMediaCodecOutputColorFormat::from(FfiAndroidMediaCodecOutputColorFormat(999)),
+            AndroidMediaCodecOutputColorFormat::default()
+        );
+        assert_eq!(
+            FfiCompressionFormat::from(CompressionFormat::Avif),
+            FfiCompressionFormat(CompressionFormat::Avif as c_uint)
+        );
+
+        // SAFETY: crabby_avifResultToString returns a static NUL-terminated C string.
+        let unknown_res =
+            unsafe { CStr::from_ptr(crabby_avifResultToString(FfiAvifResult(999_999))) };
+        assert_eq!(unknown_res.to_str(), Ok("Unknown Error"));
+
+        // SAFETY: crabby_avifPixelFormatToString returns a static NUL-terminated C string.
+        let unknown_fmt =
+            unsafe { CStr::from_ptr(crabby_avifPixelFormatToString(FfiPixelFormat(99_999))) };
+        assert_eq!(unknown_fmt.to_str(), Ok("Unknown"));
     }
 }

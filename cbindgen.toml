@@ -63,6 +63,21 @@ using GainMapPtr = std::unique_ptr<avifGainMap, UniquePtrDeleter>;
 "Source" = "avifDecoderSource"
 "YuvRange" = "avifRange"
 "TransferCharacteristics" = "avifTransferCharacteristics"
+"FfiAndroidMediaCodecOutputColorFormat" = "AndroidMediaCodecOutputColorFormat"
+"FfiAvifResult" = "avifResult"
+"FfiChromaDownsampling" = "avifChromaDownsampling"
+"FfiChromaSamplePosition" = "avifChromaSamplePosition"
+"FfiChromaUpsampling" = "avifChromaUpsampling"
+"FfiCodecChoice" = "avifCodecChoice"
+"FfiColorPrimaries" = "avifColorPrimaries"
+"FfiCompressionFormat" = "CompressionFormat"
+"FfiDecoderSource" = "avifDecoderSource"
+"FfiMatrixCoefficients" = "avifMatrixCoefficients"
+"FfiPixelFormat" = "avifPixelFormat"
+"FfiProgressiveState" = "avifProgressiveState"
+"FfiRGBFormat" = "avifRGBFormat"
+"FfiTransferCharacteristics" = "avifTransferCharacteristics"
+"FfiYuvRange" = "avifRange"
 "AVIF_DIAGNOSTICS_ERROR_BUFFER_SIZE" = "CRABBY_AVIF_DIAGNOSTICS_ERROR_BUFFER_SIZE"
 "AVIF_FALSE" = "CRABBY_AVIF_FALSE"
 "AVIF_PLANE_COUNT_YUV" = "CRABBY_AVIF_PLANE_COUNT_YUV"
@@ -80,11 +95,43 @@ enum_class = false
 
 [export]
 include = [
+  "AndroidMediaCodecOutputColorFormat",
+  "ChromaDownsampling",
+  "ChromaSamplePosition",
+  "ChromaUpsampling",
+  "ColorPrimaries",
+  "CompressionFormat",
+  "Format",
+  "MatrixCoefficients",
+  "PixelFormat",
+  "ProgressiveState",
+  "Source",
+  "TransferCharacteristics",
+  "YuvRange",
   "avifChannelIndex",
+  "avifCodecChoice",
   "avifCodecFlag",
   "avifCodecFlags",
   "avifPlanesFlag",
   "avifPlanesFlags",
+  "avifResult",
   "avifStrictFlag",
 ]
-exclude = ["Box"]
+exclude = [
+  "Box",
+  "FfiAndroidMediaCodecOutputColorFormat",
+  "FfiAvifResult",
+  "FfiChromaDownsampling",
+  "FfiChromaSamplePosition",
+  "FfiChromaUpsampling",
+  "FfiCodecChoice",
+  "FfiColorPrimaries",
+  "FfiCompressionFormat",
+  "FfiDecoderSource",
+  "FfiMatrixCoefficients",
+  "FfiPixelFormat",
+  "FfiProgressiveState",
+  "FfiRGBFormat",
+  "FfiTransferCharacteristics",
+  "FfiYuvRange",
+]

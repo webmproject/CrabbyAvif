@@ -28,9 +28,9 @@ use crate::*;
 
 #[repr(C)]
 pub struct avifDecoder {
-    pub codecChoice: avifCodecChoice,
+    pub codecChoice: FfiCodecChoice,
     pub maxThreads: i32,
-    pub requestedSource: Source,
+    pub requestedSource: FfiDecoderSource,
     pub allowProgressive: avifBool,
     pub allowIncremental: avifBool,
     pub ignoreExif: avifBool,
@@ -44,7 +44,7 @@ pub struct avifDecoder {
     pub image: *mut avifImage,
     pub imageIndex: i32,
     pub imageCount: i32,
-    pub progressiveState: ProgressiveState,
+    pub progressiveState: FfiProgressiveState,
     pub imageTiming: ImageTiming,
     pub timescale: u64,
     pub duration: f64,
@@ -59,8 +59,8 @@ pub struct avifDecoder {
 
     // These fields are not part of libavif. Any new fields that are to be header file compatible
     // with libavif must be added before this line.
-    pub androidMediaCodecOutputColorFormat: AndroidMediaCodecOutputColorFormat,
-    pub compressionFormat: CompressionFormat,
+    pub androidMediaCodecOutputColorFormat: FfiAndroidMediaCodecOutputColorFormat,
+    pub compressionFormat: FfiCompressionFormat,
     pub allowSampleTransform: avifBool,
     /// Output param. Set by avifDecoderParse(). AVIF_TRUE if the parsed source can be decoded with
     /// the native AV1 decoder (AVIF_CODEC_CHOICE_NATIVE), AVIF_FALSE otherwise (or if the native
@@ -77,9 +77,9 @@ pub struct avifDecoder {
 impl Default for avifDecoder {
     fn default() -> Self {
         Self {
-            codecChoice: avifCodecChoice::Auto,
+            codecChoice: avifCodecChoice::Auto.into(),
             maxThreads: 1,
-            requestedSource: Source::Auto,
+            requestedSource: Source::Auto.into(),
             allowIncremental: AVIF_FALSE,
             allowProgressive: AVIF_FALSE,
             ignoreExif: AVIF_FALSE,
@@ -91,7 +91,7 @@ impl Default for avifDecoder {
             image: std::ptr::null_mut(),
             imageIndex: -1,
             imageCount: 0,
-            progressiveState: ProgressiveState::Unavailable,
+            progressiveState: ProgressiveState::Unavailable.into(),
             imageTiming: ImageTiming::default(),
             timescale: 0,
             duration: 0.0,
@@ -103,10 +103,10 @@ impl Default for avifDecoder {
             data: std::ptr::null_mut(),
             imageContentToDecode: AVIF_IMAGE_CONTENT_COLOR_AND_ALPHA,
             imageSequenceTrackPresent: AVIF_FALSE,
-            androidMediaCodecOutputColorFormat: AndroidMediaCodecOutputColorFormat::default(),
+            androidMediaCodecOutputColorFormat: Default::default(),
             allowSampleTransform: AVIF_TRUE,
             nativeDecodable: AVIF_FALSE,
-            compressionFormat: CompressionFormat::default(),
+            compressionFormat: Default::default(),
             rust_decoder: Box::<Decoder>::default(),
             image_object: avifImage::default(),
             gainmap_image_object: avifImage::default(),
@@ -194,11 +194,14 @@ pub unsafe extern "C" fn crabby_avifDecoderSetIOMemory(
 #[no_mangle]
 pub unsafe extern "C" fn crabby_avifDecoderSetSource(
     decoder: *mut avifDecoder,
-    source: Source,
+    source: FfiDecoderSource,
 ) -> avifResult {
     check_pointer!(decoder);
+    let Ok(validated_source) = Source::try_from(source) else {
+        return avifResult::InvalidArgument;
+    };
     let decoder_ref = deref_mut!(decoder);
-    decoder_ref.requestedSource = source;
+    decoder_ref.requestedSource = validated_source.into();
     if !decoder_ref.rust_decoder.parsed_current_io() {
         return avifResult::Ok;
     }
@@ -250,14 +253,14 @@ impl TryFrom<&avifDecoder> for Settings {
             _ => ImageContentType::None,
         };
         Ok(Self {
-            source: decoder.requestedSource,
+            source: decoder.requestedSource.try_into()?,
             strictness,
             allow_progressive: decoder.allowProgressive == AVIF_TRUE,
             allow_incremental: decoder.allowIncremental == AVIF_TRUE,
             ignore_exif: decoder.ignoreExif == AVIF_TRUE,
             ignore_xmp: decoder.ignoreXMP == AVIF_TRUE,
             image_content_to_decode: image_content_to_decode_flags,
-            codec_choice: match decoder.codecChoice {
+            codec_choice: match avifCodecChoice::try_from(decoder.codecChoice)? {
                 avifCodecChoice::Auto => CodecChoice::Auto,
                 avifCodecChoice::Dav1d => CodecChoice::Dav1d,
                 #[cfg(feature = "avm")]
@@ -273,7 +276,9 @@ impl TryFrom<&avifDecoder> for Settings {
             image_dimension_limit: NonZero::new(decoder.imageDimensionLimit),
             image_count_limit: NonZero::new(decoder.imageCountLimit),
             max_threads: u32::try_from(decoder.maxThreads).unwrap_or(0),
-            android_mediacodec_output_color_format: decoder.androidMediaCodecOutputColorFormat,
+            android_mediacodec_output_color_format: decoder
+                .androidMediaCodecOutputColorFormat
+                .into(),
             allow_sample_transform: decoder.allowSampleTransform == AVIF_TRUE,
         })
     }
@@ -302,12 +307,12 @@ impl avifDecoder {
             // Copy decoder properties.
             self.alphaPresent = to_avifBool(image.alpha_present);
             self.imageSequenceTrackPresent = to_avifBool(image.image_sequence_track_present);
-            self.progressiveState = image.progressive_state;
+            self.progressiveState = image.progressive_state.into();
         } else {
             self.image_object = avifImage::default();
             self.alphaPresent = AVIF_FALSE;
             self.imageSequenceTrackPresent = AVIF_FALSE;
-            self.progressiveState = ProgressiveState::Unavailable;
+            self.progressiveState = ProgressiveState::Unavailable.into();
         }
 
         self.imageTiming = src.image_timing();
@@ -322,7 +327,7 @@ impl avifDecoder {
         self.durationInTimescales = src.duration_in_timescales();
         self.duration = src.duration();
         self.ioStats = src.io_stats();
-        self.compressionFormat = src.compression_format();
+        self.compressionFormat = src.compression_format().into();
         self.nativeDecodable = to_avifBool(src.native_decodable());
 
         if src.image().is_some() && src.gainmap_present() {
@@ -835,7 +840,7 @@ mod tests {
     #[test]
     fn android_mediacodec_codec_choice() {
         let mut decoder = avifDecoder::default();
-        decoder.codecChoice = avifCodecChoice::AndroidMediaCodec;
+        decoder.codecChoice = avifCodecChoice::AndroidMediaCodec.into();
         let settings: AvifResult<Settings> = (&decoder).try_into();
         // The choice is treated the same as Auto when built without the android_mediacodec
         // feature.

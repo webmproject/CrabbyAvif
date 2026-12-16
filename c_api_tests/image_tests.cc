@@ -953,6 +953,127 @@ TEST(ImageTest, NullCases) {
   avifIODestroy(nullptr);
 }
 
+TEST(ImageTest, InvalidEnumValues) {
+  EXPECT_STREQ(avifResultToString(static_cast<avifResult>(999999)),
+               "Unknown Error");
+  EXPECT_STREQ(avifResultToString(static_cast<avifResult>(-1)),
+               "Unknown Error");
+
+  EXPECT_STREQ(avifPixelFormatToString(static_cast<avifPixelFormat>(99999)),
+               "Unknown");
+  EXPECT_STREQ(avifPixelFormatToString(static_cast<avifPixelFormat>(-1)),
+               "Unknown");
+
+  avifPixelFormatInfo info;
+  info.monochrome = 99;
+  info.chromaShiftX = 99;
+  info.chromaShiftY = 99;
+  avifGetPixelFormatInfo(static_cast<avifPixelFormat>(99999), &info);
+  EXPECT_EQ(info.monochrome, AVIF_FALSE);
+  EXPECT_EQ(info.chromaShiftX, 0);
+  EXPECT_EQ(info.chromaShiftY, 0);
+
+  EXPECT_EQ(avifImageCreate(1, 1, 8, static_cast<avifPixelFormat>(99999)),
+            nullptr);
+
+  EXPECT_EQ(avifRGBFormatChannelCount(static_cast<avifRGBFormat>(123456)), 0u);
+  EXPECT_EQ(avifRGBFormatHasAlpha(static_cast<avifRGBFormat>(123456)),
+            AVIF_FALSE);
+
+  EXPECT_NE(avifCodecName(static_cast<avifCodecChoice>(99999), 0), nullptr);
+
+  DecoderPtr decoder(avifDecoderCreate());
+  ASSERT_NE(decoder, nullptr);
+  EXPECT_EQ(
+      avifDecoderSetSource(decoder.get(), static_cast<avifDecoderSource>(999)),
+      AVIF_RESULT_INVALID_ARGUMENT);
+
+  avifCropRect crop_rect = {0, 0, 1, 1};
+  avifCleanApertureBox clap = {2, 1, 2, 1, 0, 1, 0, 1};
+  EXPECT_EQ(avifCropRectConvertCleanApertureBox(
+                &crop_rect, &clap, 2, 2, static_cast<avifPixelFormat>(99999),
+                nullptr),
+            AVIF_FALSE);
+  EXPECT_EQ(avifCleanApertureBoxConvertCropRect(
+                &clap, &crop_rect, 2, 2, static_cast<avifPixelFormat>(99999),
+                nullptr),
+            AVIF_FALSE);
+
+  // Invalid enum values in struct fields must also be rejected safely without
+  // UB or OOB accesses.
+  auto write_invalid_enum = [](auto* dst, uint32_t raw_value) {
+    static_assert(sizeof(*dst) == sizeof(raw_value));
+    std::memcpy(dst, &raw_value, sizeof(raw_value));
+  };
+
+  ImagePtr image(avifImageCreate(4, 4, 8, AVIF_PIXEL_FORMAT_YUV420));
+  ASSERT_NE(image, nullptr);
+  ASSERT_EQ(avifImageAllocatePlanes(image.get(), AVIF_PLANES_YUV),
+            AVIF_RESULT_OK);
+
+  avifRGBImage rgb;
+  avifRGBImageSetDefaults(&rgb, image.get());
+  write_invalid_enum(&rgb.format, 123456);
+  EXPECT_EQ(avifRGBImagePixelSize(&rgb), 0u);
+  EXPECT_EQ(avifRGBImageAllocatePixels(&rgb), AVIF_RESULT_INVALID_ARGUMENT);
+  rgb.format = AVIF_RGB_FORMAT_RGBA;
+  ASSERT_EQ(avifRGBImageAllocatePixels(&rgb), AVIF_RESULT_OK);
+  write_invalid_enum(&rgb.format, 123456);
+  EXPECT_EQ(avifImageYUVToRGB(image.get(), &rgb), AVIF_RESULT_INVALID_ARGUMENT);
+  EXPECT_EQ(avifImageRGBToYUV(image.get(), &rgb), AVIF_RESULT_INVALID_ARGUMENT);
+  rgb.format = AVIF_RGB_FORMAT_RGBA;
+  write_invalid_enum(&rgb.chromaUpsampling, 999);
+  EXPECT_EQ(avifImageYUVToRGB(image.get(), &rgb), AVIF_RESULT_INVALID_ARGUMENT);
+  rgb.chromaUpsampling = AVIF_CHROMA_UPSAMPLING_AUTOMATIC;
+  write_invalid_enum(&rgb.chromaDownsampling, 999);
+  EXPECT_EQ(avifImageRGBToYUV(image.get(), &rgb), AVIF_RESULT_INVALID_ARGUMENT);
+
+  write_invalid_enum(&image->yuvRange, 999);
+  EXPECT_EQ(avifImageYUVToRGB(image.get(), &rgb), AVIF_RESULT_INVALID_ARGUMENT);
+  image->yuvRange = AVIF_RANGE_FULL;
+  avifRGBImageFreePixels(&rgb);
+
+  write_invalid_enum(&image->yuvFormat, 99999);
+  EXPECT_EQ(avifImagePlaneWidth(image.get(), 1), 0u);
+  EXPECT_EQ(avifImagePlaneHeight(image.get(), 1), 0u);
+  EXPECT_EQ(avifImageAllocatePlanes(image.get(), AVIF_PLANES_YUV),
+            AVIF_RESULT_INVALID_ARGUMENT);
+  ImagePtr dst(avifImageCreateEmpty());
+  ASSERT_NE(dst, nullptr);
+  EXPECT_EQ(avifImageCopy(dst.get(), image.get(), AVIF_PLANES_YUV),
+            AVIF_RESULT_INVALID_ARGUMENT);
+  EXPECT_EQ(avifImageSetViewRect(dst.get(), image.get(), &crop_rect),
+            AVIF_RESULT_INVALID_ARGUMENT);
+  EXPECT_EQ(avifImageScale(image.get(), 2, 2, nullptr),
+            AVIF_RESULT_INVALID_ARGUMENT);
+
+  write_invalid_enum(&decoder->requestedSource, 999);
+  EXPECT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_INVALID_ARGUMENT);
+  decoder->requestedSource = AVIF_DECODER_SOURCE_AUTO;
+  write_invalid_enum(&decoder->codecChoice, 999);
+  EXPECT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_INVALID_ARGUMENT);
+  decoder->codecChoice = AVIF_CODEC_CHOICE_AUTO;
+
+  EncoderPtr encoder(avifEncoderCreate());
+  ASSERT_NE(encoder, nullptr);
+  write_invalid_enum(&encoder->codecChoice, 999);
+  AvifRwData output;
+  image->yuvFormat = AVIF_PIXEL_FORMAT_YUV420;
+  EXPECT_EQ(avifEncoderWrite(encoder.get(), image.get(), &output),
+            AVIF_RESULT_INVALID_ARGUMENT);
+
+  encoder->codecChoice = AVIF_CODEC_CHOICE_AUTO;
+  image->gainMap = avifGainMapCreate();
+  ASSERT_NE(image->gainMap, nullptr);
+  image->gainMap->image = avifImageCreate(2, 2, 8, AVIF_PIXEL_FORMAT_YUV400);
+  ASSERT_NE(image->gainMap->image, nullptr);
+  ASSERT_EQ(avifImageAllocatePlanes(image->gainMap->image, AVIF_PLANES_YUV),
+            AVIF_RESULT_OK);
+  write_invalid_enum(&image->gainMap->altYUVRange, 999);
+  EXPECT_EQ(avifEncoderWrite(encoder.get(), image.get(), &output),
+            AVIF_RESULT_INVALID_ARGUMENT);
+}
+
 }  // namespace
 }  // namespace avif
 
