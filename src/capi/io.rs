@@ -188,20 +188,24 @@ pub unsafe extern "C" fn crabby_avifRWDataFree(raw: *mut avifRWData) {
 }
 
 pub type avifIODestroyFunc = Option<unsafe extern "C" fn(io: *mut avifIO)>;
-pub type avifIOReadFunc = unsafe extern "C" fn(
-    io: *mut avifIO,
-    readFlags: u32,
-    offset: u64,
-    size: usize,
-    out: *mut avifROData,
-) -> avifResult;
-pub type avifIOWriteFunc = unsafe extern "C" fn(
-    io: *mut avifIO,
-    writeFlags: u32,
-    offset: u64,
-    data: *const u8,
-    size: usize,
-) -> avifResult;
+pub type avifIOReadFunc = Option<
+    unsafe extern "C" fn(
+        io: *mut avifIO,
+        readFlags: u32,
+        offset: u64,
+        size: usize,
+        out: *mut avifROData,
+    ) -> avifResult,
+>;
+pub type avifIOWriteFunc = Option<
+    unsafe extern "C" fn(
+        io: *mut avifIO,
+        writeFlags: u32,
+        offset: u64,
+        data: *const u8,
+        size: usize,
+    ) -> avifResult,
+>;
 
 #[repr(C)]
 pub struct avifIO {
@@ -215,8 +219,8 @@ pub struct avifIO {
 
 /// Rust `decoder::IO` adapter around a C `avifIO` pointer.
 ///
-/// Invariant: `io` is either null or a valid pointer to an initialized `avifIO` (whose `read` and
-/// optional `destroy` callbacks uphold the C `avifIO` contract) that outlives this wrapper.
+/// Invariant: `io` is either null or a valid pointer to an initialized `avifIO` (whose optional
+/// `read` and `destroy` callbacks uphold the C `avifIO` contract) that outlives this wrapper.
 pub(crate) struct avifIOWrapper {
     data: avifROData,
     io: *mut avifIO,
@@ -248,11 +252,14 @@ impl crate::decoder::IO for avifIOWrapper {
         if self.io.is_null() {
             return AvifError::io_not_set();
         }
-        let read_fn = deref_const!(self.io).read;
+        let Some(read_fn) = deref_const!(self.io).read else {
+            return AvifError::io_not_set();
+        };
         let out = &mut self.data as *mut avifROData;
         // SAFETY: `self.io` is non-null and points to a valid `avifIO` per
-        // `crabby_avifDecoderSetIO`'s preconditions, and `out` points to `self.data` which is a
-        // valid writable `avifROData` for the duration of this call.
+        // `crabby_avifDecoderSetIO`'s preconditions, `read_fn` is non-null (checked above), and
+        // `out` points to `self.data` which is a valid writable `avifROData` for the duration of
+        // this call.
         let res = unsafe { read_fn(self.io, 0, offset, size, out) };
         if res != avifResult::Ok {
             let err: AvifError = res.into();
@@ -378,8 +385,8 @@ pub unsafe extern "C" fn crabby_avifIOCreateMemoryReader(
     });
     let io = Box::new(avifIO {
         destroy: Some(cioDestroy),
-        read: cioRead,
-        write: cioWrite,
+        read: Some(cioRead),
+        write: Some(cioWrite),
         sizeHint: size as u64,
         persistent: 0,
         data: Box::into_raw(cio) as *mut c_void,
@@ -412,8 +419,8 @@ pub unsafe extern "C" fn crabby_avifIOCreateFileReader(filename: *const c_char) 
     });
     let io = Box::new(avifIO {
         destroy: Some(cioDestroy),
-        read: cioRead,
-        write: cioWrite,
+        read: Some(cioRead),
+        write: Some(cioWrite),
         sizeHint: cio.io.size_hint(),
         persistent: 0,
         data: Box::into_raw(cio) as *mut c_void,

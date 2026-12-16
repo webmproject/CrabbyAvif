@@ -683,7 +683,8 @@ avifDecoder *crabby_avifDecoderCreate();
 ///   `avifDecoder` valid for exclusive access during this call.
 /// - If `io` is non-null, it must point to a valid, initialized `avifIO` whose callbacks uphold the
 ///   C `avifIO` contract and that remains valid until `decoder` is destroyed or its IO is replaced.
-/// - Passing null for either `decoder` or `io` is safe and is a no-op.
+/// - Passing null for `decoder` is safe and is a no-op. Passing null for `io` detaches and
+///   destroys any previously configured IO on `decoder`.
 void crabby_avifDecoderSetIO(avifDecoder *decoder, avifIO *io);
 
 /// # Safety

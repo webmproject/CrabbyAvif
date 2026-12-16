@@ -765,7 +765,15 @@ impl Decoder {
     }
 
     pub fn set_io(&mut self, io: GenericIO) {
-        self.io = Some(io);
+        self.set_io_impl(Some(io));
+    }
+
+    pub fn clear_io(&mut self) {
+        self.set_io_impl(None);
+    }
+
+    fn set_io_impl(&mut self, io: Option<GenericIO>) {
+        self.io = io;
         self.parse_state = ParseState::None;
         #[cfg(feature = "capi")]
         {
@@ -1970,6 +1978,7 @@ impl Decoder {
             self.parse_state = ParseState::None;
         }
         if self.io.is_none() {
+            self.reset();
             return AvifError::io_not_set();
         }
 
@@ -3826,6 +3835,7 @@ impl Decoder {
     /// Same as [`Decoder::next_image()`] with the given options. See [`DecodeOptions`].
     pub fn next_image_with_options(&mut self, options: &DecodeOptions) -> AvifResult<()> {
         if self.io.is_none() {
+            self.reset();
             return AvifError::io_not_set();
         }
         if !self.parsing_complete() {
@@ -4084,6 +4094,10 @@ impl Decoder {
         index: u32,
         options: &DecodeOptions,
     ) -> AvifResult<()> {
+        if self.io.is_none() {
+            self.reset();
+            return AvifError::io_not_set();
+        }
         if !self.parsing_complete() {
             return AvifError::no_content();
         }

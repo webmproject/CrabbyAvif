@@ -463,6 +463,87 @@ TEST_P(DecoderTest, DerivedIO) {
   EXPECT_EQ(image->depth, 8);
 }
 
+TEST(DecoderTest, CustomIONullRead) {
+  avifIO io = {.destroy = nullptr,
+               .read = nullptr,
+               .write = nullptr,
+               .sizeHint = 100,
+               .persistent = AVIF_FALSE,
+               .data = nullptr};
+  DecoderPtr decoder(avifDecoderCreate());
+  ASSERT_NE(decoder, nullptr);
+  avifDecoderSetIO(decoder.get(), &io);
+  EXPECT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_IO_NOT_SET);
+}
+
+TEST(DecoderTest, SetIONullDetaches) {
+  avifDecoderSetIO(nullptr, nullptr);
+
+  auto data =
+      testutil::read_file(GetFilename("colors-animated-8bpc.avif").c_str());
+  struct DestroyCounter {
+    avifROData ro_data;
+    int destroy_count;
+  } counter = {.ro_data = {.data = data.data(), .size = data.size()},
+               .destroy_count = 0};
+
+  auto destroy_fn = [](avifIO* io) {
+    auto* c = reinterpret_cast<DestroyCounter*>(io->data);
+    ++c->destroy_count;
+  };
+  auto read_fn = [](struct avifIO* io, uint32_t flags, uint64_t offset,
+                    size_t size, avifROData* out) -> avifResult {
+    auto* c = reinterpret_cast<DestroyCounter*>(io->data);
+    if (flags != 0 || offset > c->ro_data.size) {
+      return AVIF_RESULT_IO_ERROR;
+    }
+    uint64_t available_size = c->ro_data.size - offset;
+    if (size > available_size) {
+      size = static_cast<size_t>(available_size);
+    }
+    out->data = c->ro_data.data + offset;
+    out->size = size;
+    return AVIF_RESULT_OK;
+  };
+
+  avifIO io = {.destroy = destroy_fn,
+               .read = read_fn,
+               .write = nullptr,
+               .sizeHint = data.size(),
+               .persistent = AVIF_FALSE,
+               .data = &counter};
+
+  DecoderPtr decoder(avifDecoderCreate());
+  ASSERT_NE(decoder, nullptr);
+  avifDecoderSetIO(decoder.get(), &io);
+  ASSERT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_OK);
+  EXPECT_EQ(counter.destroy_count, 0);
+
+  // Detaching IO with nullptr must destroy the previous IO and clear it.
+  avifDecoderSetIO(decoder.get(), nullptr);
+  EXPECT_EQ(counter.destroy_count, 1);
+  EXPECT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_IO_NOT_SET);
+  EXPECT_EQ(avifDecoderNextImage(decoder.get()), AVIF_RESULT_IO_NOT_SET);
+
+  // Calling SetIO(nullptr) again or destroying the decoder must not destroy it
+  // a second time.
+  avifDecoderSetIO(decoder.get(), nullptr);
+  EXPECT_EQ(counter.destroy_count, 1);
+
+  ASSERT_EQ(avifDecoderSetIOMemory(decoder.get(), data.data(), data.size()),
+            AVIF_RESULT_OK);
+  ASSERT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_OK);
+  avifDecoderSetIO(decoder.get(), nullptr);
+  EXPECT_EQ(avifDecoderNextImage(decoder.get()), AVIF_RESULT_IO_NOT_SET);
+  EXPECT_EQ(avifDecoderNthImage(decoder.get(), 0), AVIF_RESULT_IO_NOT_SET);
+  EXPECT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_IO_NOT_SET);
+  EXPECT_EQ(decoder->image, nullptr);
+  EXPECT_EQ(decoder->imageCount, 0);
+
+  decoder.reset();
+  EXPECT_EQ(counter.destroy_count, 1);
+}
+
 TEST_P(DecoderTest, NthImage) {
   if (codec_choice() == AVIF_CODEC_CHOICE_NATIVE) {
     GTEST_SKIP() << "The native AV1 decoder does not support inter frames.";

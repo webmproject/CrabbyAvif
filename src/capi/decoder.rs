@@ -125,14 +125,17 @@ pub extern "C" fn crabby_avifDecoderCreate() -> *mut avifDecoder {
 ///   `avifDecoder` valid for exclusive access during this call.
 /// - If `io` is non-null, it must point to a valid, initialized `avifIO` whose callbacks uphold the
 ///   C `avifIO` contract and that remains valid until `decoder` is destroyed or its IO is replaced.
-/// - Passing null for either `decoder` or `io` is safe and is a no-op.
+/// - Passing null for `decoder` is safe and is a no-op. Passing null for `io` detaches and
+///   destroys any previously configured IO on `decoder`.
 #[no_mangle]
 pub unsafe extern "C" fn crabby_avifDecoderSetIO(decoder: *mut avifDecoder, io: *mut avifIO) {
     check_pointer_or_return!(decoder);
-    check_pointer_or_return!(io);
-    deref_mut!(decoder)
-        .rust_decoder
-        .set_io(Box::new(avifIOWrapper::create(io)));
+    let rust_decoder = &mut deref_mut!(decoder).rust_decoder;
+    if io.is_null() {
+        rust_decoder.clear_io();
+    } else {
+        rust_decoder.set_io(Box::new(avifIOWrapper::create(io)));
+    }
 }
 
 /// # Safety
