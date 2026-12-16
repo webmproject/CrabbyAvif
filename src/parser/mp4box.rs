@@ -849,12 +849,17 @@ fn parse_iloc(stream: &mut IStream) -> AvifResult<ItemLocationBox> {
         // unsigned int(16) extent_count;
         entry.extent_count = stream.read_u16()?;
         let extent_count_usize = usize::from(entry.extent_count);
-        if let Some(max_extents) = stream.bytes_left()?.checked_div(min_extent_bytes) {
-            if extent_count_usize > max_extents {
-                return AvifError::bmff_parse_failed("invalid iloc extent count");
-            }
-            entry.extents.try_reserve_vec_exact(extent_count_usize)?;
+        // When offset_size, length_size, and index_size are all 0 (min_extent_bytes == 0),
+        // extents consume no bytes and all parse to identical zero-length extents, so at most one
+        // extent can be meaningful.
+        let max_extents = stream
+            .bytes_left()?
+            .checked_div(min_extent_bytes)
+            .unwrap_or(1);
+        if extent_count_usize > max_extents {
+            return AvifError::bmff_parse_failed("invalid iloc extent count");
         }
+        entry.extents.try_reserve_vec_exact(extent_count_usize)?;
         for _j in 0..entry.extent_count {
             // unsigned int(index_size*8) item_reference_index;
             stream.skip(iloc.index_size as usize)?; // Only used for construction_method 2.
@@ -2944,17 +2949,91 @@ mod tests {
             Err(AvifError::BmffParseFailed(_))
         ));
 
-        // min_extent_bytes == 0 (all sizes 0) must not divide by zero.
+        // min_extent_bytes == 0 (all sizes 0) allows at most 1 extent and must not divide by zero.
         let mut zero_sizes = Vec::new();
         zero_sizes.extend_from_slice(&[0u8, 0, 0, 0]);
         zero_sizes.extend_from_slice(&[0x00, 0x00]);
         zero_sizes.extend_from_slice(&1u16.to_be_bytes());
         zero_sizes.extend_from_slice(&1u16.to_be_bytes());
         zero_sizes.extend_from_slice(&0u16.to_be_bytes());
-        zero_sizes.extend_from_slice(&3u16.to_be_bytes());
+        zero_sizes.extend_from_slice(&1u16.to_be_bytes());
         let iloc = mp4box::parse_iloc(&mut IStream::create(&zero_sizes))?;
         assert_eq!(iloc.items.len(), 1);
-        assert_eq!(iloc.items[0].extents.len(), 3);
+        assert_eq!(iloc.items[0].extents.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_iloc_zero_extent_size_rejected() -> AvifResult<()> {
+        // Regression test for b/597754792: when offset_size == 0, length_size == 0, and
+        // index_size == 0 (min_extent_bytes == 0), extent_count > 1 must be rejected rather than
+        // looping and pushing unbounded zero-byte extents without reading stream bytes.
+        for extent_count in [0u16, 1] {
+            let mut valid = Vec::new();
+            valid.extend_from_slice(&[0u8, 0, 0, 0]); // version=0, flags=0
+            valid.extend_from_slice(&[0x00, 0x00]); // all sizes 0
+            valid.extend_from_slice(&1u16.to_be_bytes()); // item_count=1
+            valid.extend_from_slice(&1u16.to_be_bytes()); // item_ID=1
+            valid.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index=0
+            valid.extend_from_slice(&extent_count.to_be_bytes());
+            let iloc = mp4box::parse_iloc(&mut IStream::create(&valid))?;
+            assert_eq!(iloc.items.len(), 1);
+            assert_eq!(iloc.items[0].extents.len(), usize::from(extent_count));
+        }
+
+        for (version, sizes_byte1, base_offset_size, extent_count) in [
+            (0u8, 0x00u8, 0usize, 2u16),
+            (0, 0x00, 0, 3),
+            (0, 0x00, 0, u16::MAX),
+            // v0 ignores the lower nibble (index_size stays 0) and excludes base_offset_size from
+            // min_extent_bytes.
+            (0, 0x04, 0, 2),
+            (0, 0x40, 4, 2),
+            (1, 0x00, 0, 2),
+            (1, 0x00, 0, u16::MAX),
+            (2, 0x00, 0, 2),
+            (2, 0x00, 0, u16::MAX),
+        ] {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&[version, 0, 0, 0]);
+            // offset_size=0, length_size=0, and sizes_byte1 encodes base_offset_size/index_size.
+            payload.extend_from_slice(&[0x00, sizes_byte1]);
+            if version < 2 {
+                payload.extend_from_slice(&1u16.to_be_bytes()); // item_count=1
+                payload.extend_from_slice(&1u16.to_be_bytes()); // item_ID=1
+            } else {
+                payload.extend_from_slice(&1u32.to_be_bytes()); // item_count=1
+                payload.extend_from_slice(&1u32.to_be_bytes()); // item_ID=1
+            }
+            if version == 1 || version == 2 {
+                payload.extend_from_slice(&0u16.to_be_bytes()); // reserved=0, construction_method=0
+            }
+            payload.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index=0
+            payload.extend(std::iter::repeat_n(0u8, base_offset_size));
+            payload.extend_from_slice(&extent_count.to_be_bytes());
+            assert!(
+                matches!(
+                    mp4box::parse_iloc(&mut IStream::create(&payload)),
+                    Err(AvifError::BmffParseFailed(_))
+                ),
+                "version={version} sizes_byte1={sizes_byte1:#x} extent_count={extent_count} should fail"
+            );
+        }
+
+        // Multi-item amplification bomb (1,000 items x 65,535 zero-byte extents) must fail cleanly.
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(&[0u8, 0, 0, 0]);
+        bomb.extend_from_slice(&[0x00, 0x00]);
+        bomb.extend_from_slice(&1000u16.to_be_bytes());
+        for item_id in 1..=1000u16 {
+            bomb.extend_from_slice(&item_id.to_be_bytes());
+            bomb.extend_from_slice(&0u16.to_be_bytes());
+            bomb.extend_from_slice(&u16::MAX.to_be_bytes());
+        }
+        assert!(matches!(
+            mp4box::parse_iloc(&mut IStream::create(&bomb)),
+            Err(AvifError::BmffParseFailed(_))
+        ));
         Ok(())
     }
 
