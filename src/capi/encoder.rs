@@ -26,7 +26,7 @@ use std::os::raw::c_char;
 
 #[repr(C)]
 pub struct avifEncoder {
-    pub codecChoice: avifCodecChoice,
+    pub codecChoice: FfiCodecChoice,
     pub maxThreads: i32,
     pub speed: i32,
     pub keyframeInterval: i32,
@@ -61,7 +61,7 @@ impl Default for avifEncoder {
     fn default() -> Self {
         let settings = Settings::default();
         Self {
-            codecChoice: avifCodecChoice::Aom,
+            codecChoice: avifCodecChoice::Aom.into(),
             maxThreads: settings.threads as _,
             speed: -1,
             keyframeInterval: settings.keyframe_interval,
@@ -122,10 +122,12 @@ impl From<&avifEncoder> for MutableSettings {
     }
 }
 
-impl From<&avifEncoder> for Settings {
-    fn from(encoder: &avifEncoder) -> Self {
-        Self {
-            codec_choice: match encoder.codecChoice {
+impl TryFrom<&avifEncoder> for Settings {
+    type Error = AvifError;
+
+    fn try_from(encoder: &avifEncoder) -> AvifResult<Self> {
+        Ok(Self {
+            codec_choice: match avifCodecChoice::try_from(encoder.codecChoice)? {
                 avifCodecChoice::Auto => CodecChoice::Auto,
                 avifCodecChoice::Aom => CodecChoice::Aom,
                 #[cfg(feature = "avm")]
@@ -157,16 +159,20 @@ impl From<&avifEncoder> for Settings {
                 Some(encoder.modificationTime)
             },
             mutable: encoder.into(),
-        }
+        })
     }
 }
 
 impl avifEncoder {
     #[allow(clippy::replace_box)]
     fn initialize_or_update_rust_encoder(&mut self) -> avifResult {
+        let res: AvifResult<Settings> = (&*self).try_into();
+        self.diag.set_from_result(&res);
+        let Ok(settings) = res else {
+            return res.into();
+        };
         if self.rust_encoder_initialized {
             // These settings cannot be changed after the first image was added.
-            let settings: Settings = (&*self).into();
             let initial_settings = self.rust_encoder.settings();
             if settings.codec_choice != initial_settings.codec_choice
                 || settings.threads != initial_settings.threads
@@ -183,7 +189,6 @@ impl avifEncoder {
             self.diag.set_from_result(&res);
             res.into()
         } else {
-            let settings: Settings = (&*self).into();
             let res = Encoder::create_with_settings(&settings);
             self.diag.set_from_result(&res);
             match res {

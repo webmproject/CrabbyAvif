@@ -29,9 +29,9 @@ pub struct avifRGBImage {
     pub width: u32,
     pub height: u32,
     pub depth: u32,
-    pub format: rgb::Format,
-    pub chroma_upsampling: rgb::ChromaUpsampling,
-    pub chroma_downsampling: rgb::ChromaDownsampling,
+    pub format: FfiRGBFormat,
+    pub chroma_upsampling: FfiChromaUpsampling,
+    pub chroma_downsampling: FfiChromaDownsampling,
     pub ignore_alpha: bool,
     pub alpha_premultiplied: bool,
     pub is_float: bool,
@@ -46,9 +46,9 @@ impl From<rgb::Image> for avifRGBImage {
             width: rgb.width,
             height: rgb.height,
             depth: rgb.depth as u32,
-            format: rgb.format,
-            chroma_upsampling: rgb.chroma_upsampling,
-            chroma_downsampling: rgb.chroma_downsampling,
+            format: rgb.format.into(),
+            chroma_upsampling: rgb.chroma_upsampling.into(),
+            chroma_downsampling: rgb.chroma_downsampling.into(),
             ignore_alpha: rgb.ignore_alpha,
             alpha_premultiplied: rgb.premultiply_alpha,
             is_float: rgb.is_float,
@@ -74,22 +74,24 @@ impl avifRGBImage {
     }
 }
 
-impl From<&avifRGBImage> for rgb::Image {
-    fn from(rgb: &avifRGBImage) -> rgb::Image {
-        rgb::Image {
+impl TryFrom<&avifRGBImage> for rgb::Image {
+    type Error = AvifError;
+
+    fn try_from(rgb: &avifRGBImage) -> AvifResult<rgb::Image> {
+        Ok(rgb::Image {
             width: rgb.width,
             height: rgb.height,
             depth: u8::try_from(rgb.depth).unwrap_or(0),
-            format: rgb.format,
-            chroma_upsampling: rgb.chroma_upsampling,
-            chroma_downsampling: rgb.chroma_downsampling,
+            format: rgb.format.try_into()?,
+            chroma_upsampling: rgb.chroma_upsampling.try_into()?,
+            chroma_downsampling: rgb.chroma_downsampling.try_into()?,
             ignore_alpha: rgb.ignore_alpha,
             premultiply_alpha: rgb.alpha_premultiplied,
             is_float: rgb.is_float,
             max_threads: rgb.max_threads,
             pixels: Pixels::from_raw_pointer(rgb.pixels, rgb.depth, rgb.height, rgb.row_bytes).ok(),
             row_bytes: rgb.row_bytes,
-        }
+        })
     }
 }
 
@@ -124,11 +126,17 @@ pub unsafe extern "C" fn crabby_avifImageYUVToRGB(
     if image_ref.yuvPlanes[0].is_null() {
         return avifResult::Ok;
     }
-    let mut rgb: rgb::Image = deref_const!(rgb).into();
+    let mut rgb: rgb::Image = match deref_const!(rgb).try_into() {
+        Ok(rgb) => rgb,
+        Err(err) => return (&err).into(),
+    };
     if rgb.pixels.is_none() {
         return avifResult::ReformatFailed;
     }
-    let rust_image: image::Image = image_ref.as_rust_image_no_metadata();
+    let rust_image = match image_ref.try_as_rust_image_no_metadata() {
+        Ok(image) => image,
+        Err(err) => return (&err).into(),
+    };
     for (plane_ptr, rust_plane) in [
         image_ref.yuvPlanes[0],
         image_ref.yuvPlanes[1],
@@ -158,12 +166,18 @@ pub unsafe extern "C" fn crabby_avifImageRGBToYUV(
 ) -> avifResult {
     check_pointer!(image);
     check_pointer!(rgb);
-    let rgb: rgb::Image = deref_const!(rgb).into();
+    let rgb: rgb::Image = match deref_const!(rgb).try_into() {
+        Ok(rgb) => rgb,
+        Err(err) => return (&err).into(),
+    };
     if rgb.pixels.is_none() {
         return avifResult::ReformatFailed;
     }
     let dst = deref_mut!(image);
-    let mut tmp_image: image::Image = dst.as_rust_image_no_metadata();
+    let mut tmp_image = match dst.try_as_rust_image_no_metadata() {
+        Ok(image) => image,
+        Err(err) => return (&err).into(),
+    };
     if !tmp_image.depth_valid() {
         return avifResult::ReformatFailed;
     }
@@ -272,7 +286,10 @@ pub unsafe extern "C" fn crabby_avifImageScale(
         return avifResult::NotImplemented;
     }
 
-    let mut rust_image: image::Image = dst_image.as_rust_image_no_metadata();
+    let mut rust_image = match dst_image.try_as_rust_image_no_metadata() {
+        Ok(image) => image,
+        Err(err) => return (&err).into(),
+    };
     for (plane_ptr, rust_plane) in [
         dst_image.yuvPlanes[0],
         dst_image.yuvPlanes[1],
@@ -294,13 +311,13 @@ pub unsafe extern "C" fn crabby_avifImageScale(
     dst_image.width = rust_image.width;
     dst_image.height = rust_image.height;
     dst_image.depth = rust_image.depth as _;
-    dst_image.yuvFormat = rust_image.yuv_format;
+    dst_image.yuvFormat = rust_image.yuv_format.into();
     CopyPlanes(dst_image, &rust_image).into()
 }
 
 #[no_mangle]
-pub extern "C" fn crabby_avifRGBFormatChannelCount(format: rgb::Format) -> u32 {
-    format.channel_count()
+pub extern "C" fn crabby_avifRGBFormatChannelCount(format: FfiRGBFormat) -> u32 {
+    rgb::Format::try_from(format).map_or(0, |f| f.channel_count())
 }
 
 /// # Safety
@@ -311,12 +328,12 @@ pub unsafe extern "C" fn crabby_avifRGBImagePixelSize(rgb: *mut avifRGBImage) ->
         return 0;
     }
     let rgb = deref_const!(rgb);
-    rgb.format.pixel_size(rgb.depth)
+    rgb::Format::try_from(rgb.format).map_or(0, |f| f.pixel_size(rgb.depth))
 }
 
 #[no_mangle]
-pub extern "C" fn crabby_avifRGBFormatHasAlpha(format: rgb::Format) -> avifBool {
-    format.has_alpha().into()
+pub extern "C" fn crabby_avifRGBFormatHasAlpha(format: FfiRGBFormat) -> avifBool {
+    to_avifBool(rgb::Format::try_from(format).is_ok_and(|f| f.has_alpha()))
 }
 
 /// # Safety
@@ -331,7 +348,10 @@ pub unsafe extern "C" fn crabby_avifRGBImageAllocatePixels(rgb: *mut avifRGBImag
     if rgb.width == 0 || rgb.height == 0 {
         return avifResult::InvalidArgument;
     }
-    let pixel_size = rgb.format.pixel_size(rgb.depth);
+    let Ok(format) = rgb::Format::try_from(rgb.format) else {
+        return avifResult::InvalidArgument;
+    };
+    let pixel_size = format.pixel_size(rgb.depth);
     let Ok(row_bytes_u32) = checked_mul!(rgb.width, pixel_size) else {
         return avifResult::InvalidArgument;
     };

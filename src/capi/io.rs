@@ -186,7 +186,7 @@ pub type avifIOReadFunc = Option<
         offset: u64,
         size: usize,
         out: *mut avifROData,
-    ) -> avifResult,
+    ) -> FfiAvifResult,
 >;
 pub type avifIOWriteFunc = Option<
     unsafe extern "C" fn(
@@ -195,7 +195,7 @@ pub type avifIOWriteFunc = Option<
         offset: u64,
         data: *const u8,
         size: usize,
-    ) -> avifResult,
+    ) -> FfiAvifResult,
 >;
 
 #[repr(C)]
@@ -252,9 +252,15 @@ impl crate::decoder::IO for avifIOWrapper {
         // `out` points to `self.data` which is a valid writable `avifROData` for the duration of
         // this call.
         let res = unsafe { read_fn(self.io, 0, offset, size, out) };
-        if res != avifResult::Ok {
-            let err: AvifError = res.into();
-            return Err(err);
+        match avifResult::try_from(res) {
+            Ok(avifResult::Ok) => {}
+            Ok(err_res) => {
+                let err: AvifError = err_res.into();
+                return Err(err);
+            }
+            Err(_) => {
+                return AvifError::unknown_error("invalid avifResult returned by avifIO read");
+            }
         }
         if self.data.size == 0 {
             Ok(&[])
@@ -320,28 +326,28 @@ unsafe extern "C" fn cioRead(
     offset: u64,
     size: usize,
     out: *mut avifROData,
-) -> avifResult {
+) -> FfiAvifResult {
     if io.is_null() || out.is_null() {
-        return avifResult::IoError;
+        return avifResult::IoError.into();
     }
     let io = deref_mut!(io);
     if io.data.is_null() {
-        return avifResult::IoError;
+        return avifResult::IoError.into();
     }
     let cio = deref_mut!(io.data as *mut avifCIOWrapper);
     match cio.io.read(offset, size) {
         Ok(data) => {
             cio.buf.clear();
             if cio.buf.try_extend_from_slice(data).is_err() {
-                return avifResult::OutOfMemory;
+                return avifResult::OutOfMemory.into();
             }
         }
-        Err(_) => return avifResult::IoError,
+        Err(_) => return avifResult::IoError.into(),
     }
     let out = deref_mut!(out);
     out.data = if cio.buf.is_empty() { std::ptr::null() } else { cio.buf.as_ptr() };
     out.size = cio.buf.len();
-    avifResult::Ok
+    avifResult::Ok.into()
 }
 
 #[no_mangle]
@@ -351,8 +357,8 @@ extern "C" fn cioWrite(
     _offset: u64,
     _data: *const u8,
     _size: usize,
-) -> avifResult {
-    avifResult::Ok
+) -> FfiAvifResult {
+    avifResult::Ok.into()
 }
 
 /// # Safety
@@ -433,5 +439,38 @@ pub unsafe extern "C" fn crabby_avifIODestroy(io: *mut avifIO) {
         unsafe {
             destroy(io);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decoder::IO;
+
+    unsafe extern "C" fn invalid_result_read(
+        _io: *mut avifIO,
+        _read_flags: u32,
+        _offset: u64,
+        _size: usize,
+        _out: *mut avifROData,
+    ) -> FfiAvifResult {
+        FfiAvifResult(999_999)
+    }
+
+    #[test]
+    fn invalid_io_read_result_returns_unknown_error() {
+        let mut io = avifIO {
+            destroy: None,
+            read: Some(invalid_result_read),
+            write: Some(cioWrite),
+            sizeHint: 100,
+            persistent: 0,
+            data: std::ptr::null_mut(),
+        };
+        let mut wrapper = avifIOWrapper::create(&mut io);
+        assert!(matches!(
+            wrapper.read(0, 4),
+            Err(AvifError::UnknownError(_))
+        ));
     }
 }

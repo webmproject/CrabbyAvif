@@ -93,9 +93,9 @@ pub struct avifImage {
     pub height: u32,
     pub depth: u32,
 
-    pub yuvFormat: PixelFormat,
-    pub yuvRange: YuvRange,
-    pub yuvChromaSamplePosition: ChromaSamplePosition,
+    pub yuvFormat: FfiPixelFormat,
+    pub yuvRange: FfiYuvRange,
+    pub yuvChromaSamplePosition: FfiChromaSamplePosition,
     pub yuvPlanes: [*mut u8; AVIF_PLANE_COUNT_YUV],
     pub yuvRowBytes: [u32; AVIF_PLANE_COUNT_YUV],
     pub imageOwnsYUVPlanes: avifBool,
@@ -106,9 +106,9 @@ pub struct avifImage {
     pub alphaPremultiplied: avifBool,
 
     pub icc: avifRWData,
-    pub colorPrimaries: ColorPrimaries,
-    pub transferCharacteristics: TransferCharacteristics,
-    pub matrixCoefficients: MatrixCoefficients,
+    pub colorPrimaries: FfiColorPrimaries,
+    pub transferCharacteristics: FfiTransferCharacteristics,
+    pub matrixCoefficients: FfiMatrixCoefficients,
 
     pub clli: avifContentLightLevelInformationBox,
     pub transformFlags: avifTransformFlags,
@@ -129,7 +129,7 @@ impl Default for avifImage {
             height: 0,
             depth: 0,
             yuvFormat: Default::default(),
-            yuvRange: YuvRange::Full,
+            yuvRange: YuvRange::Full.into(),
             yuvChromaSamplePosition: Default::default(),
             yuvPlanes: [std::ptr::null_mut(); 3],
             yuvRowBytes: [0; 3],
@@ -214,13 +214,13 @@ impl avifImage {
         self.width = image.width;
         self.height = image.height;
         self.depth = image.depth as u32;
-        self.yuvFormat = image.yuv_format;
-        self.yuvRange = image.yuv_range;
-        self.yuvChromaSamplePosition = image.chroma_sample_position;
+        self.yuvFormat = image.yuv_format.into();
+        self.yuvRange = image.yuv_range.into();
+        self.yuvChromaSamplePosition = image.chroma_sample_position.into();
         self.alphaPremultiplied = image.alpha_premultiplied as avifBool;
-        self.colorPrimaries = image.color_primaries;
-        self.transferCharacteristics = image.transfer_characteristics;
-        self.matrixCoefficients = image.matrix_coefficients;
+        self.colorPrimaries = image.color_primaries.into();
+        self.transferCharacteristics = image.transfer_characteristics.into();
+        self.matrixCoefficients = image.matrix_coefficients.into();
         self.clli = image.clli.unwrap_or_default();
         self.transformFlags = {
             let mut flags = 0;
@@ -247,14 +247,19 @@ impl avifImage {
             axis: image.imir_axis.unwrap_or_default(),
         };
     }
-    pub(crate) fn as_rust_image_no_metadata(&self) -> image::Image {
+
+    fn build_rust_image_no_metadata(
+        &self,
+        yuv_format: PixelFormat,
+        yuv_range: YuvRange,
+    ) -> image::Image {
         image::Image {
             width: self.width,
             height: self.height,
             depth: u8::try_from(self.depth).unwrap_or(0),
-            yuv_format: self.yuvFormat,
-            yuv_range: self.yuvRange,
-            chroma_sample_position: self.yuvChromaSamplePosition,
+            yuv_format,
+            yuv_range,
+            chroma_sample_position: self.yuvChromaSamplePosition.into(),
             alpha_present: !self.alphaPlane.is_null(),
             alpha_premultiplied: self.alphaPremultiplied == AVIF_TRUE,
             planes: [
@@ -293,9 +298,9 @@ impl avifImage {
                 self.yuvRowBytes[2],
                 self.alphaRowBytes,
             ],
-            color_primaries: self.colorPrimaries,
-            transfer_characteristics: self.transferCharacteristics,
-            matrix_coefficients: self.matrixCoefficients,
+            color_primaries: self.colorPrimaries.into(),
+            transfer_characteristics: self.transferCharacteristics.into(),
+            matrix_coefficients: self.matrixCoefficients.into(),
             clli: self.clli(),
             pasp: self.pasp(),
             clap: self.clap(),
@@ -303,6 +308,20 @@ impl avifImage {
             imir_axis: self.imir_axis(),
             ..Default::default()
         }
+    }
+
+    pub(crate) fn as_rust_image_no_metadata(&self) -> image::Image {
+        self.build_rust_image_no_metadata(
+            PixelFormat::try_from(self.yuvFormat).unwrap_or_default(),
+            YuvRange::try_from(self.yuvRange).unwrap_or_default(),
+        )
+    }
+
+    pub(crate) fn try_as_rust_image_no_metadata(&self) -> AvifResult<image::Image> {
+        Ok(self.build_rust_image_no_metadata(
+            PixelFormat::try_from(self.yuvFormat)?,
+            YuvRange::try_from(self.yuvRange)?,
+        ))
     }
 }
 
@@ -313,7 +332,7 @@ impl TryFrom<&avifImage> for image::Image {
             exif: (&image.exif).try_into()?,
             icc: (&image.icc).try_into()?,
             xmp: (&image.xmp).try_into()?,
-            ..image.as_rust_image_no_metadata()
+            ..image.try_as_rust_image_no_metadata()?
         })
     }
 }
@@ -375,22 +394,18 @@ impl avifImage {
     pub(crate) fn plane_width(&self, channel: c_int) -> u32 {
         match channel {
             0 => self.width,
-            1 => match self.yuvFormat {
-                PixelFormat::Yuv444 => self.width,
-                PixelFormat::AndroidP010 | PixelFormat::AndroidNv12 | PixelFormat::AndroidNv21 => {
-                    self.width.div_ceil(2).saturating_mul(2)
-                }
-                PixelFormat::Yuv420 | PixelFormat::Yuv422 => self.width.div_ceil(2),
-                PixelFormat::None | PixelFormat::Yuv400 => 0,
+            1 => match PixelFormat::try_from(self.yuvFormat) {
+                Ok(PixelFormat::Yuv444) => self.width,
+                Ok(
+                    PixelFormat::AndroidP010 | PixelFormat::AndroidNv12 | PixelFormat::AndroidNv21,
+                ) => self.width.div_ceil(2).saturating_mul(2),
+                Ok(PixelFormat::Yuv420 | PixelFormat::Yuv422) => self.width.div_ceil(2),
+                _ => 0,
             },
-            2 => match self.yuvFormat {
-                PixelFormat::Yuv444 => self.width,
-                PixelFormat::Yuv420 | PixelFormat::Yuv422 => self.width.div_ceil(2),
-                PixelFormat::None
-                | PixelFormat::Yuv400
-                | PixelFormat::AndroidP010
-                | PixelFormat::AndroidNv12
-                | PixelFormat::AndroidNv21 => 0,
+            2 => match PixelFormat::try_from(self.yuvFormat) {
+                Ok(PixelFormat::Yuv444) => self.width,
+                Ok(PixelFormat::Yuv420 | PixelFormat::Yuv422) => self.width.div_ceil(2),
+                _ => 0,
             },
             3 if !self.alphaPlane.is_null() => self.width,
             _ => 0,
@@ -400,22 +415,20 @@ impl avifImage {
     pub(crate) fn plane_height(&self, channel: c_int) -> u32 {
         match channel {
             0 => self.height,
-            1 => match self.yuvFormat {
-                PixelFormat::Yuv444 | PixelFormat::Yuv422 => self.height,
-                PixelFormat::Yuv420
-                | PixelFormat::AndroidP010
-                | PixelFormat::AndroidNv12
-                | PixelFormat::AndroidNv21 => self.height.div_ceil(2),
-                PixelFormat::None | PixelFormat::Yuv400 => 0,
+            1 => match PixelFormat::try_from(self.yuvFormat) {
+                Ok(PixelFormat::Yuv444 | PixelFormat::Yuv422) => self.height,
+                Ok(
+                    PixelFormat::Yuv420
+                    | PixelFormat::AndroidP010
+                    | PixelFormat::AndroidNv12
+                    | PixelFormat::AndroidNv21,
+                ) => self.height.div_ceil(2),
+                _ => 0,
             },
-            2 => match self.yuvFormat {
-                PixelFormat::Yuv444 | PixelFormat::Yuv422 => self.height,
-                PixelFormat::Yuv420 => self.height.div_ceil(2),
-                PixelFormat::None
-                | PixelFormat::Yuv400
-                | PixelFormat::AndroidP010
-                | PixelFormat::AndroidNv12
-                | PixelFormat::AndroidNv21 => 0,
+            2 => match PixelFormat::try_from(self.yuvFormat) {
+                Ok(PixelFormat::Yuv444 | PixelFormat::Yuv422) => self.height,
+                Ok(PixelFormat::Yuv420) => self.height.div_ceil(2),
+                _ => 0,
             },
             3 if !self.alphaPlane.is_null() => self.height,
             _ => 0,
@@ -483,9 +496,9 @@ pub extern "C" fn crabby_avifImageCreate(
     width: u32,
     height: u32,
     depth: u32,
-    yuvFormat: PixelFormat,
+    yuvFormat: FfiPixelFormat,
 ) -> *mut avifImage {
-    if depth > 16 {
+    if depth > 16 || PixelFormat::try_from(yuvFormat).is_err() {
         return std::ptr::null_mut();
     }
     Box::into_raw(Box::new(avifImage {
@@ -543,6 +556,9 @@ pub unsafe extern "C" fn crabby_avifImageCopy(
     }
     let dst = deref_mut!(dstImage);
     let src = deref_const!(srcImage);
+    if PixelFormat::try_from(src.yuvFormat).is_err() {
+        return avifResult::InvalidArgument;
+    }
     dst.free_planes(avifPlanesFlag::AvifPlanesAll as u32);
     dst.copy_no_alloc(src);
     for (dst_metadata, src_metadata) in [
@@ -743,16 +759,16 @@ pub(crate) fn avif_image_allocate_planes_helper(
     let y_size = y_row_bytes
         .checked_mul(usize_from_u32(alloc_height)?)
         .ok_or(AvifError::InvalidArgument)?;
-
-    let alloc_yuv = (planes & (avifPlanesFlag::AvifPlanesYuv as u32)) != 0
-        && image.yuvFormat != PixelFormat::None;
+    let yuv_format = PixelFormat::try_from(image.yuvFormat)?;
+    let alloc_yuv =
+        (planes & (avifPlanesFlag::AvifPlanesYuv as u32)) != 0 && yuv_format != PixelFormat::None;
     let mut plane_end = 0usize;
     let mut uv_size = 0usize;
     let mut uv_row_bytes_u32 = 0u32;
     let mut new_yuv = [std::ptr::null_mut(); AVIF_PLANE_COUNT_YUV];
 
     if alloc_yuv {
-        plane_end = match image.yuvFormat {
+        plane_end = match yuv_format {
             PixelFormat::Yuv400 => 0,
             PixelFormat::AndroidP010 | PixelFormat::AndroidNv12 | PixelFormat::AndroidNv21 => 1,
             PixelFormat::Yuv444 | PixelFormat::Yuv422 | PixelFormat::Yuv420 => 2,
@@ -771,12 +787,12 @@ pub(crate) fn avif_image_allocate_planes_helper(
             return AvifError::invalid_argument();
         }
         if any_null {
-            if !image.yuvFormat.is_monochrome() {
-                let csx0 = image.yuvFormat.chroma_shift_x().0 as u64;
-                let csx1 = image.yuvFormat.chroma_shift_x().1 as u64;
+            if !yuv_format.is_monochrome() {
+                let csx0 = yuv_format.chroma_shift_x().0 as u64;
+                let csx1 = yuv_format.chroma_shift_x().1 as u64;
                 let width = (((image.width as u64) + csx0) >> csx0) << csx1;
                 let alloc_width = round2_u32(u32_from_u64(width)?);
-                let csy = image.yuvFormat.chroma_shift_y() as u64;
+                let csy = yuv_format.chroma_shift_y() as u64;
                 let height = ((image.height as u64) + csy) >> csy;
                 let alloc_height = round2_u32(u32_from_u64(height)?);
                 uv_row_bytes_u32 = checked_mul!(alloc_width, channel_size)?;
@@ -930,7 +946,9 @@ pub unsafe extern "C" fn crabby_avifImageIsOpaque(image: *const avifImage) -> av
         return AVIF_FALSE;
     }
     // The image is opaque if all its alpha samples have the maximum value.
-    let rust_image = image.as_rust_image_no_metadata();
+    let Ok(rust_image) = image.try_as_rust_image_no_metadata() else {
+        return AVIF_FALSE;
+    };
     to_avifBool(rust_image.is_opaque().unwrap_or(false))
 }
 
@@ -1035,9 +1053,12 @@ pub unsafe extern "C" fn crabby_avifImageSetViewRect(
     {
         return avifResult::InvalidArgument;
     }
-    let (x, y) = if !src.yuvFormat.is_monochrome()
-        && ((rect.x & src.yuvFormat.chroma_shift_x().0) != 0
-            || (rect.y & src.yuvFormat.chroma_shift_y()) != 0)
+    let Ok(yuv_format) = PixelFormat::try_from(src.yuvFormat) else {
+        return avifResult::InvalidArgument;
+    };
+    let (x, y) = if !yuv_format.is_monochrome()
+        && ((rect.x & yuv_format.chroma_shift_x().0) != 0
+            || (rect.y & yuv_format.chroma_shift_y()) != 0)
     {
         if cfg!(feature = "android_mediacodec") {
             // On Android, when an odd row/column is requested for a subsampled plane, return the
@@ -1070,7 +1091,7 @@ pub unsafe extern "C" fn crabby_avifImageSetViewRect(
         if src_plane.is_null() {
             continue;
         }
-        let chroma_shift = src.yuvFormat.chroma_shift_x();
+        let chroma_shift = yuv_format.chroma_shift_x();
         let plane_x = if channel == 0 || channel == AVIF_PLANE_COUNT_YUV {
             x
         } else {
@@ -1079,7 +1100,7 @@ pub unsafe extern "C" fn crabby_avifImageSetViewRect(
         let plane_y = if channel == 0 || channel == AVIF_PLANE_COUNT_YUV {
             y
         } else {
-            y >> src.yuvFormat.chroma_shift_y()
+            y >> yuv_format.chroma_shift_y()
         };
         let Some(offset) = view_rect_offset(plane_x, plane_y, src_row_bytes, pixel_size) else {
             return avifResult::InvalidArgument;
