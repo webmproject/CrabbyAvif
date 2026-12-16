@@ -708,6 +708,22 @@ pub unsafe extern "C" fn crabby_avifImageCopy(
     unsafe { crabby_avifImageCopy(dst_gainmap.image, src_gainmap.image, planes) }
 }
 
+/// # Safety
+/// Every non-null pointer in `planes` must have been allocated via `crabby_avifAlloc`, must be
+/// pairwise distinct, and must not be aliased, used, or freed again by any other owner.
+unsafe fn free_temp_planes(planes: &mut [*mut u8]) {
+    for ptr in planes.iter_mut() {
+        if !ptr.is_null() {
+            // SAFETY: Caller guarantees each non-null pointer in `planes` was allocated via
+            // `crabby_avifAlloc`, is pairwise distinct, and is uniquely owned here.
+            unsafe {
+                crabby_avifFree(*ptr as *mut c_void);
+            }
+            *ptr = std::ptr::null_mut();
+        }
+    }
+}
+
 pub(crate) fn avif_image_allocate_planes_helper(
     image: &mut avifImage,
     planes: avifPlanesFlags,
@@ -721,53 +737,114 @@ pub(crate) fn avif_image_allocate_planes_helper(
     }
     let channel_size: u32 = if image.depth == 8 { 1 } else { 2 };
     let alloc_width = round2_u32(image.width);
-    let y_row_bytes = usize_from_u32(checked_mul!(alloc_width, channel_size)?)?;
+    let y_row_bytes_u32 = checked_mul!(alloc_width, channel_size)?;
+    let y_row_bytes = usize_from_u32(y_row_bytes_u32)?;
     let alloc_height = round2_u32(image.height);
     let y_size = y_row_bytes
         .checked_mul(usize_from_u32(alloc_height)?)
         .ok_or(AvifError::InvalidArgument)?;
-    if (planes & (avifPlanesFlag::AvifPlanesYuv as u32)) != 0
-        && image.yuvFormat != PixelFormat::None
-    {
-        image.imageOwnsYUVPlanes = AVIF_TRUE;
-        if image.yuvPlanes[0].is_null() {
-            let y_row_bytes_u32 = u32_from_usize(y_row_bytes)?;
-            image.yuvPlanes[0] = avif_alloc_buffer(y_size)?;
-            image.yuvRowBytes[0] = y_row_bytes_u32;
+
+    let alloc_yuv = (planes & (avifPlanesFlag::AvifPlanesYuv as u32)) != 0
+        && image.yuvFormat != PixelFormat::None;
+    let mut plane_end = 0usize;
+    let mut uv_size = 0usize;
+    let mut uv_row_bytes_u32 = 0u32;
+    let mut new_yuv = [std::ptr::null_mut(); AVIF_PLANE_COUNT_YUV];
+
+    if alloc_yuv {
+        plane_end = match image.yuvFormat {
+            PixelFormat::Yuv400 => 0,
+            PixelFormat::AndroidP010 | PixelFormat::AndroidNv12 | PixelFormat::AndroidNv21 => 1,
+            PixelFormat::Yuv444 | PixelFormat::Yuv422 | PixelFormat::Yuv420 => 2,
+            PixelFormat::None => return AvifError::invalid_argument(),
+        };
+        let active_planes = image
+            .yuvPlanes
+            .get(..=plane_end)
+            .ok_or(AvifError::InvalidArgument)?;
+        let any_null = active_planes.iter().any(|ptr| ptr.is_null());
+        // Check all slots (including inactive ones) because `free_planes` frees every non-null
+        // `yuvPlanes` entry when `imageOwnsYUVPlanes == AVIF_TRUE`.
+        let any_non_null = image.yuvPlanes.iter().any(|ptr| !ptr.is_null());
+        // Cannot mix borrowed and newly allocated YUV planes under a single ownership flag.
+        if any_null && any_non_null && image.imageOwnsYUVPlanes != AVIF_TRUE {
+            return AvifError::invalid_argument();
         }
-        if !image.yuvFormat.is_monochrome() {
-            let csx0 = image.yuvFormat.chroma_shift_x().0 as u64;
-            let csx1 = image.yuvFormat.chroma_shift_x().1 as u64;
-            let width = (((image.width as u64) + csx0) >> csx0) << csx1;
-            let alloc_width = round2_u32(u32_from_u64(width)?);
-            let csy = image.yuvFormat.chroma_shift_y() as u64;
-            let height = ((image.height as u64) + csy) >> csy;
-            let alloc_height = round2_u32(u32_from_u64(height)?);
-            let uv_row_bytes = usize_from_u32(checked_mul!(alloc_width, channel_size)?)?;
-            let uv_size = uv_row_bytes
-                .checked_mul(usize_from_u32(alloc_height)?)
-                .ok_or(AvifError::InvalidArgument)?;
-            let uv_row_bytes_u32 = u32_from_usize(uv_row_bytes)?;
-            let plane_end = match image.yuvFormat {
-                PixelFormat::AndroidP010 | PixelFormat::AndroidNv12 | PixelFormat::AndroidNv21 => 1,
-                _ => 2,
-            };
-            for plane in 1usize..=plane_end {
-                if !image.yuvPlanes[plane].is_null() {
-                    continue;
+        if any_null {
+            if !image.yuvFormat.is_monochrome() {
+                let csx0 = image.yuvFormat.chroma_shift_x().0 as u64;
+                let csx1 = image.yuvFormat.chroma_shift_x().1 as u64;
+                let width = (((image.width as u64) + csx0) >> csx0) << csx1;
+                let alloc_width = round2_u32(u32_from_u64(width)?);
+                let csy = image.yuvFormat.chroma_shift_y() as u64;
+                let height = ((image.height as u64) + csy) >> csy;
+                let alloc_height = round2_u32(u32_from_u64(height)?);
+                uv_row_bytes_u32 = checked_mul!(alloc_width, channel_size)?;
+                let uv_row_bytes = usize_from_u32(uv_row_bytes_u32)?;
+                uv_size = uv_row_bytes
+                    .checked_mul(usize_from_u32(alloc_height)?)
+                    .ok_or(AvifError::InvalidArgument)?;
+            }
+            for (plane, (existing, slot)) in image
+                .yuvPlanes
+                .iter()
+                .zip(new_yuv.iter_mut())
+                .enumerate()
+                .take(plane_end + 1)
+            {
+                if existing.is_null() {
+                    let size = if plane == 0 { y_size } else { uv_size };
+                    match avif_alloc_buffer(size) {
+                        Ok(ptr) => *slot = ptr,
+                        Err(err) => {
+                            // SAFETY: `new_yuv` only contains pairwise distinct pointers freshly
+                            // allocated via `avif_alloc_buffer` (`crabby_avifAlloc`) in this call.
+                            unsafe {
+                                free_temp_planes(&mut new_yuv);
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
-                image.yuvPlanes[plane] = avif_alloc_buffer(uv_size)?;
-                image.yuvRowBytes[plane] = uv_row_bytes_u32;
             }
         }
     }
-    if (planes & (avifPlanesFlag::AvifPlanesA as u32)) != 0 {
-        image.imageOwnsAlphaPlane = AVIF_TRUE;
-        if image.alphaPlane.is_null() {
-            let alpha_row_bytes_u32 = u32_from_usize(y_row_bytes)?;
-            image.alphaPlane = avif_alloc_buffer(y_size)?;
-            image.alphaRowBytes = alpha_row_bytes_u32;
+
+    let mut new_alpha = std::ptr::null_mut();
+    if (planes & (avifPlanesFlag::AvifPlanesA as u32)) != 0 && image.alphaPlane.is_null() {
+        match avif_alloc_buffer(y_size) {
+            Ok(ptr) => new_alpha = ptr,
+            Err(err) => {
+                // SAFETY: `new_yuv` only contains pairwise distinct pointers freshly allocated
+                // via `avif_alloc_buffer` (`crabby_avifAlloc`) in this call.
+                unsafe {
+                    free_temp_planes(&mut new_yuv);
+                }
+                return Err(err);
+            }
         }
+    }
+
+    if alloc_yuv {
+        for (plane, ((dst_plane, dst_row_bytes), src_plane)) in image
+            .yuvPlanes
+            .iter_mut()
+            .zip(image.yuvRowBytes.iter_mut())
+            .zip(new_yuv)
+            .enumerate()
+            .take(plane_end + 1)
+        {
+            if !src_plane.is_null() {
+                *dst_plane = src_plane;
+                *dst_row_bytes = if plane == 0 { y_row_bytes_u32 } else { uv_row_bytes_u32 };
+                image.imageOwnsYUVPlanes = AVIF_TRUE;
+            }
+        }
+    }
+    if !new_alpha.is_null() {
+        image.alphaPlane = new_alpha;
+        image.alphaRowBytes = y_row_bytes_u32;
+        image.imageOwnsAlphaPlane = AVIF_TRUE;
     }
     Ok(())
 }

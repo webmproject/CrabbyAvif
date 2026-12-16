@@ -691,6 +691,221 @@ TEST(ImageTest, SetViewRectPreservesMetadataAndGainMap) {
   EXPECT_NE(dst->gainMap->image, nullptr);
 }
 
+TEST(ImageTest, AllocatePlanesPreservesBorrowedSubViewOwnership) {
+  ImagePtr src(avifImageCreate(16, 16, /*depth=*/8, AVIF_PIXEL_FORMAT_YUV420));
+  ASSERT_NE(src, nullptr);
+  ASSERT_EQ(avifImageAllocatePlanes(src.get(), AVIF_PLANES_ALL),
+            AVIF_RESULT_OK);
+
+  ImagePtr view(avifImageCreateEmpty());
+  ASSERT_NE(view, nullptr);
+  const avifCropRect rect = {/*x=*/4, /*y=*/4, /*width=*/8, /*height=*/8};
+  ASSERT_EQ(avifImageSetViewRect(view.get(), src.get(), &rect), AVIF_RESULT_OK);
+  ASSERT_EQ(view->imageOwnsYUVPlanes, AVIF_FALSE);
+  ASSERT_EQ(view->imageOwnsAlphaPlane, AVIF_FALSE);
+
+  uint8_t* const expected_y = view->yuvPlanes[AVIF_CHAN_Y];
+  uint8_t* const expected_u = view->yuvPlanes[AVIF_CHAN_U];
+  uint8_t* const expected_v = view->yuvPlanes[AVIF_CHAN_V];
+  uint8_t* const expected_a = view->alphaPlane;
+
+  ASSERT_EQ(avifImageAllocatePlanes(view.get(), AVIF_PLANES_ALL),
+            AVIF_RESULT_OK);
+  EXPECT_EQ(view->imageOwnsYUVPlanes, AVIF_FALSE);
+  EXPECT_EQ(view->imageOwnsAlphaPlane, AVIF_FALSE);
+  EXPECT_EQ(view->yuvPlanes[AVIF_CHAN_Y], expected_y);
+  EXPECT_EQ(view->yuvPlanes[AVIF_CHAN_U], expected_u);
+  EXPECT_EQ(view->yuvPlanes[AVIF_CHAN_V], expected_v);
+  EXPECT_EQ(view->alphaPlane, expected_a);
+
+  // Also verify allocating a missing alpha plane on a YUV-only view works
+  // without claiming ownership of the borrowed YUV planes.
+  ImagePtr src_yuv_only(
+      avifImageCreate(16, 16, /*depth=*/8, AVIF_PIXEL_FORMAT_YUV420));
+  ASSERT_NE(src_yuv_only, nullptr);
+  ASSERT_EQ(avifImageAllocatePlanes(src_yuv_only.get(), AVIF_PLANES_YUV),
+            AVIF_RESULT_OK);
+  ImagePtr view_yuv_only(avifImageCreateEmpty());
+  ASSERT_NE(view_yuv_only, nullptr);
+  ASSERT_EQ(
+      avifImageSetViewRect(view_yuv_only.get(), src_yuv_only.get(), &rect),
+      AVIF_RESULT_OK);
+  ASSERT_EQ(avifImageAllocatePlanes(view_yuv_only.get(), AVIF_PLANES_ALL),
+            AVIF_RESULT_OK);
+  EXPECT_EQ(view_yuv_only->imageOwnsYUVPlanes, AVIF_FALSE);
+  EXPECT_EQ(view_yuv_only->imageOwnsAlphaPlane, AVIF_TRUE);
+  EXPECT_NE(view_yuv_only->alphaPlane, nullptr);
+}
+
+TEST(ImageTest, AllocatePlanesPreservesCallerOwnedPlanes) {
+  uint8_t y_buf[16] = {};
+  uint8_t u_buf[4] = {};
+  uint8_t v_buf[4] = {};
+  uint8_t a_buf[16] = {};
+
+  {
+    ImagePtr image(
+        avifImageCreate(4, 4, /*depth=*/8, AVIF_PIXEL_FORMAT_YUV420));
+    ASSERT_NE(image, nullptr);
+    image->yuvPlanes[AVIF_CHAN_Y] = y_buf;
+    image->yuvRowBytes[AVIF_CHAN_Y] = 4;
+    image->yuvPlanes[AVIF_CHAN_U] = u_buf;
+    image->yuvRowBytes[AVIF_CHAN_U] = 2;
+    image->yuvPlanes[AVIF_CHAN_V] = v_buf;
+    image->yuvRowBytes[AVIF_CHAN_V] = 2;
+    image->imageOwnsYUVPlanes = AVIF_FALSE;
+    image->alphaPlane = a_buf;
+    image->alphaRowBytes = 4;
+    image->imageOwnsAlphaPlane = AVIF_FALSE;
+
+    ASSERT_EQ(avifImageAllocatePlanes(image.get(), AVIF_PLANES_ALL),
+              AVIF_RESULT_OK);
+    EXPECT_EQ(image->imageOwnsYUVPlanes, AVIF_FALSE);
+    EXPECT_EQ(image->imageOwnsAlphaPlane, AVIF_FALSE);
+    EXPECT_EQ(image->yuvPlanes[AVIF_CHAN_Y], y_buf);
+    EXPECT_EQ(image->yuvPlanes[AVIF_CHAN_U], u_buf);
+    EXPECT_EQ(image->yuvPlanes[AVIF_CHAN_V], v_buf);
+    EXPECT_EQ(image->alphaPlane, a_buf);
+  }
+
+  // Monochrome (YUV400) only uses Y.
+  {
+    ImagePtr image(
+        avifImageCreate(4, 4, /*depth=*/8, AVIF_PIXEL_FORMAT_YUV400));
+    ASSERT_NE(image, nullptr);
+    image->yuvPlanes[AVIF_CHAN_Y] = y_buf;
+    image->yuvRowBytes[AVIF_CHAN_Y] = 4;
+    image->imageOwnsYUVPlanes = AVIF_FALSE;
+
+    ASSERT_EQ(avifImageAllocatePlanes(image.get(), AVIF_PLANES_YUV),
+              AVIF_RESULT_OK);
+    EXPECT_EQ(image->imageOwnsYUVPlanes, AVIF_FALSE);
+    EXPECT_EQ(image->yuvPlanes[AVIF_CHAN_Y], y_buf);
+  }
+
+  // Two-plane Android NV12 only uses Y and UV (planes 0 and 1).
+  {
+    uint8_t uv_buf[8] = {};
+    ImagePtr image(
+        avifImageCreate(4, 4, /*depth=*/8, AVIF_PIXEL_FORMAT_ANDROID_NV12));
+    ASSERT_NE(image, nullptr);
+    image->yuvPlanes[AVIF_CHAN_Y] = y_buf;
+    image->yuvRowBytes[AVIF_CHAN_Y] = 4;
+    image->yuvPlanes[AVIF_CHAN_U] = uv_buf;
+    image->yuvRowBytes[AVIF_CHAN_U] = 4;
+    image->imageOwnsYUVPlanes = AVIF_FALSE;
+
+    ASSERT_EQ(avifImageAllocatePlanes(image.get(), AVIF_PLANES_YUV),
+              AVIF_RESULT_OK);
+    EXPECT_EQ(image->imageOwnsYUVPlanes, AVIF_FALSE);
+    EXPECT_EQ(image->yuvPlanes[AVIF_CHAN_Y], y_buf);
+    EXPECT_EQ(image->yuvPlanes[AVIF_CHAN_U], uv_buf);
+    EXPECT_EQ(image->yuvPlanes[AVIF_CHAN_V], nullptr);
+  }
+
+  // Borrowed alpha plane with null YUV planes allocates YUV without claiming
+  // ownership of alpha.
+  {
+    ImagePtr image(
+        avifImageCreate(4, 4, /*depth=*/8, AVIF_PIXEL_FORMAT_YUV420));
+    ASSERT_NE(image, nullptr);
+    image->alphaPlane = a_buf;
+    image->alphaRowBytes = 4;
+    image->imageOwnsAlphaPlane = AVIF_FALSE;
+
+    ASSERT_EQ(avifImageAllocatePlanes(image.get(), AVIF_PLANES_ALL),
+              AVIF_RESULT_OK);
+    EXPECT_EQ(image->imageOwnsYUVPlanes, AVIF_TRUE);
+    EXPECT_EQ(image->imageOwnsAlphaPlane, AVIF_FALSE);
+    EXPECT_NE(image->yuvPlanes[AVIF_CHAN_Y], nullptr);
+    EXPECT_NE(image->yuvPlanes[AVIF_CHAN_U], nullptr);
+    EXPECT_NE(image->yuvPlanes[AVIF_CHAN_V], nullptr);
+    EXPECT_EQ(image->alphaPlane, a_buf);
+  }
+
+  // Partially allocated owned YUV planes can allocate remaining missing planes.
+  {
+    ImagePtr image(
+        avifImageCreate(4, 4, /*depth=*/8, AVIF_PIXEL_FORMAT_YUV420));
+    ASSERT_NE(image, nullptr);
+    image->yuvPlanes[AVIF_CHAN_Y] = static_cast<uint8_t*>(avifAlloc(16));
+    ASSERT_NE(image->yuvPlanes[AVIF_CHAN_Y], nullptr);
+    image->yuvRowBytes[AVIF_CHAN_Y] = 4;
+    image->imageOwnsYUVPlanes = AVIF_TRUE;
+    uint8_t* const orig_y = image->yuvPlanes[AVIF_CHAN_Y];
+
+    ASSERT_EQ(avifImageAllocatePlanes(image.get(), AVIF_PLANES_YUV),
+              AVIF_RESULT_OK);
+    EXPECT_EQ(image->imageOwnsYUVPlanes, AVIF_TRUE);
+    EXPECT_EQ(image->yuvPlanes[AVIF_CHAN_Y], orig_y);
+    EXPECT_NE(image->yuvPlanes[AVIF_CHAN_U], nullptr);
+    EXPECT_NE(image->yuvPlanes[AVIF_CHAN_V], nullptr);
+  }
+}
+
+TEST(ImageTest, AllocatePlanesRejectsPartialBorrowedYuvPlanes) {
+  uint8_t y_buf[16] = {};
+  {
+    ImagePtr image(
+        avifImageCreate(4, 4, /*depth=*/8, AVIF_PIXEL_FORMAT_YUV420));
+    ASSERT_NE(image, nullptr);
+    image->yuvPlanes[AVIF_CHAN_Y] = y_buf;
+    image->yuvRowBytes[AVIF_CHAN_Y] = 4;
+    image->imageOwnsYUVPlanes = AVIF_FALSE;
+
+    EXPECT_EQ(avifImageAllocatePlanes(image.get(), AVIF_PLANES_ALL),
+              AVIF_RESULT_INVALID_ARGUMENT);
+    EXPECT_EQ(image->imageOwnsYUVPlanes, AVIF_FALSE);
+    EXPECT_EQ(image->imageOwnsAlphaPlane, AVIF_FALSE);
+    EXPECT_EQ(image->yuvPlanes[AVIF_CHAN_U], nullptr);
+    EXPECT_EQ(image->yuvPlanes[AVIF_CHAN_V], nullptr);
+    EXPECT_EQ(image->alphaPlane, nullptr);
+  }
+
+  {
+    ImagePtr image(
+        avifImageCreate(4, 4, /*depth=*/8, AVIF_PIXEL_FORMAT_ANDROID_NV12));
+    ASSERT_NE(image, nullptr);
+    image->yuvPlanes[AVIF_CHAN_Y] = y_buf;
+    image->yuvRowBytes[AVIF_CHAN_Y] = 4;
+    image->imageOwnsYUVPlanes = AVIF_FALSE;
+
+    EXPECT_EQ(avifImageAllocatePlanes(image.get(), AVIF_PLANES_YUV),
+              AVIF_RESULT_INVALID_ARGUMENT);
+    EXPECT_EQ(image->imageOwnsYUVPlanes, AVIF_FALSE);
+    EXPECT_EQ(image->yuvPlanes[AVIF_CHAN_U], nullptr);
+  }
+
+  // Borrowed pointer in an inactive YUV slot must also be rejected when
+  // active planes are null so free_planes cannot free it later.
+  {
+    ImagePtr image(
+        avifImageCreate(4, 4, /*depth=*/8, AVIF_PIXEL_FORMAT_YUV400));
+    ASSERT_NE(image, nullptr);
+    image->yuvPlanes[AVIF_CHAN_U] = y_buf;
+    image->imageOwnsYUVPlanes = AVIF_FALSE;
+
+    EXPECT_EQ(avifImageAllocatePlanes(image.get(), AVIF_PLANES_YUV),
+              AVIF_RESULT_INVALID_ARGUMENT);
+    EXPECT_EQ(image->imageOwnsYUVPlanes, AVIF_FALSE);
+    EXPECT_EQ(image->yuvPlanes[AVIF_CHAN_Y], nullptr);
+  }
+
+  {
+    ImagePtr image(
+        avifImageCreate(4, 4, /*depth=*/8, AVIF_PIXEL_FORMAT_ANDROID_NV12));
+    ASSERT_NE(image, nullptr);
+    image->yuvPlanes[AVIF_CHAN_V] = y_buf;
+    image->imageOwnsYUVPlanes = AVIF_FALSE;
+
+    EXPECT_EQ(avifImageAllocatePlanes(image.get(), AVIF_PLANES_YUV),
+              AVIF_RESULT_INVALID_ARGUMENT);
+    EXPECT_EQ(image->imageOwnsYUVPlanes, AVIF_FALSE);
+    EXPECT_EQ(image->yuvPlanes[AVIF_CHAN_Y], nullptr);
+    EXPECT_EQ(image->yuvPlanes[AVIF_CHAN_U], nullptr);
+  }
+}
+
 TEST(ImageTest, NullCases) {
   ImagePtr src(avifImageCreateEmpty());
   ImagePtr dst(avifImageCreateEmpty());
