@@ -82,7 +82,6 @@ impl From<&GainMap> for avifGainMap {
             baseHdrHeadroom: gainmap.metadata.base_hdr_headroom,
             alternateHdrHeadroom: gainmap.metadata.alternate_hdr_headroom,
             useBaseColorSpace: gainmap.metadata.use_base_color_space as avifBool,
-            altICC: (&gainmap.alt_icc).into(),
             altColorPrimaries: gainmap.alt_color_primaries,
             altTransferCharacteristics: gainmap.alt_transfer_characteristics,
             altMatrixCoefficients: gainmap.alt_matrix_coefficients,
@@ -91,6 +90,28 @@ impl From<&GainMap> for avifGainMap {
             altPlaneCount: u32::from(gainmap.alt_plane_count),
             altCLLI: gainmap.alt_clli,
             ..Self::default()
+        }
+    }
+}
+
+impl avifGainMap {
+    pub(crate) fn copy_metadata_from(&mut self, gainmap: &GainMap) -> avifResult {
+        // SAFETY: `self.altICC` is a valid mutable `avifRWData` owned by `self`, and
+        // `gainmap.alt_icc` is a valid Rust slice.
+        unsafe {
+            crabby_avifRWDataSet(
+                &mut self.altICC,
+                gainmap.alt_icc.as_ptr(),
+                gainmap.alt_icc.len(),
+            )
+        }
+    }
+
+    pub(crate) fn free_metadata(&mut self) {
+        // SAFETY: `self.altICC` is a valid `avifRWData` field whose non-null buffer was
+        // allocated by `crabby_avifRWDataRealloc` / `crabby_avifRWDataSet`.
+        unsafe {
+            crabby_avifRWDataFree(&mut self.altICC);
         }
     }
 }
@@ -150,9 +171,5 @@ pub unsafe extern "C" fn crabby_avifGainMapDestroy(gainmap: *mut avifGainMap) {
             crabby_avifImageDestroy(gainmap.image);
         }
     }
-    // SAFETY: `&mut gainmap.altICC` is a valid pointer to `gainmap`'s owned `avifRWData` field
-    // whose buffer (if non-null) was allocated via `crabby_avifRWData*`.
-    unsafe {
-        crabby_avifRWDataFree(&mut gainmap.altICC);
-    }
+    gainmap.free_metadata();
 }

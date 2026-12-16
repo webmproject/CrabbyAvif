@@ -560,6 +560,63 @@ TEST(GainMapTest, DestroyFreesAltIcc) {
   avifGainMapDestroy(gain_map);
 }
 
+TEST(GainMapTest, DecoderOwnsAltIcc) {
+  ImagePtr image = CreateTestImageWithGainMap(/*base_rendition_is_hdr=*/false);
+  ASSERT_NE(image, nullptr);
+  const uint8_t kAltIcc[] = {1, 2, 3, 4, 5};
+  ASSERT_EQ(avifRWDataSet(&image->gainMap->altICC, kAltIcc, sizeof(kAltIcc)),
+            AVIF_RESULT_OK);
+
+  EncoderPtr encoder(avifEncoderCreate());
+  ASSERT_NE(encoder, nullptr);
+  AvifRwData encoded;
+  ASSERT_EQ(avifEncoderWrite(encoder.get(), image.get(), &encoded),
+            AVIF_RESULT_OK);
+
+  auto decoder = CreateDecoder(encoded);
+  ASSERT_NE(decoder, nullptr);
+  decoder->imageContentToDecode = AVIF_IMAGE_CONTENT_ALL;
+  ASSERT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_OK);
+  ASSERT_NE(decoder->image, nullptr);
+  ASSERT_NE(decoder->image->gainMap, nullptr);
+  EXPECT_TRUE(testutil::AreByteSequencesEqual(decoder->image->gainMap->altICC,
+                                              image->gainMap->altICC));
+
+  // Decoding the next image re-syncs while altICC is still populated, which
+  // must free the previous altICC without leaking.
+  ASSERT_EQ(avifDecoderNextImage(decoder.get()), AVIF_RESULT_OK);
+  ASSERT_NE(decoder->image, nullptr);
+  ASSERT_NE(decoder->image->gainMap, nullptr);
+  EXPECT_TRUE(testutil::AreByteSequencesEqual(decoder->image->gainMap->altICC,
+                                              image->gainMap->altICC));
+
+  // Verify altICC is an owned avifRWData buffer (not aliasing Rust Vec<u8>).
+  avifRWDataFree(&decoder->image->gainMap->altICC);
+  EXPECT_EQ(decoder->image->gainMap->altICC.data, nullptr);
+  EXPECT_EQ(decoder->image->gainMap->altICC.size, 0u);
+
+  // Resetting and re-decoding repopulates altICC, and destroying the decoder
+  // afterwards frees altICC without leaking.
+  ASSERT_EQ(avifDecoderReset(decoder.get()), AVIF_RESULT_OK);
+  ASSERT_EQ(avifDecoderNextImage(decoder.get()), AVIF_RESULT_OK);
+  ASSERT_NE(decoder->image, nullptr);
+  ASSERT_NE(decoder->image->gainMap, nullptr);
+  EXPECT_TRUE(testutil::AreByteSequencesEqual(decoder->image->gainMap->altICC,
+                                              image->gainMap->altICC));
+  decoder.reset();
+
+  // Calling avifRWDataFree() and immediately destroying the decoder must not
+  // double-free.
+  auto decoder2 = CreateDecoder(encoded);
+  ASSERT_NE(decoder2, nullptr);
+  decoder2->imageContentToDecode = AVIF_IMAGE_CONTENT_ALL;
+  ASSERT_EQ(avifDecoderParse(decoder2.get()), AVIF_RESULT_OK);
+  ASSERT_NE(decoder2->image, nullptr);
+  ASSERT_NE(decoder2->image->gainMap, nullptr);
+  avifRWDataFree(&decoder2->image->gainMap->altICC);
+  decoder2.reset();
+}
+
 TEST(GainMapTest, CreateDefaults) {
   GainMapPtr gain_map(avifGainMapCreate());
   ASSERT_NE(gain_map, nullptr);

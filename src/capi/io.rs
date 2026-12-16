@@ -44,15 +44,6 @@ pub struct avifRWData {
     pub size: usize,
 }
 
-impl From<&Vec<u8>> for avifRWData {
-    fn from(v: &Vec<u8>) -> Self {
-        avifRWData {
-            data: if v.is_empty() { std::ptr::null_mut() } else { v.as_ptr() as *mut u8 },
-            size: v.len(),
-        }
-    }
-}
-
 impl TryFrom<&avifRWData> for Vec<u8> {
     type Error = AvifError;
     fn try_from(data: &avifRWData) -> AvifResult<Vec<u8>> {

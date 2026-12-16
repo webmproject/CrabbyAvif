@@ -283,6 +283,7 @@ impl Drop for avifDecoder {
     fn drop(&mut self) {
         self.image_object.free_metadata();
         self.gainmap_image_object.free_metadata();
+        self.gainmap_object.free_metadata();
     }
 }
 
@@ -290,6 +291,7 @@ impl avifDecoder {
     fn sync_from_rust_decoder(&mut self) -> avifResult {
         self.image_object.free_metadata();
         self.gainmap_image_object.free_metadata();
+        self.gainmap_object.free_metadata();
         let src = &self.rust_decoder;
         let mut sync_res = avifResult::Ok;
         // Copy image.
@@ -331,6 +333,9 @@ impl avifDecoder {
                     .copy_metadata_from(&src.gainmap().image);
             }
             self.gainmap_object = src.gainmap().into();
+            if sync_res == avifResult::Ok {
+                sync_res = self.gainmap_object.copy_metadata_from(src.gainmap());
+            }
             if src.settings.image_content_to_decode.gainmap() {
                 self.gainmap_object.image = (&mut self.gainmap_image_object) as *mut avifImage;
             }
