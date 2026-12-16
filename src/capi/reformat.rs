@@ -164,6 +164,9 @@ pub unsafe extern "C" fn crabby_avifImageRGBToYUV(
     }
     let dst = deref_mut!(image);
     let mut tmp_image: image::Image = dst.as_rust_image_no_metadata();
+    if !tmp_image.depth_valid() {
+        return avifResult::ReformatFailed;
+    }
     // tmp_image borrows the planes of |image|, which are freed below before being
     // copied back from tmp_image. convert_to_yuv() always reallocates the color planes,
     // but only reallocates the alpha plane if |rgb| has alpha. Replace any borrowed

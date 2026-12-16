@@ -1210,3 +1210,30 @@ fn premultiplied_alpha_to_format_without_alpha(
     }
     Ok(())
 }
+
+#[test]
+fn depth32_image_rejected() -> AvifResult<()> {
+    let mut rgb = rgb::Image {
+        width: 4,
+        height: 4,
+        depth: 8,
+        format: rgb::Format::Rgba,
+        ..Default::default()
+    };
+    rgb.allocate()?;
+    let mut image = image::Image {
+        width: 4,
+        height: 4,
+        depth: 32,
+        yuv_format: PixelFormat::Yuv444,
+        planes: [Some(Pixels::Buffer16(vec![0; 16])), None, None, None],
+        row_bytes: [8, 0, 0, 0],
+        ..Default::default()
+    };
+    assert_eq!(
+        rgb.convert_to_yuv(&mut image),
+        Err(AvifError::ReformatFailed)
+    );
+    assert_eq!(rgb.convert_from_yuv(&image), Err(AvifError::ReformatFailed));
+    Ok(())
+}

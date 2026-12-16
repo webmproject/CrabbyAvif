@@ -1368,6 +1368,39 @@ TEST(ReformatTest, AndroidFormatsFastestNearest) {
   }
 }
 
+TEST(ReformatTest, Depth32Rejected) {
+  ImagePtr image(avifImageCreateEmpty());
+  ASSERT_NE(image, nullptr);
+  image->width = kWidth;
+  image->height = kHeight;
+  image->depth = 32;
+  image->yuvFormat = AVIF_PIXEL_FORMAT_YUV444;
+
+  AvifRgbImage rgb(image.get(), 8, AVIF_RGB_FORMAT_RGBA);
+  EXPECT_EQ(avifImageRGBToYUV(image.get(), &rgb), AVIF_RESULT_REFORMAT_FAILED);
+
+  // Also ensure ignoreAlpha with a populated alphaPlane rejects depth=32.
+  std::vector<uint16_t> y_plane(kWidth * kHeight, 0);
+  image->alphaPlane = reinterpret_cast<uint8_t*>(y_plane.data());
+  image->alphaRowBytes = kWidth * sizeof(uint16_t);
+  rgb.ignoreAlpha = AVIF_TRUE;
+  EXPECT_EQ(avifImageRGBToYUV(image.get(), &rgb), AVIF_RESULT_REFORMAT_FAILED);
+  image->alphaPlane = nullptr;
+  image->alphaRowBytes = 0;
+  rgb.ignoreAlpha = AVIF_FALSE;
+
+  // Also ensure YUVToRGB rejects depth=32 even if a Y plane is populated.
+  image->yuvPlanes[AVIF_CHAN_Y] = reinterpret_cast<uint8_t*>(y_plane.data());
+  image->yuvRowBytes[AVIF_CHAN_Y] = kWidth * sizeof(uint16_t);
+  EXPECT_EQ(avifImageYUVToRGB(image.get(), &rgb), AVIF_RESULT_REFORMAT_FAILED);
+
+  // And rgb.depth=32 is rejected by both directions.
+  image->depth = 8;
+  rgb.depth = 32;
+  EXPECT_EQ(avifImageRGBToYUV(image.get(), &rgb), AVIF_RESULT_REFORMAT_FAILED);
+  EXPECT_EQ(avifImageYUVToRGB(image.get(), &rgb), AVIF_RESULT_REFORMAT_FAILED);
+}
+
 }  // namespace
 }  // namespace avif
 

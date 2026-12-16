@@ -166,15 +166,16 @@ impl Image {
         }
     }
 
+    // Checks integer sample depths representable in u8/u16 Pixels planes (intentionally
+    // excluding 32-bit satofloat, which is_supported_depth() accepts for pixi parsing).
     pub(crate) fn depth_valid(&self) -> bool {
-        Self::is_supported_depth(self.depth)
+        matches!(self.depth, 8 | 10 | 12 | 16)
     }
 
     pub fn max_channel(&self) -> u16 {
-        if !self.depth_valid() {
-            0
-        } else {
-            ((1i32 << self.depth) - 1) as u16
+        match self.depth {
+            8 | 10 | 12 | 16 => ((1u32 << self.depth) - 1) as u16,
+            _ => 0,
         }
     }
 
@@ -621,6 +622,9 @@ impl Image {
         category: Category,
         default_values: [u16; 4],
     ) -> AvifResult<()> {
+        if !self.depth_valid() {
+            return AvifError::unsupported_depth();
+        }
         for plane in category.planes() {
             self.allocate_plane_with_default_value(*plane, default_values[plane.as_usize()])?;
         }
@@ -681,6 +685,9 @@ impl Image {
     }
 
     pub(crate) fn convert_rgba16_to_yuva(&self, rgba: [u16; 4]) -> [u16; 4] {
+        if !self.depth_valid() {
+            return [0; 4];
+        }
         let r = rgba[0] as f32 / 65535.0;
         let g = rgba[1] as f32 / 65535.0;
         let b = rgba[2] as f32 / 65535.0;
@@ -688,7 +695,7 @@ impl Image {
         let y = coeffs[0] * r + coeffs[1] * g + coeffs[2] * b;
         let u = (b - y) / (2.0 * (1.0 - coeffs[2]));
         let v = (r - y) / (2.0 * (1.0 - coeffs[0]));
-        let uv_bias = (1 << (self.depth - 1)) as f32;
+        let uv_bias = (1u32 << (self.depth - 1)) as f32;
         let max_channel = self.max_channel_f();
         [
             (y * max_channel).clamp(0.0, max_channel) as u16,
@@ -884,5 +891,24 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn max_channel_and_allocate_planes_depth32() {
+        let mut img = Image {
+            width: 4,
+            height: 4,
+            yuv_format: PixelFormat::Yuv444,
+            ..Image::default()
+        };
+        for depth in [0, 9, 32, 255] {
+            img.depth = depth;
+            assert_eq!(img.max_channel(), 0);
+            assert_eq!(
+                img.allocate_planes(Category::Color),
+                Err(AvifError::UnsupportedDepth)
+            );
+            assert_eq!(img.convert_rgba16_to_yuva([0, 0, 0, 65535]), [0; 4]);
+        }
     }
 }

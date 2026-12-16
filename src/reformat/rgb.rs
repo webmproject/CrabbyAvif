@@ -468,7 +468,11 @@ impl Strip<'_> {
 
 impl Image {
     pub fn max_channel(&self) -> u16 {
-        ((1i32 << self.depth) - 1) as u16
+        if !self.depth_valid() {
+            0
+        } else {
+            ((1u32 << self.depth) - 1) as u16
+        }
     }
 
     pub(crate) fn max_channel_f(&self) -> f32 {
@@ -1184,5 +1188,22 @@ mod tests {
             image.shuffle_channels_to(format).unwrap().row(0).unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn max_channel_invalid_depth() {
+        for depth in [0, 9, 32, 255] {
+            let rgb = Image {
+                depth,
+                ..Default::default()
+            };
+            assert_eq!(rgb.max_channel(), 0);
+        }
+        let rgb565_bad_depth = Image {
+            format: Format::Rgb565,
+            depth: 10,
+            ..Default::default()
+        };
+        assert_eq!(rgb565_bad_depth.max_channel(), 0);
     }
 }
