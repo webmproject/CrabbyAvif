@@ -2504,10 +2504,11 @@ impl Decoder {
             }
         }
         // Item has multiple extents, merge them into a contiguous buffer.
-        if item.data_buffer.is_none() {
-            item.data_buffer = Some(create_vec_exact(item.size)?);
+        if item.idat.as_ref().is_none_or(|idat| idat.is_empty()) {
+            let io = self.io.as_ref().ok_or(AvifError::IoNotSet)?;
+            item.validate_size_hint(io)?;
         }
-        let data = item.data_buffer.unwrap_mut();
+        let data = item.data_buffer.get_or_insert_with(Vec::new);
         let mut bytes_to_skip = data.len(); // These extents were already merged.
         for extent in &item.extents {
             if bytes_to_skip != 0 {
@@ -2520,8 +2521,12 @@ impl Decoder {
                 let range = offset..end_offset;
                 data.try_extend_from_slice(idat.get(range).ok_or(AvifError::NoContent)?)?;
             } else {
-                let io = self.io.unwrap_mut();
-                data.try_extend_from_slice(io.read_exact(extent.offset, extent.size)?)?;
+                let io = self.io.as_mut().ok_or(AvifError::IoNotSet)?;
+                let bytes = io.read_exact(extent.offset, extent.size)?;
+                if data.len().checked_add(bytes.len()) == Some(item.size) {
+                    data.try_reserve_vec_exact(bytes.len())?;
+                }
+                data.try_extend_from_slice(bytes)?;
             }
             if max_num_bytes.is_some_and(|max_num_bytes| data.len() >= max_num_bytes) {
                 return Ok(()); // There are enough merged extents to satisfy max_num_bytes.

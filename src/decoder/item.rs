@@ -61,6 +61,25 @@ impl Item {
         })
     }
 
+    pub(crate) fn validate_size_hint(&self, io: &GenericIO) -> AvifResult<()> {
+        let size_hint = io.size_hint();
+        if size_hint == 0 {
+            return Ok(());
+        }
+        if u64_from_usize(self.size)? > size_hint {
+            return AvifError::truncated_data();
+        }
+        for extent in &self.extents {
+            if extent.offset > size_hint {
+                return AvifError::bmff_parse_failed("extent offset exceeded size_hint");
+            }
+            if u64_from_usize(extent.size)? > size_hint - extent.offset {
+                return AvifError::truncated_data();
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn stream<'a>(&'a mut self, io: &'a mut GenericIO) -> AvifResult<IStream<'a>> {
         if let Some(idat) = self.idat.as_ref().filter(|idat| !idat.is_empty()) {
             match self.extents.as_slice() {
@@ -80,20 +99,27 @@ impl Item {
 
         let io_data = match self.extents.as_slice() {
             [] => return AvifError::unknown_error("no extent"),
-            [extent] => io.read_exact(extent.offset, self.size)?,
+            [extent] => {
+                self.validate_size_hint(io)?;
+                io.read_exact(extent.offset, self.size)?
+            }
             _ => {
                 if self.data_buffer.is_none() {
+                    self.validate_size_hint(io)?;
                     // Decoder::prepare_sample() will merge the extents the same way but only for
                     // image items. It may be necessary here for Exif/XMP metadata for example.
-                    let mut data_buffer: Vec<u8> = create_vec_exact(self.size)?;
+                    let mut data_buffer = Vec::new();
                     assert_eq!(self.size, self.extents.iter().map(|e| e.size).sum());
                     for extent in &self.extents {
-                        data_buffer
-                            .try_extend_from_slice(io.read_exact(extent.offset, extent.size)?)?;
+                        let bytes = io.read_exact(extent.offset, extent.size)?;
+                        if data_buffer.len().checked_add(bytes.len()) == Some(self.size) {
+                            data_buffer.try_reserve_vec_exact(bytes.len())?;
+                        }
+                        data_buffer.try_extend_from_slice(bytes)?;
                     }
                     self.data_buffer = Some(data_buffer);
                 }
-                self.data_buffer.as_ref().unwrap().as_slice()
+                self.data_buffer.as_deref().unwrap_or_default()
             }
         };
         Ok(IStream::create(io_data))
@@ -1123,5 +1149,67 @@ mod tests {
         assert_eq!(items[&3].source_item_ids, vec![4]);
         assert!(items.contains_key(&4));
         Ok(())
+    }
+
+    #[test]
+    fn validate_size_hint_checks() {
+        struct HintIO(u64);
+        impl IO for HintIO {
+            fn read(&mut self, _offset: u64, _max_read_size: usize) -> AvifResult<&[u8]> {
+                Ok(&[])
+            }
+            fn size_hint(&self) -> u64 {
+                self.0
+            }
+            fn persistent(&self) -> bool {
+                false
+            }
+        }
+
+        let item = Item {
+            id: 1,
+            size: 2 * 1024 * 1024 * 1024,
+            extents: vec![Extent {
+                offset: 0,
+                size: 2 * 1024 * 1024 * 1024,
+            }],
+            ..Item::default()
+        };
+        let zero_hint: GenericIO = Box::new(HintIO(0));
+        assert_eq!(item.validate_size_hint(&zero_hint), Ok(()));
+
+        let small_hint: GenericIO = Box::new(HintIO(334));
+        assert_eq!(
+            item.validate_size_hint(&small_hint),
+            Err(AvifError::TruncatedData)
+        );
+
+        let bad_offset_item = Item {
+            id: 2,
+            size: 100,
+            extents: vec![Extent {
+                offset: 500,
+                size: 100,
+            }],
+            ..Item::default()
+        };
+        assert!(matches!(
+            bad_offset_item.validate_size_hint(&small_hint),
+            Err(AvifError::BmffParseFailed(_))
+        ));
+
+        let truncated_extent_item = Item {
+            id: 3,
+            size: 100,
+            extents: vec![Extent {
+                offset: 300,
+                size: 100,
+            }],
+            ..Item::default()
+        };
+        assert_eq!(
+            truncated_extent_item.validate_size_hint(&small_hint),
+            Err(AvifError::TruncatedData)
+        );
     }
 }

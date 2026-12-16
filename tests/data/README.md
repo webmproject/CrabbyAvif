@@ -399,3 +399,19 @@ let mut encoder = encoder::Encoder::create_with_settings(&settings)?;
 encoder.add_image_grid(1, 2, &[&cells[0], &cells[1]])?;
 std::fs::write("grid_1x2_alpha_before_color.avif", &encoder.finish()?).unwrap();
 ```
+
+## iloc_multi_extent_*.avif
+
+Minimal truncated AVIF files whose `iloc` boxes declare two large extents
+pointing at EOF so streaming reads with `size_hint() == 0` fail with
+`TruncatedData` without attempting multi-gigabyte upfront allocations
+(b/597755212):
+
+- `iloc_multi_extent_exif_2gb.avif`: Exif item with two 1 GiB extents.
+- `iloc_multi_extent_exif_1_5gb.avif`: Exif item with two 768 MiB extents.
+- `iloc_multi_extent_av01_2gb.avif`: Primary `av01` item without `colr` (two
+  1 GiB extents).
+- `iloc_multi_extent_av01_colr_2gb.avif`: Primary `av01` item with `colr` (two
+  1 GiB extents).
+- `iloc_multi_extent_grid_2gb.avif`: Primary `grid` item with `colr` (two
+  1 GiB extents).
