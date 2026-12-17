@@ -736,31 +736,48 @@ impl Av2CodecConfiguration {
         }
         let mut stream = IStream::create(data);
 
-        let (seq_profile, pixel_format, depth) = {
+        let (seq_profile, pixel_format, depth, first_obu_bytes) = {
             let num_bytes_in_obu = parse_av2_num_bytes_in_obu(&mut stream)?;
-            let mut stream = stream.sub_stream(&BoxSize::FixedSize(num_bytes_in_obu))?;
-            let (first_obu_type, _, _) = parse_av2_obu_header(&mut stream)?;
+            let obu_start = stream.offset;
+            let mut sub = stream.sub_stream(&BoxSize::FixedSize(num_bytes_in_obu))?;
+            let (first_obu_type, _, _) = parse_av2_obu_header(&mut sub)?;
             if first_obu_type != AV2_OBU_SEQUENCE_HEADER {
                 // https://aomediacodec.github.io/av2-isobmff/main#configobus
                 return AvifError::bmff_parse_failed(
                     "configOBUs shall contain a Sequence Header OBU as its first OBU",
                 );
             }
-            parse_av2_sequence_header_obu(&mut stream)?
+            let obu_end = checked_add!(obu_start, num_bytes_in_obu)?;
+            let first_obu_bytes = data
+                .get(obu_start..obu_end)
+                .ok_or_else(|| AvifError::BmffParseFailed("invalid OBU payload".into()))?;
+            let (seq_profile, pixel_format, depth) = parse_av2_sequence_header_obu(&mut sub)?;
+            (seq_profile, pixel_format, depth, first_obu_bytes)
         };
 
         let mut base_layer_ci = Av2ContentInterpretation::default();
         for _ in 1..config_obus_count {
             let num_bytes_in_obu = parse_av2_num_bytes_in_obu(&mut stream)?;
-            let mut stream = stream.sub_stream(&BoxSize::FixedSize(num_bytes_in_obu))?;
+            let obu_start = stream.offset;
+            let mut sub = stream.sub_stream(&BoxSize::FixedSize(num_bytes_in_obu))?;
             // https://av2.aomedia.org/v1.0.0/index.html#general_obu_syntax
-            let (obu_type, obu_mlayer_id, obu_xlayer_id) = parse_av2_obu_header(&mut stream)?;
+            let (obu_type, obu_mlayer_id, obu_xlayer_id) = parse_av2_obu_header(&mut sub)?;
             match obu_type {
                 AV2_OBU_SEQUENCE_HEADER => {
-                    // TODO(b/437292541): Reject, parse, or skip?
+                    // AV2 section 7.5 allows repeated byte-identical Sequence Header OBUs within a
+                    // coded video sequence.
+                    let obu_end = checked_add!(obu_start, num_bytes_in_obu)?;
+                    let obu_bytes = data
+                        .get(obu_start..obu_end)
+                        .ok_or_else(|| AvifError::BmffParseFailed("invalid OBU payload".into()))?;
+                    if obu_bytes != first_obu_bytes {
+                        return AvifError::bmff_parse_failed(
+                            "Conflicting repeated AV2 Sequence Header OBU",
+                        );
+                    }
                 }
                 AV2_OBU_CONTENT_INTERPRETATION => {
-                    let ci = parse_av2_content_interpretation_obu(&mut stream)?;
+                    let ci = parse_av2_content_interpretation_obu(&mut sub)?;
                     if obu_mlayer_id == 0 && obu_xlayer_id == 0 {
                         base_layer_ci = ci;
                     }
@@ -895,6 +912,27 @@ mod tests {
         }
 
         let valid_sh = make_sh_obu(0, 1, 0, 1)?; // Main_420_10_IP1, 4:2:0, 8-bit.
+
+        // Identical repeated Sequence Header OBU must be accepted.
+        let mut repeated_sh = valid_sh.clone();
+        repeated_sh.extend_from_slice(&valid_sh);
+        let parsed_rep = Av2CodecConfiguration::from_av2_config_obus(2, &repeated_sh)?;
+        assert_eq!(parsed_rep.seq_profile, 1);
+        assert_eq!(parsed_rep.pixel_format, PixelFormat::Yuv420);
+        assert_eq!(parsed_rep.depth, 8);
+
+        // Conflicting repeated Sequence Header OBU must be rejected.
+        let mut conflicting_sh = valid_sh.clone();
+        conflicting_sh.extend_from_slice(&make_sh_obu(0, 1, 0, 0)?); // 10-bit instead of 8-bit.
+        assert!(Av2CodecConfiguration::from_av2_config_obus(2, &conflicting_sh).is_err());
+
+        // Repeated Sequence Header OBU with identical payload but different OBU header
+        // (obu_tlayer_id = 1) must be rejected.
+        let mut diff_header_sh = valid_sh.clone();
+        let mut sh_tlayer1 = valid_sh.clone();
+        sh_tlayer1[1] |= 0x01; // Set obu_tlayer_id = 1 in first OBU header byte.
+        diff_header_sh.extend_from_slice(&sh_tlayer1);
+        assert!(Av2CodecConfiguration::from_av2_config_obus(2, &diff_header_sh).is_err());
 
         // Non-zero reserved1 in av2C must be rejected.
         let mut bad_reserved = vec![0x01, 0x00];
