@@ -577,7 +577,7 @@ pub(crate) fn has_transformative_properties(properties: &[ItemProperty]) -> bool
 // Accumulation of several sets of transformative properties applied one after the other to an
 // image (for example along a chain of 'iden' derived image items). It is represented as a crop
 // of the original image, followed by a counter-clockwise rotation of 90 * rotation degrees,
-// followed by a mirroring about a vertical axis if mirror is true.
+// followed by a mirroring about a horizontal axis (imir axis 0) if mirror is true.
 pub(crate) struct Transformation {
     width: u32,
     height: u32,
@@ -625,7 +625,7 @@ impl Transformation {
             let (mut x0, mut y0, mut x1, mut y1) =
                 (rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
             if self.mirror {
-                (x0, x1) = (w - x1, w - x0);
+                (y0, y1) = (h - y1, h - y0);
             }
             for _ in 0..self.rotation {
                 // A counter-clockwise rotation maps (x, y) in a h x w image to (y, h - x) in a
@@ -651,8 +651,8 @@ impl Transformation {
             };
         }
         if let Some(axis) = find_property!(properties, ImageMirror) {
-            // Mirroring about a horizontal axis is the same as rotating by 180 degrees then
-            // mirroring about a vertical axis.
+            // Mirroring about a vertical axis (axis 1) is the same as rotating by 180 degrees then
+            // mirroring about a horizontal axis (axis 0).
             if *axis == 1 {
                 self.rotation = (self.rotation + 2) % 4;
             }
@@ -1009,11 +1009,33 @@ mod tests {
         transformation
             .apply(&[ItemProperty::ImageMirror(1)])
             .unwrap();
-        // Top-left 10x20 corner of the vertically flipped image.
+        // Top-left 10x20 corner of the horizontally mirrored (left-to-right, imir axis 1) image,
+        // which is the top-right corner of the original image.
         transformation.apply(&[clap(10, 20, -45, -15)]).unwrap();
-        assert_eq!(transformation.crop, crop(0, 30, 10, 20));
+        assert_eq!(transformation.crop, crop(90, 0, 10, 20));
         assert_eq!(transformation.rotation, 2);
         assert!(transformation.mirror);
+    }
+
+    #[test]
+    fn transformation_clap_after_imir_axes() {
+        // ImageMirror(0) mirrors top-to-bottom (across a horizontal axis):
+        // top-left 10x20 corner comes from bottom-left (0, 30, 10, 20) of the original image.
+        let mut t0 = Transformation::create(100, 50);
+        t0.apply(&[ItemProperty::ImageMirror(0)]).unwrap();
+        t0.apply(&[clap(10, 20, -45, -15)]).unwrap();
+        assert_eq!(t0.crop, crop(0, 30, 10, 20));
+        assert_eq!(t0.rotation, 0);
+        assert!(t0.mirror);
+
+        // ImageMirror(1) mirrors left-to-right (across a vertical axis):
+        // top-left 10x20 corner comes from top-right (90, 0, 10, 20) of the original image.
+        let mut t1 = Transformation::create(100, 50);
+        t1.apply(&[ItemProperty::ImageMirror(1)]).unwrap();
+        t1.apply(&[clap(10, 20, -45, -15)]).unwrap();
+        assert_eq!(t1.crop, crop(90, 0, 10, 20));
+        assert_eq!(t1.rotation, 2);
+        assert!(t1.mirror);
     }
 
     #[test]
