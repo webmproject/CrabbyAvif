@@ -53,6 +53,7 @@ fn aom_format(image: &Image, category: Category) -> AvifResult<aom_img_fmt_t> {
     Ok(if image.depth > 8 { format | AOM_IMG_FMT_HIGHBITDEPTH } else { format })
 }
 
+#[must_use]
 fn aom_bps(format: aom_img_fmt_t) -> i32 {
     match format {
         aom_img_fmt_AOM_IMG_FMT_I420 => 12,
@@ -155,6 +156,7 @@ fn aom_quality_to_quantizer(quality: i32, is_tune_iq: bool) -> AvifResult<i32> {
     }
 }
 
+#[must_use]
 fn aom_min_max_quantizers(quantizer: i32) -> (u32, u32) {
     if quantizer == 0 {
         (0, 0)
@@ -712,9 +714,8 @@ impl Aom {
             let encoder_ptr: *mut aom_codec_ctx_t = &mut encoder;
             // SAFETY: `encoder` was initialized by a successful `aom_codec_enc_init_ver` call, and
             // `self.encoder.take()` ensures `aom_codec_destroy` is called at most once.
-            unsafe {
-                aom_codec_destroy(encoder_ptr);
-            }
+            let err = unsafe { aom_codec_destroy(encoder_ptr) };
+            debug_assert_eq!(err, aom_codec_err_t_AOM_CODEC_OK);
         }
     }
 
@@ -770,6 +771,7 @@ impl Aom {
         format!("aom: {version}")
     }
 
+    #[must_use]
     fn codec_error_string(ctx: &aom_codec_ctx_t) -> String {
         let ctx_ptr: *const aom_codec_ctx_t = ctx;
         // SAFETY: `ctx_ptr` points to a zero-initialized or libaom-initialized `aom_codec_ctx_t`;

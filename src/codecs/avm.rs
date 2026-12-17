@@ -190,10 +190,12 @@ fn avm_scaling_mode(scaling_mode: &ScalingMode) -> AvifResult<avm_scaling_mode_t
     })
 }
 
+#[must_use]
 fn avm_quality_to_quantizer(quality: i32) -> i32 {
     ((100 - quality) * 63 + 50) / 100
 }
 
+#[must_use]
 fn avm_min_max_quantizers(quantizer: i32) -> (i32, i32) {
     if quantizer == 0 {
         (0, 0)
@@ -1272,9 +1274,8 @@ impl Avm {
             // SAFETY: `ctx` was initialized by a successful `avm_codec_enc_init_ver` or
             // `avm_codec_dec_init_ver` call, and `self.context.take()` ensures `avm_codec_destroy`
             // is called at most once. `self.decoder_iter` is cleared first.
-            unsafe {
-                avm_codec_destroy(ctx_ptr);
-            }
+            let err = unsafe { avm_codec_destroy(ctx_ptr) };
+            debug_assert_eq!(err, avm_codec_err_t_AVM_CODEC_OK);
         }
         self.retained_option_values.clear();
     }
