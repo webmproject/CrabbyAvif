@@ -261,7 +261,7 @@ impl avifImage {
             yuv_range,
             chroma_sample_position: self.yuvChromaSamplePosition.into(),
             alpha_present: !self.alphaPlane.is_null(),
-            alpha_premultiplied: self.alphaPremultiplied == AVIF_TRUE,
+            alpha_premultiplied: self.alphaPremultiplied != AVIF_FALSE,
             planes: [
                 Pixels::from_raw_pointer(
                     self.yuvPlanes[0],
@@ -438,8 +438,8 @@ impl avifImage {
     pub(crate) fn free_planes(&mut self, planes: avifPlanesFlags) {
         if (planes & (avifPlanesFlag::AvifPlanesYuv as u32)) != 0 {
             for plane in 0usize..AVIF_PLANE_COUNT_YUV {
-                if self.imageOwnsYUVPlanes == AVIF_TRUE && !self.yuvPlanes[plane].is_null() {
-                    // SAFETY: When `imageOwnsYUVPlanes == AVIF_TRUE`, each non-null
+                if self.imageOwnsYUVPlanes != AVIF_FALSE && !self.yuvPlanes[plane].is_null() {
+                    // SAFETY: When `imageOwnsYUVPlanes != AVIF_FALSE`, each non-null
                     // `yuvPlanes[plane]` was allocated via `crabby_avifAlloc` and is owned by
                     // `self`, and we immediately clear the pointer below to prevent double-free.
                     unsafe {
@@ -452,8 +452,8 @@ impl avifImage {
             self.imageOwnsYUVPlanes = AVIF_FALSE;
         }
         if (planes & (avifPlanesFlag::AvifPlanesA as u32)) != 0 {
-            if self.imageOwnsAlphaPlane == AVIF_TRUE && !self.alphaPlane.is_null() {
-                // SAFETY: When `imageOwnsAlphaPlane == AVIF_TRUE`, a non-null `alphaPlane` was
+            if self.imageOwnsAlphaPlane != AVIF_FALSE && !self.alphaPlane.is_null() {
+                // SAFETY: When `imageOwnsAlphaPlane != AVIF_FALSE`, a non-null `alphaPlane` was
                 // allocated via `crabby_avifAlloc` and is owned by `self`, and we immediately
                 // clear the pointer below to prevent double-free.
                 unsafe {
@@ -780,10 +780,10 @@ pub(crate) fn avif_image_allocate_planes_helper(
             .ok_or(AvifError::InvalidArgument)?;
         let any_null = active_planes.iter().any(|ptr| ptr.is_null());
         // Check all slots (including inactive ones) because `free_planes` frees every non-null
-        // `yuvPlanes` entry when `imageOwnsYUVPlanes == AVIF_TRUE`.
+        // `yuvPlanes` entry when `imageOwnsYUVPlanes != AVIF_FALSE`.
         let any_non_null = image.yuvPlanes.iter().any(|ptr| !ptr.is_null());
         // Cannot mix borrowed and newly allocated YUV planes under a single ownership flag.
-        if any_null && any_non_null && image.imageOwnsYUVPlanes != AVIF_TRUE {
+        if any_null && any_non_null && image.imageOwnsYUVPlanes == AVIF_FALSE {
             return AvifError::invalid_argument();
         }
         if any_null {

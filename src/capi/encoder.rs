@@ -112,7 +112,7 @@ impl From<&avifEncoder> for MutableSettings {
             } else {
                 encoder.qualityGainMap
             } as f32,
-            tiling_mode: if encoder.autoTiling == AVIF_TRUE {
+            tiling_mode: if encoder.autoTiling != AVIF_FALSE {
                 TilingMode::Auto
             } else {
                 TilingMode::Manual(encoder.tileRowsLog2, encoder.tileColsLog2)
@@ -581,5 +581,18 @@ mod tests {
                 assert!((0..=100).contains(&quality));
             }
         }
+    }
+
+    #[test]
+    fn non_one_truthy_auto_tiling() {
+        let encoder = super::avifEncoder {
+            autoTiling: 2,
+            ..Default::default()
+        };
+        let settings: crate::encoder::Settings = (&encoder).try_into().unwrap();
+        assert!(matches!(
+            settings.mutable.tiling_mode,
+            crate::encoder::TilingMode::Auto
+        ));
     }
 }

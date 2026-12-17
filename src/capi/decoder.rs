@@ -255,10 +255,10 @@ impl TryFrom<&avifDecoder> for Settings {
         Ok(Self {
             source: decoder.requestedSource.try_into()?,
             strictness,
-            allow_progressive: decoder.allowProgressive == AVIF_TRUE,
-            allow_incremental: decoder.allowIncremental == AVIF_TRUE,
-            ignore_exif: decoder.ignoreExif == AVIF_TRUE,
-            ignore_xmp: decoder.ignoreXMP == AVIF_TRUE,
+            allow_progressive: decoder.allowProgressive != AVIF_FALSE,
+            allow_incremental: decoder.allowIncremental != AVIF_FALSE,
+            ignore_exif: decoder.ignoreExif != AVIF_FALSE,
+            ignore_xmp: decoder.ignoreXMP != AVIF_FALSE,
             image_content_to_decode: image_content_to_decode_flags,
             codec_choice: match avifCodecChoice::try_from(decoder.codecChoice)? {
                 avifCodecChoice::Auto => CodecChoice::Auto,
@@ -279,7 +279,7 @@ impl TryFrom<&avifDecoder> for Settings {
             android_mediacodec_output_color_format: decoder
                 .androidMediaCodecOutputColorFormat
                 .into(),
-            allow_sample_transform: decoder.allowSampleTransform == AVIF_TRUE,
+            allow_sample_transform: decoder.allowSampleTransform != AVIF_FALSE,
         })
     }
 }
@@ -850,5 +850,21 @@ mod tests {
             CodecChoice::Auto
         };
         assert!(matches!(settings, Ok(settings) if settings.codec_choice == expected));
+    }
+
+    #[test]
+    fn non_one_truthy_avif_bool() {
+        let mut decoder = avifDecoder::default();
+        decoder.allowProgressive = 2;
+        decoder.allowIncremental = -1;
+        decoder.ignoreExif = 2;
+        decoder.ignoreXMP = 42;
+        decoder.allowSampleTransform = 2;
+        let settings: decoder::Settings = (&decoder).try_into().unwrap();
+        assert!(settings.allow_progressive);
+        assert!(settings.allow_incremental);
+        assert!(settings.ignore_exif);
+        assert!(settings.ignore_xmp);
+        assert!(settings.allow_sample_transform);
     }
 }

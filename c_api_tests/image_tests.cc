@@ -1074,6 +1074,65 @@ TEST(ImageTest, InvalidEnumValues) {
             AVIF_RESULT_INVALID_ARGUMENT);
 }
 
+TEST(ImageTest, AvifBoolNonOneTruthy) {
+  {
+    ImagePtr image(avifImageCreate(4, 4, 8, AVIF_PIXEL_FORMAT_YUV420));
+    ASSERT_NE(image, nullptr);
+    ASSERT_EQ(avifImageAllocatePlanes(image.get(), AVIF_PLANES_ALL),
+              AVIF_RESULT_OK);
+    // Non-1 truthy avifBool values must be treated as true when freeing owned
+    // planes on destroy/free. Under ASan/LSan this detects leaked buffers.
+    image->imageOwnsYUVPlanes = 2;
+    image->imageOwnsAlphaPlane = 2;
+  }
+
+  {
+    // Pre-existing Y plane owned with non-1 truthy imageOwnsYUVPlanes must
+    // allow allocating remaining U/V planes cleanly instead of rejecting mixed
+    // planes.
+    ImagePtr partial(avifImageCreate(4, 4, 8, AVIF_PIXEL_FORMAT_YUV420));
+    ASSERT_NE(partial, nullptr);
+    partial->yuvPlanes[AVIF_CHAN_Y] = static_cast<uint8_t*>(avifAlloc(4 * 4));
+    ASSERT_NE(partial->yuvPlanes[AVIF_CHAN_Y], nullptr);
+    partial->yuvRowBytes[AVIF_CHAN_Y] = 4;
+    partial->imageOwnsYUVPlanes = 2;
+    EXPECT_EQ(avifImageAllocatePlanes(partial.get(), AVIF_PLANES_YUV),
+              AVIF_RESULT_OK);
+    EXPECT_NE(partial->yuvPlanes[AVIF_CHAN_U], nullptr);
+    EXPECT_NE(partial->yuvPlanes[AVIF_CHAN_V], nullptr);
+    partial->imageOwnsYUVPlanes = 2;
+  }
+
+  {
+    // Non-1 truthy alphaPremultiplied must trigger unpremultiplication when
+    // converting to unpremultiplied RGB.
+    ImagePtr image(avifImageCreate(2, 2, 8, AVIF_PIXEL_FORMAT_YUV444));
+    ASSERT_NE(image, nullptr);
+    image->yuvRange = AVIF_RANGE_FULL;
+    image->matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_BT601;
+    image->alphaPremultiplied = 2;
+    ASSERT_EQ(avifImageAllocatePlanes(image.get(), AVIF_PLANES_ALL),
+              AVIF_RESULT_OK);
+    for (uint32_t y = 0; y < image->height; ++y) {
+      std::memset(
+          image->yuvPlanes[AVIF_CHAN_Y] + y * image->yuvRowBytes[AVIF_CHAN_Y],
+          128, image->width);
+      std::memset(
+          image->yuvPlanes[AVIF_CHAN_U] + y * image->yuvRowBytes[AVIF_CHAN_U],
+          128, image->width);
+      std::memset(
+          image->yuvPlanes[AVIF_CHAN_V] + y * image->yuvRowBytes[AVIF_CHAN_V],
+          128, image->width);
+      std::memset(image->alphaPlane + y * image->alphaRowBytes, 128,
+                  image->width);
+    }
+    AvifRgbImage rgb(image.get(), 8, AVIF_RGB_FORMAT_RGBA);
+    rgb.alphaPremultiplied = AVIF_FALSE;
+    ASSERT_EQ(avifImageYUVToRGB(image.get(), &rgb), AVIF_RESULT_OK);
+    EXPECT_GT(rgb.pixels[0], 240);
+  }
+}
+
 }  // namespace
 }  // namespace avif
 
