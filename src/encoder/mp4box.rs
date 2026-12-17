@@ -593,7 +593,16 @@ impl Encoder {
             stream.write_u32(0)?;
         }
         // unsigned int(32) next_track_ID;
-        stream.write_u32(u32_from_usize(self.items.len())?)?;
+        // Section 8.2.2.3 of ISO/IEC 14496-12: non-zero and strictly larger than the largest
+        // track_ID in use.
+        let max_track_id = self
+            .items
+            .iter()
+            .filter(|item| !item.samples.is_empty())
+            .map(|item| u32::from(item.id))
+            .max()
+            .unwrap_or(0);
+        stream.write_u32(checked_add!(max_track_id, 1)?)?;
         stream.finish_box()
     }
 
@@ -1231,6 +1240,33 @@ mod tests {
         ) -> AvifResult<CodecConfiguration> {
             Ok(CodecConfiguration::Av1(Av1CodecConfiguration::default()))
         }
+    }
+
+    #[test]
+    fn write_mvhd_next_track_id_exceeds_max_track_id() -> AvifResult<()> {
+        let cases: &[(&[(u16, bool)], u32)] = &[
+            (&[], 1),
+            (&[(1, true)], 2),
+            (&[(1, true), (2, true)], 3),
+            (&[(1, true), (2, false)], 2),
+            (&[(1, false), (5, true)], 6),
+        ];
+        for (items, expected_next_track_id) in cases {
+            let mut encoder = Encoder::default();
+            for &(id, has_samples) in *items {
+                encoder.items.push(Item {
+                    id,
+                    samples: if has_samples { vec![Sample::default()] } else { Vec::new() },
+                    ..Default::default()
+                });
+            }
+            let mut stream = OStream::default();
+            encoder.write_mvhd(&mut stream, 10, 0, 0)?;
+            assert_eq!(stream.data.len(), 120);
+            let next_track_id = u32::from_be_bytes(stream.data[116..120].try_into().unwrap());
+            assert_eq!(next_track_id, *expected_next_track_id, "items={items:?}");
+        }
+        Ok(())
     }
 
     #[test]
