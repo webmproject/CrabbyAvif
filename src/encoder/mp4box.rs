@@ -821,13 +821,13 @@ impl Encoder {
         stream.finish_box()
     }
 
-    fn convert_unix_epoch_to_iso_bmff_epoch(value: u64) -> u64 {
+    fn convert_unix_epoch_to_iso_bmff_epoch(value: u64) -> AvifResult<u64> {
         // Unix epoch is seconds since midnight, Jan. 1, 1970 UTC.
         // ISO BMFF epoch is seconds since midnight, Jan. 1 1904 UTC.
         // There were 17 leap years in between 1904 (inclusive) and 1970 (exclusive). So the
         // conversion formula would be:
         const EPOCH_OFFSET: u64 = ((1970 - 1904) * 365 + 17) * 24 * 60 * 60; // 2082844800
-        checked_add!(value, EPOCH_OFFSET).unwrap_or(0)
+        checked_add!(value, EPOCH_OFFSET)
     }
 
     pub(crate) fn write_moov(
@@ -844,15 +844,18 @@ impl Encoder {
             .iter()
             .try_fold(0u64, |acc, &x| acc.checked_add(x))
             .ok_or(AvifError::UnknownError("".into()))?;
+        let now = if creation_time.is_none() || modification_time.is_none() {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| AvifError::UnknownError("system clock before Unix epoch".into()))?
+                .as_secs()
+        } else {
+            0
+        };
         let creation_time =
-            Self::convert_unix_epoch_to_iso_bmff_epoch(creation_time.unwrap_or_else(|| {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs()
-            }));
+            Self::convert_unix_epoch_to_iso_bmff_epoch(creation_time.unwrap_or(now))?;
         let modification_time =
-            Self::convert_unix_epoch_to_iso_bmff_epoch(modification_time.unwrap_or(creation_time));
+            Self::convert_unix_epoch_to_iso_bmff_epoch(modification_time.unwrap_or(now))?;
         let total_duration_in_timescales = if self.settings.repetition_count.is_infinite() {
             u64::MAX
         } else {
@@ -1584,5 +1587,54 @@ mod tests {
         }
         let mut stream = OStream::default();
         encoder.write_iprp(&mut stream)
+    }
+
+    #[test]
+    fn write_moov_timestamps_convert_epoch_once() -> AvifResult<()> {
+        const EPOCH_OFFSET: u64 = 2_082_844_800;
+        let read_mvhd_times = |creation: Option<u64>, modification: Option<u64>| {
+            let mut encoder = Encoder {
+                duration_in_timescales: vec![1, 1],
+                ..Default::default()
+            };
+            let mut stream = OStream::default();
+            encoder.write_moov(&mut stream, creation, modification)?;
+            // moov header (8) + mvhd full-box header (12).
+            let c = u64::from_be_bytes(stream.data[20..28].try_into().unwrap());
+            let m = u64::from_be_bytes(stream.data[28..36].try_into().unwrap());
+            Ok::<_, AvifError>((c, m))
+        };
+
+        assert_eq!(
+            read_mvhd_times(Some(100), Some(200))?,
+            (100 + EPOCH_OFFSET, 200 + EPOCH_OFFSET)
+        );
+
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + EPOCH_OFFSET;
+        let (c, m) = read_mvhd_times(None, None)?;
+        let (c_only, m_default) = read_mvhd_times(Some(100), None)?;
+        let after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + EPOCH_OFFSET;
+        assert_eq!(c, m);
+        assert!(
+            (before..=after).contains(&c),
+            "c={c} not in {before}..={after}"
+        );
+        assert_eq!(c_only, 100 + EPOCH_OFFSET);
+        assert!(
+            (before..=after).contains(&m_default),
+            "m_default={m_default} not in {before}..={after}"
+        );
+
+        assert!(read_mvhd_times(Some(u64::MAX), Some(0)).is_err());
+        assert!(read_mvhd_times(Some(0), Some(u64::MAX)).is_err());
+        Ok(())
     }
 }
