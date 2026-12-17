@@ -2317,34 +2317,35 @@ impl Decoder {
         Ok(())
     }
 
-    fn read_and_parse_item(&mut self, item_id: u32, decoding_item: DecodingItem) -> AvifResult<()> {
+    fn read_and_parse_item(
+        &mut self,
+        mut item_id: u32,
+        decoding_item: DecodingItem,
+    ) -> AvifResult<()> {
         if item_id == 0 {
             return Ok(());
         }
-        self.populate_source_item_ids(item_id)?;
-        self.items.get_mut(&item_id).unwrap().read_and_parse(
-            self.io.unwrap_mut(),
-            &mut self.tile_info[decoding_item.usize()],
-            self.settings.image_size_limit,
-            self.settings.image_dimension_limit,
-        )?;
-        self.validate_source_items(item_id, &self.tile_info[decoding_item.usize()])?;
-        let mut item = self.items.get(&item_id).unwrap();
-        let mut parsed_item_ids = try_vec_exact![item_id]?;
+        let mut parsed_item_ids = Vec::new();
         loop {
+            self.populate_source_item_ids(item_id)?;
+            self.items.get_mut(&item_id).unwrap().read_and_parse(
+                self.io.unwrap_mut(),
+                &mut self.tile_info[decoding_item.usize()],
+                self.settings.image_size_limit,
+                self.settings.image_dimension_limit,
+            )?;
+            self.validate_source_items(item_id, &self.tile_info[decoding_item.usize()])?;
+            let item = self.items.get(&item_id).unwrap();
             if !item.is_identity_item() {
                 break;
             }
-            let sub_item_id = *item.source_item_ids.first().ok_or_else(|| {
+            parsed_item_ids.try_push(item_id)?;
+            item_id = *item.source_item_ids.first().ok_or_else(|| {
                 AvifError::InvalidImageGrid("missing identity source item".into())
             })?;
-            if parsed_item_ids.contains(&sub_item_id) {
+            if parsed_item_ids.contains(&item_id) {
                 return AvifError::invalid_image_grid("found a cycle in identity derived items");
             }
-            self.populate_source_item_ids(sub_item_id)?;
-            self.validate_source_items(sub_item_id, &self.tile_info[decoding_item.usize()])?;
-            parsed_item_ids.try_push(sub_item_id)?;
-            item = self.items.get(&sub_item_id).unwrap();
         }
         Ok(())
     }
@@ -5412,6 +5413,61 @@ mod tests {
                 &mut compression_format,
             ),
             Err(AvifError::NotImplemented)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_and_parse_item_identity_to_grid() -> AvifResult<()> {
+        let mut decoder = Decoder::default();
+        decoder.set_io_vec(Vec::new());
+        for tile_id in [1u32, 2u32] {
+            decoder.items.insert(
+                tile_id,
+                Item {
+                    id: tile_id,
+                    item_type: b"av01".into(),
+                    size: 16,
+                    properties: vec![ItemProperty::CodecConfiguration(CodecConfiguration::Av1(
+                        Av1CodecConfiguration::default(),
+                    ))],
+                    ..Item::default()
+                },
+            );
+        }
+        // Grid item 3: 1 row x 2 columns, 64x32 output dimensions.
+        decoder.items.insert(
+            3,
+            Item {
+                id: 3,
+                item_type: b"grid".into(),
+                size: 8,
+                extents: vec![Extent { offset: 0, size: 8 }],
+                idat: Some(std::sync::Arc::new(vec![0, 0, 0, 1, 0, 64, 0, 32])),
+                source_item_ids: vec![1, 2],
+                ..Item::default()
+            },
+        );
+        // Identity item 4 pointing to grid item 3.
+        decoder.items.insert(
+            4,
+            Item {
+                id: 4,
+                item_type: b"iden".into(),
+                source_item_ids: vec![3],
+                ..Item::default()
+            },
+        );
+
+        decoder.read_and_parse_item(4, DecodingItem::COLOR)?;
+        assert_eq!(
+            decoder.tile_info[DecodingItem::COLOR.usize()].grid,
+            Grid {
+                rows: 1,
+                columns: 2,
+                width: 64,
+                height: 32,
+            }
         );
         Ok(())
     }
