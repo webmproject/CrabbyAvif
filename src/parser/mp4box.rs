@@ -1476,7 +1476,10 @@ fn parse_ipco(stream: &mut IStream, is_track: bool) -> AvifResult<Vec<ItemProper
     Ok(properties)
 }
 
-fn parse_ipma(stream: &mut IStream, ipma: &mut Vec<ItemPropertyAssociation>) -> AvifResult<()> {
+fn parse_ipma(
+    stream: &mut IStream,
+    ipma: &mut Vec<ItemPropertyAssociation>,
+) -> AvifResult<(u8, u32)> {
     // Section 8.11.14.2 of ISO/IEC 14496-12.
     let (version, flags) = stream.read_version_and_flags()?;
     // unsigned int(32) entry_count;
@@ -1541,7 +1544,7 @@ fn parse_ipma(stream: &mut IStream, ipma: &mut Vec<ItemPropertyAssociation>) -> 
         previous_item_id = Some(entry.item_id);
         ipma.try_push(entry)?;
     }
-    Ok(())
+    Ok((version, flags))
 }
 
 fn parse_iprp(stream: &mut IStream) -> AvifResult<ItemPropertyBox> {
@@ -1557,13 +1560,31 @@ fn parse_iprp(stream: &mut IStream) -> AvifResult<ItemPropertyBox> {
         iprp.properties = parse_ipco(&mut sub_stream, /*is_track=*/ false)?;
     }
     // Parse ipma boxes.
+    // Section 8.11.14.1 of ISO/IEC 14496-12 allows at most one ipma box per (version, flags) pair.
+    // Only version in {0, 1} and flags in {0, 1} are defined, so at most 4 unique pairs are
+    // supported.
+    let mut seen_version_and_flags: [Option<(u8, u32)>; 4] = [None; 4];
     while stream.has_bytes_left()? {
         let header = parse_header(stream, /*top_level=*/ false)?;
         if header.box_type != b"ipma" {
             return AvifError::bmff_parse_failed("Found non ipma box in iprp");
         }
         let mut sub_stream = stream.sub_stream(&header.size)?;
-        parse_ipma(&mut sub_stream, &mut iprp.associations)?;
+        let version_and_flags = parse_ipma(&mut sub_stream, &mut iprp.associations)?;
+        if seen_version_and_flags.contains(&Some(version_and_flags)) {
+            return AvifError::bmff_parse_failed(
+                "Multiple ipma boxes with the same version and flags",
+            );
+        }
+        let Some(slot) = seen_version_and_flags
+            .iter_mut()
+            .find(|slot| slot.is_none())
+        else {
+            return AvifError::bmff_parse_failed(
+                "Exceeded maximum count of unique ipma version and flags pairs",
+            );
+        };
+        *slot = Some(version_and_flags);
     }
     Ok(iprp)
 }
@@ -2804,6 +2825,37 @@ mod tests {
             );
             assert_eq!(ipma.capacity(), 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_iprp_rejects_duplicate_ipma_version_and_flags() -> AvifResult<()> {
+        let empty_entries = [0u8; 4]; // entry_count = 0
+        let mut valid = make_box(b"ipco", &[]);
+        for (version, flags) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            valid.extend_from_slice(&make_full_box(b"ipma", version, flags, &empty_entries));
+        }
+        assert!(mp4box::parse_iprp(&mut IStream::create(&valid)).is_ok());
+
+        for (version, flags) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let mut dup = make_box(b"ipco", &[]);
+            dup.extend_from_slice(&make_full_box(b"ipma", version, flags, &empty_entries));
+            dup.extend_from_slice(&make_full_box(b"ipma", version, flags, &empty_entries));
+            assert!(
+                matches!(
+                    mp4box::parse_iprp(&mut IStream::create(&dup)),
+                    Err(AvifError::BmffParseFailed(_))
+                ),
+                "version={version} flags={flags}"
+            );
+        }
+
+        let mut too_many = valid;
+        too_many.extend_from_slice(&make_full_box(b"ipma", 0, 2, &empty_entries));
+        assert!(matches!(
+            mp4box::parse_iprp(&mut IStream::create(&too_many)),
+            Err(AvifError::BmffParseFailed(_))
+        ));
         Ok(())
     }
 

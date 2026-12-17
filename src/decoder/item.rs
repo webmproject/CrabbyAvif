@@ -852,11 +852,11 @@ pub(crate) fn construct_items(
     }
     let mut ipma_seen: HashSet<u32> = HashSet::with_hasher(NonRandomHasherState);
     for association in &meta.iprp.associations {
-        if association.associations.is_empty() {
-            continue;
-        }
         if !ipma_seen.insert(association.item_id) {
             return AvifError::bmff_parse_failed("item has duplicate ipma entry");
+        }
+        if association.associations.is_empty() {
+            continue;
         }
 
         let item = get_or_insert_item(association.item_id, &mut items);
@@ -1163,6 +1163,28 @@ mod tests {
             construct_items(&meta, true, true),
             Err(AvifError::BmffParseFailed(_))
         ));
+
+        // Duplicate item_IDs are also rejected when one or both association lists are empty.
+        for (first, second) in [
+            (vec![], vec![(1, true)]),
+            (vec![(1, true)], vec![]),
+            (vec![], vec![]),
+        ] {
+            meta.iprp.associations = vec![
+                ItemPropertyAssociation {
+                    item_id: 1,
+                    associations: first,
+                },
+                ItemPropertyAssociation {
+                    item_id: 1,
+                    associations: second,
+                },
+            ];
+            assert!(matches!(
+                construct_items(&meta, true, true),
+                Err(AvifError::BmffParseFailed(_))
+            ));
+        }
     }
 
     #[test]
