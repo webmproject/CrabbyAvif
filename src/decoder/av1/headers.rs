@@ -711,6 +711,11 @@ impl FrameHeader {
                 widest_tile_sb = widest_tile_sb.max(size_sb);
                 start += size_sb;
             }
+            if start < sb_cols {
+                return Err(Error::Invalid(
+                    "non-uniform tile columns exceed MAX_TILE_COLS without covering frame",
+                ));
+            }
             ti.mi_col_starts.push(mi_cols as usize);
             ti.cols = ti.mi_col_starts.len() - 1;
             ti.cols_log2 = tile_log2(1, ti.cols as u32);
@@ -726,6 +731,11 @@ impl FrameHeader {
                 let max_height = (sb_rows - start).min(max_tile_height_sb);
                 let size_sb = r.ns(max_height)? + 1;
                 start += size_sb;
+            }
+            if start < sb_rows {
+                return Err(Error::Invalid(
+                    "non-uniform tile rows exceed MAX_TILE_ROWS without covering frame",
+                ));
             }
             ti.mi_row_starts.push(mi_rows as usize);
             ti.rows = ti.mi_row_starts.len() - 1;
@@ -1052,5 +1062,85 @@ impl FrameHeader {
     pub fn sb_rows(&self, sb128: bool) -> usize {
         let s = if sb128 { 32 } else { 16 };
         self.mi_rows.div_ceil(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_frame_header(sb_cols: usize, sb_rows: usize) -> (SequenceHeader, FrameHeader) {
+        let seq = SequenceHeader {
+            use_128x128_superblock: true,
+            ..Default::default()
+        };
+        let fh = FrameHeader {
+            frame_type: FrameType::Key,
+            show_frame: true,
+            showable_frame: false,
+            error_resilient_mode: true,
+            disable_cdf_update: false,
+            allow_screen_content_tools: false,
+            force_integer_mv: true,
+            frame_width: sb_cols * 128,
+            frame_height: sb_rows * 128,
+            upscaled_width: sb_cols * 128,
+            render_width: sb_cols * 128,
+            render_height: sb_rows * 128,
+            use_superres: false,
+            superres_denom: SUPERRES_NUM,
+            mi_cols: sb_cols * 32,
+            mi_rows: sb_rows * 32,
+            allow_intrabc: false,
+            tile_info: TileInfo::default(),
+            quant: QuantParams::default(),
+            seg: SegmentationParams::default(),
+            delta_q_present: false,
+            delta_q_res: 0,
+            delta_lf_present: false,
+            delta_lf_res: 0,
+            delta_lf_multi: false,
+            coded_lossless: false,
+            all_lossless: false,
+            lossless_array: [false; MAX_SEGMENTS],
+            seg_qindex_nz: [false; MAX_SEGMENTS],
+            seg_qm_level: [[0; MAX_SEGMENTS]; 3],
+            lf: LoopFilterParams::default(),
+            cdef: CdefParams::default(),
+            lr: LrParams::default(),
+            tx_mode: TxMode::Only4x4,
+            reduced_tx_set: false,
+            film_grain: FilmGrainParams::default(),
+        };
+        (seq, fh)
+    }
+
+    #[test]
+    fn non_uniform_tile_exceeding_max_cols_or_rows() {
+        let zeros = [0u8; 256];
+
+        let (seq, mut fh) = test_frame_header(96, 1);
+        let mut r = BitReader::new(&zeros);
+        assert!(matches!(
+            fh.parse_tile_info(&mut r, &seq),
+            Err(Error::Invalid(_))
+        ));
+
+        let (seq, mut fh) = test_frame_header(1, 96);
+        let mut r = BitReader::new(&zeros);
+        assert!(matches!(
+            fh.parse_tile_info(&mut r, &seq),
+            Err(Error::Invalid(_))
+        ));
+
+        let (seq, mut fh) = test_frame_header(64, 1);
+        let mut r = BitReader::new(&zeros);
+        fh.parse_tile_info(&mut r, &seq).unwrap();
+        assert_eq!(fh.tile_info.cols, MAX_TILE_COLS);
+
+        let (seq, mut fh) = test_frame_header(1, 64);
+        let mut r = BitReader::new(&zeros);
+        fh.parse_tile_info(&mut r, &seq).unwrap();
+        assert_eq!(fh.tile_info.rows, MAX_TILE_ROWS);
     }
 }
