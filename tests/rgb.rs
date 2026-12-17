@@ -1275,3 +1275,78 @@ fn yuv400_limited_range_clamping(yuv_depth: u8, rgb_depth: u8) -> AvifResult<()>
     }
     Ok(())
 }
+
+#[cfg(not(feature = "android_mediacodec"))]
+#[test_matrix(
+    [8, 10, 12],
+    [rgb::Format::Gray, rgb::Format::GrayA, rgb::Format::AGray]
+)]
+fn identity_gray_round_trip(depth: u8, format: rgb::Format) -> AvifResult<()> {
+    let mut src = rgb::Image {
+        width: 3,
+        height: 1,
+        depth,
+        format,
+        ..Default::default()
+    };
+    src.allocate()?;
+    let max = src.max_channel();
+    let mid = max / 2;
+    let fill_gray = |row_vals: &mut [u16], idx: usize, g: u16| match format {
+        rgb::Format::Gray => row_vals[idx] = g,
+        rgb::Format::GrayA => {
+            row_vals[idx * 2] = g;
+            row_vals[idx * 2 + 1] = max;
+        }
+        rgb::Format::AGray => {
+            row_vals[idx * 2] = max;
+            row_vals[idx * 2 + 1] = g;
+        }
+        _ => unreachable!(),
+    };
+    if depth == 8 {
+        let mut tmp = vec![0u16; 3 * format.channel_count() as usize];
+        fill_gray(&mut tmp, 0, 0);
+        fill_gray(&mut tmp, 1, mid);
+        fill_gray(&mut tmp, 2, max);
+        for (dst, val) in src.row_mut(0)?.iter_mut().zip(tmp.iter()) {
+            *dst = *val as u8;
+        }
+    } else {
+        let row = src.row16_mut(0)?;
+        fill_gray(row, 0, 0);
+        fill_gray(row, 1, mid);
+        fill_gray(row, 2, max);
+    }
+
+    let mut yuv = image::Image {
+        width: 3,
+        height: 1,
+        depth,
+        yuv_format: PixelFormat::Yuv444,
+        yuv_range: YuvRange::Full,
+        matrix_coefficients: MatrixCoefficients::Identity,
+        ..Default::default()
+    };
+    src.convert_to_yuv(&mut yuv)?;
+
+    let mut dst = rgb::Image {
+        width: 3,
+        height: 1,
+        depth,
+        format: rgb::Format::Rgb,
+        ..Default::default()
+    };
+    dst.allocate()?;
+    dst.convert_from_yuv(&yuv)?;
+
+    if depth == 8 {
+        assert_eq!(
+            dst.row(0)?,
+            &[0, 0, 0, mid as u8, mid as u8, mid as u8, 255, 255, 255]
+        );
+    } else {
+        assert_eq!(dst.row16(0)?, &[0, 0, 0, mid, mid, mid, max, max, max]);
+    }
+    Ok(())
+}

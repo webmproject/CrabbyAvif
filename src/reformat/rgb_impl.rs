@@ -1251,9 +1251,47 @@ pub(crate) fn rgb_gray_to_yuv(rgb: &rgb::Image, image: &mut image::Image) -> Avi
             }
         }
     }
-    let chroma_value = (image.max_channel() / 2) + 1;
-    image.fill_plane_with_value(Plane::U, chroma_value)?;
-    image.fill_plane_with_value(Plane::V, chroma_value)?;
+    if image.matrix_coefficients == MatrixCoefficients::Identity {
+        if image.has_plane(Plane::U) && image.has_plane(Plane::V) {
+            let y_pd = image.plane_data(Plane::Y).ok_or(AvifError::NoContent)?;
+            let u_pd = image.plane_data(Plane::U).ok_or(AvifError::NoContent)?;
+            let v_pd = image.plane_data(Plane::V).ok_or(AvifError::NoContent)?;
+            if u_pd.width != y_pd.width
+                || v_pd.width != y_pd.width
+                || u_pd.height != y_pd.height
+                || v_pd.height != y_pd.height
+            {
+                return AvifError::reformat_failed();
+            }
+            let [Some(plane_y), Some(plane_u), Some(plane_v), _] = &mut image.planes else {
+                return AvifError::no_content();
+            };
+            for j in 0..image.height {
+                if image.depth == 8 {
+                    let y_row = plane_y.slice(checked_mul!(j, y_pd.row_bytes)?, y_pd.width)?;
+                    plane_u
+                        .slice_mut(checked_mul!(j, u_pd.row_bytes)?, u_pd.width)?
+                        .copy_from_slice(y_row);
+                    plane_v
+                        .slice_mut(checked_mul!(j, v_pd.row_bytes)?, v_pd.width)?
+                        .copy_from_slice(y_row);
+                } else {
+                    let y_row =
+                        plane_y.slice16(checked_mul!(j, y_pd.row_bytes / 2)?, y_pd.width)?;
+                    plane_u
+                        .slice16_mut(checked_mul!(j, u_pd.row_bytes / 2)?, u_pd.width)?
+                        .copy_from_slice(y_row);
+                    plane_v
+                        .slice16_mut(checked_mul!(j, v_pd.row_bytes / 2)?, v_pd.width)?
+                        .copy_from_slice(y_row);
+                }
+            }
+        }
+    } else {
+        let chroma_value = (image.max_channel() / 2) + 1;
+        image.fill_plane_with_value(Plane::U, chroma_value)?;
+        image.fill_plane_with_value(Plane::V, chroma_value)?;
+    }
     Ok(())
 }
 
