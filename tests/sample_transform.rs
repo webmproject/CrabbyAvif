@@ -190,3 +190,40 @@ fn sample_transform_exif_xmp(recipe: Recipe, allow_sample_transform: bool) -> Av
     assert_eq!(decoded.xmp, input_image.xmp);
     Ok(())
 }
+
+#[test]
+fn sample_transform_reserved_token_ignored() -> AvifResult<()> {
+    if !HAS_ENCODER {
+        return Ok(());
+    }
+    let input_image =
+        generate_gradient_image(4, 4, 16, PixelFormat::Yuv444, YuvRange::Full, false)?;
+    let settings = encoder::Settings {
+        speed: Some(10),
+        recipe: Recipe::BitDepthExtension8b8b,
+        ..Default::default()
+    };
+    let mut encoder = encoder::Encoder::create_with_settings(&settings)?;
+    encoder.add_image(&input_image)?;
+    let encoded = encoder.finish()?;
+
+    // BitDepthExtension8b8b 'sato' payload: version=0, reserved=0, bit_depth=2 (32-bit),
+    // 5 tokens: Constant(256), ImageItem(1), Product(130), ImageItem(2), Or(133).
+    let sato_payload = [0x02, 5, 0, 0, 0, 1, 0, 1, 130, 2, 133];
+    let offset = encoded
+        .windows(sato_payload.len())
+        .position(|w| w == sato_payload)
+        .expect("sato payload not found");
+
+    for reserved_token in [33u8, 68, 138, 255] {
+        let mut patched = encoded.clone();
+        patched[offset + sato_payload.len() - 1] = reserved_token;
+        let mut decoder = decoder::Decoder::default();
+        decoder.set_io_vec(patched);
+        decoder.settings.allow_sample_transform = true;
+        assert_eq!(decoder.parse(), Ok(()), "token={reserved_token}");
+        // The 'sato' item is ignored and decoding falls back to the 8-bit primary item in 'altr'.
+        assert_eq!(decoder.image().unwrap().depth, 8, "token={reserved_token}");
+    }
+    Ok(())
+}

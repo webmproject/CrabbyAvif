@@ -2587,12 +2587,13 @@ pub(crate) fn parse_tmap(stream: &mut IStream) -> AvifResult<GainMapMetadata> {
 }
 
 pub(crate) fn parse_sato(stream: &mut IStream, num_inputs: usize) -> AvifResult<SampleTransform> {
+    // Section 6.6.2.6.2 of ISO/IEC 23008-12.
     // unsigned int(2) version = 0;
     let version = stream.read_bits(2)?;
     if version != 0 {
         return AvifError::not_implemented();
     }
-    // unsigned int(4) flags;
+    // unsigned int(4) reserved;
     let _reserved = stream.read_bits(4)?;
     // unsigned int(2) bit_depth; // Enum signaling signed 8, 16, 32 or 64-bit.
     let bit_depth = 1 << (stream.read_bits(2)? + 3);
@@ -2635,7 +2636,8 @@ pub(crate) fn parse_sato(stream: &mut IStream, num_inputs: usize) -> AvifResult<
             135 => SampleTransformToken::BinaryOp(SampleTransformBinaryOp::Pow),
             136 => SampleTransformToken::BinaryOp(SampleTransformBinaryOp::Min),
             137 => SampleTransformToken::BinaryOp(SampleTransformBinaryOp::Max),
-            _ => return AvifError::invalid_image_grid("invalid token in sato"),
+            // Section 6.6.2.6.3: ignore a 'sato' item containing a reserved token value.
+            _ => return AvifError::not_implemented(),
         };
         tokens.try_push(sato_token)?;
     }
@@ -2679,6 +2681,27 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn parse_sato_reserved_tokens() {
+        for reserved_token in [33u8, 63, 68, 127, 138, 255] {
+            // version=0, reserved=0, bit_depth=2 (32-bit), token_count=1.
+            let payload = [0x02, 1, reserved_token];
+            assert!(
+                matches!(
+                    mp4box::parse_sato(&mut IStream::create(&payload), 1),
+                    Err(AvifError::NotImplemented)
+                ),
+                "token={reserved_token}"
+            );
+        }
+        // Out-of-range input item references (1..=32) remain invalid.
+        let bad_input = [0x02, 1, 2];
+        assert!(matches!(
+            mp4box::parse_sato(&mut IStream::create(&bad_input), 1),
+            Err(AvifError::InvalidImageGrid(_))
+        ));
     }
 
     // Returns the payload of a tone mapping derived image item with valid single-channel gain map
