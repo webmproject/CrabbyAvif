@@ -454,11 +454,7 @@ impl Encoder {
         if has_explicit_cicp {
             stream.write_bits(image.color_primaries as u32, 8)?; // bit(8) colour_primaries;
             stream.write_bits(image.transfer_characteristics as u32, 8)?; // bit(8) transfer_characteristics;
-            if chroma_subsampling != 0 {
-                stream.write_bits(image.matrix_coefficients as u32, 8)?; // bit(8) matrix_coefficients;
-            } else if image.matrix_coefficients != MatrixCoefficients::Unspecified {
-                return AvifError::invalid_argument();
-            }
+            stream.write_bits(image.matrix_coefficients as u32, 8)?; // bit(8) matrix_coefficients;
         }
 
         if has_explicit_codec_types {

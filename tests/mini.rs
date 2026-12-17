@@ -360,3 +360,47 @@ fn encode_decode_gainmap_orientations_5_to_8() -> AvifResult<()> {
     encode_decode_mini_gainmap_oriented(Some(1), None, Some(1), None)?;
     Ok(())
 }
+
+#[test_matrix(
+    [
+        (ColorPrimaries::Bt2020, TransferCharacteristics::Pq, MatrixCoefficients::Unspecified),
+        (ColorPrimaries::Bt2020, TransferCharacteristics::Pq, MatrixCoefficients::Bt2020Ncl),
+        (ColorPrimaries::Bt709, TransferCharacteristics::Srgb, MatrixCoefficients::Bt601),
+    ]
+)]
+fn encode_decode_monochrome_explicit_cicp(
+    (color_primaries, transfer_characteristics, matrix_coefficients): (
+        ColorPrimaries,
+        TransferCharacteristics,
+        MatrixCoefficients,
+    ),
+) -> AvifResult<()> {
+    if !HAS_ENCODER {
+        return Ok(());
+    }
+    let mut input_image =
+        generate_gradient_image(16, 16, 8, PixelFormat::Yuv400, YuvRange::Full, false)?;
+    input_image.color_primaries = color_primaries;
+    input_image.transfer_characteristics = transfer_characteristics;
+    input_image.matrix_coefficients = matrix_coefficients;
+
+    let settings = encoder::Settings {
+        speed: Some(10),
+        header_format: HeaderFormat::Mini,
+        ..Default::default()
+    };
+    let mut encoder = encoder::Encoder::create_with_settings(&settings)?;
+    encoder.add_image(&input_image)?;
+    let edata = encoder.finish()?;
+    assert_eq!(str::from_utf8(&edata.as_slice()[8..12]).unwrap(), "mif3");
+
+    let mut decoder = decoder::Decoder::default();
+    decoder.set_io_vec(edata);
+    assert_eq!(decoder.parse(), Ok(()));
+    let image = decoder.image().expect("image was none");
+    assert_eq!(image.yuv_format, PixelFormat::Yuv400);
+    assert_eq!(image.color_primaries, color_primaries);
+    assert_eq!(image.transfer_characteristics, transfer_characteristics);
+    assert_eq!(image.matrix_coefficients, matrix_coefficients);
+    Ok(())
+}

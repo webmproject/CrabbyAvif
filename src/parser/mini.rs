@@ -94,11 +94,7 @@ pub(crate) fn parse_mini(
         (
             ColorPrimaries::from(stream.read_bits(8)? as u16), // bit(8) colour_primaries;
             TransferCharacteristics::from(stream.read_bits(8)? as u16), // bit(8) transfer_characteristics;
-            if chroma_subsampling != 0 {
-                MatrixCoefficients::from(stream.read_bits(8)? as u16) // bit(8) matrix_coefficients;
-            } else {
-                MatrixCoefficients::Unspecified // 2
-            },
+            MatrixCoefficients::from(stream.read_bits(8)? as u16), // bit(8) matrix_coefficients;
         )
     } else {
         (
