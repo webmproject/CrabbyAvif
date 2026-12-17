@@ -906,7 +906,17 @@ impl Decoder {
                     .items
                     .get(&color_item_id)
                     .ok_or(AvifError::InvalidToneMappedImage("".into()))?;
-                if ispe.width != color_item.width || ispe.height != color_item.height {
+                // In MinimizedImageBox and spec-compliant meta boxes, tmap reflects the
+                // post-rotation base dimensions, while meta boxes from libavif/crabbyavif may
+                // store the pre-rotation base dimensions.
+                let swaps_dims = find_property!(&color_item.properties, ImageRotation)
+                    .is_some_and(|angle| *angle % 2 == 1);
+                let matches_expected = (ispe.width == color_item.width
+                    && ispe.height == color_item.height)
+                    || (swaps_dims
+                        && ispe.width == color_item.height
+                        && ispe.height == color_item.width);
+                if !matches_expected {
                     return AvifError::invalid_tone_mapped_image(
                         "Box[tmap] ispe property width/height does not match base image",
                     );

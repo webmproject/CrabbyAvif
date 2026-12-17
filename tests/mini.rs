@@ -347,3 +347,16 @@ fn encode_decode_gainmap_orientations_3_4() -> AvifResult<()> {
     encode_decode_mini_gainmap_oriented(None, Some(0), None, Some(0))?;
     Ok(())
 }
+
+#[test]
+fn encode_decode_gainmap_orientations_5_to_8() -> AvifResult<()> {
+    // Exif orientation 5 (90 CCW + flip top-to-bottom).
+    encode_decode_mini_gainmap_oriented(Some(1), Some(0), Some(1), Some(0))?;
+    // Exif orientation 6 (270 CCW).
+    encode_decode_mini_gainmap_oriented(Some(3), None, Some(3), None)?;
+    // Exif orientation 7 (90 CCW + flip left-to-right).
+    encode_decode_mini_gainmap_oriented(Some(1), Some(1), Some(1), Some(1))?;
+    // Exif orientation 8 (90 CCW).
+    encode_decode_mini_gainmap_oriented(Some(1), None, Some(1), None)?;
+    Ok(())
+}
