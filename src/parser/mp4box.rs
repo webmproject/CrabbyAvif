@@ -2397,15 +2397,31 @@ pub(crate) fn parse(io: &mut GenericIO, strictness: &Strictness) -> AvifResult<A
             .checked_add(header_stream.offset as u64)
             .ok_or(AvifError::BmffParseFailed("invalid parse offset".into()))?;
 
+        if ftyp.is_none()
+            && matches!(
+                &header.box_type.0,
+                b"meta" | b"moov" | b"mini" | b"free" | b"skip" | b"mdat"
+            )
+        {
+            // Section 7.3.4 of ISO/IEC 14496-12: ftyp must precede any variable-length box.
+            return AvifError::bmff_parse_failed(format!(
+                "expected ftyp box. found {}.",
+                header.box_type,
+            ));
+        }
+
         // Read the rest of the box if necessary.
         match &header.box_type.0 {
             b"ftyp" | b"meta" | b"moov" | b"mini" => {
-                if ftyp.is_none() && header.box_type != b"ftyp" {
-                    // Section 6.3.4 of ISO/IEC 14496-12:
-                    //   The FileTypeBox shall occur before any variable-length box. Only a
-                    //   fixed-size box such as a file signature, if required, may precede it.
+                let is_duplicate = match &header.box_type.0 {
+                    b"ftyp" => ftyp.is_some(),
+                    b"meta" | b"mini" => meta.is_some() || seen_mini,
+                    b"moov" => tracks.is_some(),
+                    _ => false,
+                };
+                if is_duplicate {
                     return AvifError::bmff_parse_failed(format!(
-                        "expected ftyp box. found {}.",
+                        "duplicate or conflicting top-level {} box",
                         header.box_type,
                     ));
                 }
@@ -2856,6 +2872,51 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn parse_rejects_duplicate_and_misordered_top_level_boxes() {
+        use crate::decoder::{GenericIO, Strictness};
+        use crate::internal_utils::io::DecoderMemoryIO;
+
+        let parse_bytes = |boxes: &[&[u8]]| {
+            let mut data = Vec::new();
+            for b in boxes {
+                data.extend_from_slice(b);
+            }
+            let mut io: GenericIO = Box::new(DecoderMemoryIO { data });
+            mp4box::parse(&mut io, &Strictness::All)
+        };
+
+        let ftyp = make_box(b"ftyp", b"avis\0\0\0\0avifavis");
+        let meta = make_full_box(b"meta", 0, 0, &valid_pict_hdlr_box());
+        let mut tkhd_payload = [0u8; 80];
+        tkhd_payload[11] = 1; // track_ID = 1
+        let tkhd = make_full_box(b"tkhd", 0, 1, &tkhd_payload);
+        let moov = make_box(b"moov", &make_box(b"trak", &tkhd));
+        let mini = make_box(b"mini", &[]);
+        let free = make_box(b"free", &[]);
+        let skip = make_box(b"skip", &[]);
+        let mdat = make_box(b"mdat", &[]);
+
+        let ok = parse_bytes(&[&ftyp, &free, &meta, &moov]);
+        assert!(ok.is_ok(), "expected valid file, got {ok:?}");
+
+        for (label, boxes) in [
+            ("dup ftyp", vec![&ftyp[..], &ftyp, &meta, &moov]),
+            ("dup meta", vec![&ftyp[..], &meta, &meta, &moov]),
+            ("dup moov", vec![&ftyp[..], &moov, &moov, &meta]),
+            ("meta then mini", vec![&ftyp[..], &meta, &mini, &moov]),
+            ("free before ftyp", vec![&free[..], &ftyp, &meta, &moov]),
+            ("skip before ftyp", vec![&skip[..], &ftyp, &meta, &moov]),
+            ("mdat before ftyp", vec![&mdat[..], &ftyp, &meta, &moov]),
+        ] {
+            let res = parse_bytes(&boxes);
+            assert!(
+                matches!(res, Err(AvifError::BmffParseFailed(_))),
+                "{label}: expected BmffParseFailed, got {res:?}"
+            );
+        }
     }
 
     #[test]
