@@ -2093,12 +2093,13 @@ fn parse_sample_entry(stream: &mut IStream, format: FourCC) -> AvifResult<Sample
         }
         // template unsigned int(16) frame_count;
         stream.skip(2)?;
-        // uint(8) compressorname[32];
+        // bit(8) compressorname[32];
         stream.skip(32)?;
         // template unsigned int(16) depth = 0x0018;
-        if stream.read_u16()? != 0x0018 {
-            return AvifError::bmff_parse_failed("Invalid depth in VisualSampleEntry of stsd");
-        }
+        // Section 12.1.3.3 of ISO/IEC 14496-12 defines 0x0018 (colour), 0x0028 (greyscale), and
+        // 0x0020 (with alpha); per Section 4.2.4, readers should keep parsing template fields
+        // regardless of their value.
+        stream.skip(2)?;
         // unsigned int(16) pre_defined = 0; ("Readers should expect any value")
         stream.skip(2)?;
 
@@ -3435,6 +3436,20 @@ mod tests {
             let mut track = Track::default();
             mp4box::parse_tkhd(&mut IStream::create(&payload), &mut track)?;
             assert_eq!(track.track_duration, duration, "v1 duration={duration:#x}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_sample_entry_accepts_visual_depths() -> AvifResult<()> {
+        for depth in [0x0018u16, 0x0020, 0x0028, 0x0000] {
+            let mut payload = vec![0u8; 74];
+            payload[7] = 1; // data_reference_index
+            payload.extend_from_slice(&depth.to_be_bytes());
+            payload.extend_from_slice(&0xffffu16.to_be_bytes()); // pre_defined = -1
+            payload.extend_from_slice(&make_box(b"av1C", &[0x81, 0x00, 0x0c, 0x00]));
+            let entry = mp4box::parse_sample_entry(&mut IStream::create(&payload), b"av01".into())?;
+            assert_eq!(entry.properties.len(), 1, "depth={depth:#06x}");
         }
         Ok(())
     }
