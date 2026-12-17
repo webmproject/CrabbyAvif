@@ -352,7 +352,7 @@ pub(crate) fn parse_mini(
     } else {
         None
     };
-    let gainmap_item_codec_config = if has_hdr && has_gainmap {
+    let gainmap_item_codec_config = if has_hdr && has_gainmap && gainmap_item_data_size != 0 {
         Some(if gainmap_item_codec_config_size == 0 {
             gainmap_item_codec_config_size = main_item_codec_config_size;
             main_item_codec_config.try_clone()?
@@ -371,12 +371,12 @@ pub(crate) fn parse_mini(
         chroma_is_vertically_centered,
         &main_item_codec_config,
     )?;
-    if has_hdr && has_gainmap {
+    if let Some(gainmap_item_codec_config) = &gainmap_item_codec_config {
         check_subsampling(
             gainmap_chroma_subsampling,
             gainmap_chroma_is_horizontally_centered,
             gainmap_chroma_is_vertically_centered,
-            gainmap_item_codec_config.unwrap_ref(),
+            gainmap_item_codec_config,
         )?;
     }
 
@@ -1174,5 +1174,76 @@ impl CompressionFormat {
             #[cfg(feature = "jpegxl")]
             CompressionFormat::JpegXl => unreachable!(),
         })
+    }
+}
+
+#[cfg(all(test, feature = "encoder"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_mini_gainmap_zero_data_size_skips_codec_config() -> AvifResult<()> {
+        let mut stream = OStream::default();
+        stream.write_bits(0, 2)?; // version
+        stream.write_bool(false)?; // explicit_codec_types_flag
+        stream.write_bool(false)?; // float_flag
+        stream.write_bool(true)?; // full_range_flag
+        stream.write_bool(false)?; // alpha_flag
+        stream.write_bool(false)?; // explicit_cicp_flag
+        stream.write_bool(true)?; // hdr_flag
+        stream.write_bool(false)?; // icc_flag
+        stream.write_bool(false)?; // exif_flag
+        stream.write_bool(false)?; // xmp_flag
+        stream.write_bits(1, 2)?; // chroma_subsampling = 4:2:0
+        stream.write_bits(0, 3)?; // orientation_minus1
+        stream.write_bool(false)?; // large_dimensions_flag
+        stream.write_bits(1, 7)?; // width_minus1
+        stream.write_bits(1, 7)?; // height_minus1
+        stream.write_bool(false)?; // chroma_is_horizontally_centered
+        stream.write_bool(false)?; // chroma_is_vertically_centered
+        stream.write_bool(false)?; // high_bit_depth_flag
+
+        // HDR properties with gainmap_flag = 1 and a gainmap subsampling (4:0:0) that differs from
+        // the main item (4:2:0).
+        stream.write_bool(true)?; // gainmap_flag
+        stream.write_bool(true)?; // gainmap_dimension_same_as_main_item_flag
+        stream.write_bits(6, 8)?; // gainmap_matrix_coefficients
+        stream.write_bool(true)?; // gainmap_full_range_flag
+        stream.write_bits(0, 2)?; // gainmap_chroma_subsampling = 4:0:0
+        stream.write_bool(false)?; // gainmap_float_flag
+        stream.write_bool(false)?; // gainmap_high_bit_depth_flag
+        stream.write_bool(false)?; // tmap_icc_flag
+        stream.write_bool(false)?; // tmap_explicit_cicp_flag
+        stream.write_bits(0, 6)?; // main HDR property flags
+        stream.write_bits(0, 6)?; // tmap HDR property flags
+
+        // Chunk sizes with gainmap_item_data_size = 0 (so gainmap_item_codec_config_size is not
+        // signaled and entry 17 must remain unused).
+        stream.write_bool(false)?; // large_metadata_flag
+        stream.write_bool(false)?; // large_codec_config_flag
+        stream.write_bool(false)?; // large_item_data_flag
+        stream.write_bits(0, 10)?; // gainmap_metadata_size
+        stream.write_bits(0, 15)?; // gainmap_item_data_size
+        stream.write_bits(4, 3)?; // main_item_codec_config_size
+        stream.write_bits(0, 15)?; // main_item_data_size_minus1
+        stream.pad()?;
+
+        // 4-byte av1C: 8-bit 4:2:0 colocated.
+        stream.write_slice(&[0x81, 0x00, 0x0e, 0x00])?;
+        stream.write_slice(&[0x00])?; // main_item_data
+
+        let meta = parse_mini(
+            FourCC(*b"mif3"),
+            FourCC(*b"avif"),
+            &mut IStream::create(&stream.data),
+            0,
+        )?;
+        assert!(matches!(meta.iprp.properties[16], ItemProperty::Unused));
+        assert!(meta
+            .iinf
+            .iter()
+            .any(|i| i.item_id == 3 && i.item_type == b"tmap"));
+        assert!(!meta.iinf.iter().any(|i| i.item_id == 4));
+        Ok(())
     }
 }
