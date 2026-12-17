@@ -274,3 +274,76 @@ fn encode_decode_exif() -> AvifResult<()> {
     assert_eq!(image.exif, input_image.exif);
     Ok(())
 }
+
+fn encode_decode_mini_gainmap_oriented(
+    irot_angle: Option<u8>,
+    imir_axis: Option<u8>,
+    expected_irot_angle: Option<u8>,
+    expected_imir_axis: Option<u8>,
+) -> AvifResult<()> {
+    if !HAS_ENCODER {
+        return Ok(());
+    }
+    let mut input_image =
+        generate_gradient_image(8, 10, 10, PixelFormat::Yuv420, YuvRange::Full, false)?;
+    input_image.irot_angle = irot_angle;
+    input_image.imir_axis = imir_axis;
+    let input_gainmap = GainMap {
+        image: generate_gradient_image(4, 5, 8, PixelFormat::Yuv420, YuvRange::Full, false)?,
+        alt_plane_count: 3,
+        alt_matrix_coefficients: MatrixCoefficients::Bt601,
+        alt_plane_depth: 10,
+        alt_color_primaries: ColorPrimaries::Bt2020,
+        alt_transfer_characteristics: TransferCharacteristics::Pq,
+        metadata: GainMapMetadata {
+            use_base_color_space: true,
+            base_hdr_headroom: UFraction(0, 1),
+            alternate_hdr_headroom: UFraction(6, 2),
+            base_offset: [Fraction(0, 1000), Fraction(10, 1000), Fraction(20, 1000)],
+            alternate_offset: [Fraction(0, 1000), Fraction(20, 1000), Fraction(40, 1000)],
+            gamma: [UFraction(1, 1), UFraction(1, 2), UFraction(1, 3)],
+            min: [Fraction(-1, 1), Fraction(-1, 2), Fraction(-1, 3)],
+            max: [Fraction(11, 1), Fraction(12, 2), Fraction(13, 3)],
+        },
+        ..Default::default()
+    };
+
+    let settings = encoder::Settings {
+        speed: Some(10),
+        header_format: HeaderFormat::Mini,
+        mutable: encoder::MutableSettings {
+            quality: 90.0,
+            quality_gainmap: 90.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut encoder = encoder::Encoder::create_with_settings(&settings)?;
+    encoder.add_image_gainmap(&input_image, &input_gainmap)?;
+    let edata = encoder.finish()?;
+    assert_eq!(str::from_utf8(&edata.as_slice()[8..12]).unwrap(), "mif3");
+
+    let mut decoder = decoder::Decoder::default();
+    decoder.settings.image_content_to_decode = ImageContentType::All;
+    decoder.set_io_vec(edata);
+    assert_eq!(decoder.parse(), Ok(()));
+    assert!(decoder.gainmap_present());
+    let image = decoder.image().expect("image was none");
+    assert_eq!(image.width, 8);
+    assert_eq!(image.height, 10);
+    assert_eq!(image.irot_angle, expected_irot_angle);
+    assert_eq!(image.imir_axis, expected_imir_axis);
+    if HAS_DECODER {
+        assert_eq!(decoder.next_image(), Ok(()));
+    }
+    Ok(())
+}
+
+#[test]
+fn encode_decode_gainmap_orientations_3_4() -> AvifResult<()> {
+    // Exif orientation 3 (180-degree rotation).
+    encode_decode_mini_gainmap_oriented(Some(2), None, Some(2), None)?;
+    // Exif orientation 4 (vertical flip).
+    encode_decode_mini_gainmap_oriented(None, Some(0), None, Some(0))?;
+    Ok(())
+}

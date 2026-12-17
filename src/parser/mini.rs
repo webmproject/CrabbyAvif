@@ -561,11 +561,11 @@ pub(crate) fn parse_mini(
         if has_gainmap {
             ItemProperty::ImageSpatialExtents(ImageSpatialExtents {
                 width: match orientation {
-                    0..3 => width,
+                    1..=4 => width,
                     _ => height,
                 },
                 height: match orientation {
-                    0..3 => height,
+                    1..=4 => height,
                     _ => width,
                 },
             })
