@@ -1534,3 +1534,80 @@ fn rgb_to_yuv_sharpyuv_alpha_premultiply(depth: u8, image_premul: bool) -> AvifR
         ChromaDownsampling::SharpYuv,
     )
 }
+
+#[test]
+fn convert_to_yuv_unsupported_matrix() -> AvifResult<()> {
+    let make_rgb = |depth: u8| -> AvifResult<rgb::Image> {
+        let mut rgb = rgb::Image {
+            width: 2,
+            height: 2,
+            depth,
+            format: rgb::Format::Rgba,
+            ..Default::default()
+        };
+        rgb.allocate()?;
+        Ok(rgb)
+    };
+
+    let make_yuv = |depth: u8, yuv_range: YuvRange, mc: MatrixCoefficients| image::Image {
+        width: 2,
+        height: 2,
+        depth,
+        yuv_format: PixelFormat::Yuv444,
+        yuv_range,
+        matrix_coefficients: mc,
+        ..Default::default()
+    };
+
+    let rgb8 = make_rgb(8)?;
+    for mc in [
+        MatrixCoefficients::Reserved,
+        MatrixCoefficients::Bt2020Cl,
+        MatrixCoefficients::Smpte2085,
+        MatrixCoefficients::ChromaDerivedCl,
+        MatrixCoefficients::Ictcp,
+    ] {
+        for range in [YuvRange::Full, YuvRange::Limited] {
+            let mut yuv = make_yuv(8, range, mc);
+            assert_eq!(
+                rgb8.convert_to_yuv(&mut yuv),
+                Err(AvifError::NotImplemented)
+            );
+        }
+    }
+
+    let mut yuv_ycgco_limited = make_yuv(8, YuvRange::Limited, MatrixCoefficients::Ycgco);
+    assert_eq!(
+        rgb8.convert_to_yuv(&mut yuv_ycgco_limited),
+        Err(AvifError::NotImplemented)
+    );
+
+    let mut yuv_re_limited = make_yuv(10, YuvRange::Limited, MatrixCoefficients::YcgcoRe);
+    assert_eq!(
+        rgb8.convert_to_yuv(&mut yuv_re_limited),
+        Err(AvifError::NotImplemented)
+    );
+
+    for bad_yuv_depth in [8, 12] {
+        let mut yuv_re_bad_depth =
+            make_yuv(bad_yuv_depth, YuvRange::Full, MatrixCoefficients::YcgcoRe);
+        assert_eq!(
+            rgb8.convert_to_yuv(&mut yuv_re_bad_depth),
+            Err(AvifError::NotImplemented)
+        );
+    }
+
+    let mut yuv_ro_limited = make_yuv(10, YuvRange::Limited, MatrixCoefficients::YcgcoRo);
+    assert_eq!(
+        rgb8.convert_to_yuv(&mut yuv_ro_limited),
+        Err(AvifError::NotImplemented)
+    );
+
+    let mut yuv_ro_bad_depth = make_yuv(10, YuvRange::Full, MatrixCoefficients::YcgcoRo);
+    assert_eq!(
+        rgb8.convert_to_yuv(&mut yuv_ro_bad_depth),
+        Err(AvifError::NotImplemented)
+    );
+
+    Ok(())
+}

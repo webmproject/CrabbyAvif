@@ -320,28 +320,34 @@ pub enum MatrixCoefficients {
     YcgcoRo = 17,
 }
 
+impl MatrixCoefficients {
+    pub(crate) fn from_u16_checked(value: u16) -> Option<Self> {
+        match value {
+            0 => Some(Self::Identity),
+            1 => Some(Self::Bt709),
+            2 => Some(Self::Unspecified),
+            3 => Some(Self::Reserved),
+            4 => Some(Self::Fcc),
+            5 => Some(Self::Bt470bg),
+            6 => Some(Self::Bt601),
+            7 => Some(Self::Smpte240),
+            8 => Some(Self::Ycgco),
+            9 => Some(Self::Bt2020Ncl),
+            10 => Some(Self::Bt2020Cl),
+            11 => Some(Self::Smpte2085),
+            12 => Some(Self::ChromaDerivedNcl),
+            13 => Some(Self::ChromaDerivedCl),
+            14 => Some(Self::Ictcp),
+            16 => Some(Self::YcgcoRe),
+            17 => Some(Self::YcgcoRo),
+            _ => None,
+        }
+    }
+}
+
 impl From<u16> for MatrixCoefficients {
     fn from(value: u16) -> Self {
-        match value {
-            0 => Self::Identity,
-            1 => Self::Bt709,
-            2 => Self::Unspecified,
-            3 => Self::Reserved,
-            4 => Self::Fcc,
-            5 => Self::Bt470bg,
-            6 => Self::Bt601,
-            7 => Self::Smpte240,
-            8 => Self::Ycgco,
-            9 => Self::Bt2020Ncl,
-            10 => Self::Bt2020Cl,
-            11 => Self::Smpte2085,
-            12 => Self::ChromaDerivedNcl,
-            13 => Self::ChromaDerivedCl,
-            14 => Self::Ictcp,
-            16 => Self::YcgcoRe,
-            17 => Self::YcgcoRo,
-            _ => Self::default(),
-        }
+        Self::from_u16_checked(value).unwrap_or_default()
     }
 }
 

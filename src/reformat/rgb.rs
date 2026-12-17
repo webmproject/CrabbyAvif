@@ -768,10 +768,7 @@ impl Image {
         Ok(())
     }
 
-    fn convert_from_yuv_impl(&mut self, image: &crate::image::Image) -> AvifResult<()> {
-        if !image.has_plane(Plane::Y) || !image.depth_valid() || !self.depth_valid() {
-            return AvifError::reformat_failed();
-        }
+    fn validate_matrix_coefficients(&self, image: &crate::image::Image) -> AvifResult<()> {
         if matches!(
             image.matrix_coefficients,
             MatrixCoefficients::Reserved
@@ -796,10 +793,18 @@ impl Image {
             }
             let bit_offset =
                 if image.matrix_coefficients == MatrixCoefficients::YcgcoRe { 2 } else { 1 };
-            if image.depth - bit_offset != self.depth {
+            if image.depth.checked_sub(bit_offset) != Some(self.depth) {
                 return AvifError::not_implemented();
             }
         }
+        Ok(())
+    }
+
+    fn convert_from_yuv_impl(&mut self, image: &crate::image::Image) -> AvifResult<()> {
+        if !image.has_plane(Plane::Y) || !image.depth_valid() || !self.depth_valid() {
+            return AvifError::reformat_failed();
+        }
+        self.validate_matrix_coefficients(image)?;
         // Android MediaCodec maps all underlying YUV formats to PixelFormat::Yuv420. So do not
         // perform this validation for Android MediaCodec. The libyuv wrapper will simply use Bt601
         // coefficients for this color conversion.
@@ -899,6 +904,7 @@ impl Image {
         {
             return AvifError::reformat_failed();
         }
+        self.validate_matrix_coefficients(image)?;
         // The AV1 specification does not allow chroma subsampling with the Identity matrix
         // coefficients (Section 6.4.2).
         if image.matrix_coefficients == MatrixCoefficients::Identity

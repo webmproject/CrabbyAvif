@@ -133,6 +133,9 @@ pub unsafe extern "C" fn crabby_avifImageYUVToRGB(
     if rgb.pixels.is_none() {
         return avifResult::ReformatFailed;
     }
+    if MatrixCoefficients::from_u16_checked(image_ref.matrixCoefficients.0).is_none() {
+        return avifResult::NotImplemented;
+    }
     let rust_image = match image_ref.try_as_rust_image_no_metadata() {
         Ok(image) => image,
         Err(err) => return (&err).into(),
@@ -174,6 +177,9 @@ pub unsafe extern "C" fn crabby_avifImageRGBToYUV(
         return avifResult::ReformatFailed;
     }
     let dst = deref_mut!(image);
+    if MatrixCoefficients::from_u16_checked(dst.matrixCoefficients.0).is_none() {
+        return avifResult::NotImplemented;
+    }
     let mut tmp_image = match dst.try_as_rust_image_no_metadata() {
         Ok(image) => image,
         Err(err) => return (&err).into(),

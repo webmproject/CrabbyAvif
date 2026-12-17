@@ -119,6 +119,21 @@ impl Reader for JpegReader {
             imir_axis,
             ..Default::default()
         };
+        if yuv.matrix_coefficients == MatrixCoefficients::YcgcoRo {
+            return Err(AvifError::UnknownError(
+                "YcgcoRo cannot be used with JPEG because it has an even bit depth.".into(),
+            ));
+        }
+        if yuv.matrix_coefficients == MatrixCoefficients::YcgcoRe {
+            if let Some(d) = config.depth {
+                if d != 10 {
+                    return Err(AvifError::UnknownError(format!(
+                        "Cannot request {d} bits for YCgCo-Re as it uses two extra bits"
+                    )));
+                }
+            }
+            yuv.depth = 10;
+        }
         let mut gainmap = None;
         if let (Some(mpf_data), Some(mpf_offset)) = (
             &info.multi_picture_information,

@@ -1401,6 +1401,60 @@ TEST(ReformatTest, Depth32Rejected) {
   EXPECT_EQ(avifImageYUVToRGB(image.get(), &rgb), AVIF_RESULT_REFORMAT_FAILED);
 }
 
+TEST(ReformatTest, UnsupportedMatrixCoefficients) {
+  for (int raw_mc :
+       {15, 18, 999, static_cast<int>(AVIF_MATRIX_COEFFICIENTS_RESERVED),
+        static_cast<int>(AVIF_MATRIX_COEFFICIENTS_BT2020_CL),
+        static_cast<int>(AVIF_MATRIX_COEFFICIENTS_SMPTE2085),
+        static_cast<int>(AVIF_MATRIX_COEFFICIENTS_CHROMA_DERIVED_CL),
+        static_cast<int>(AVIF_MATRIX_COEFFICIENTS_ICTCP)}) {
+    const avifMatrixCoefficients mc =
+        static_cast<avifMatrixCoefficients>(raw_mc);
+    ImagePtr yuv_src(
+        avifImageCreate(kWidth, kHeight, 8, AVIF_PIXEL_FORMAT_YUV444));
+    ASSERT_NE(yuv_src, nullptr);
+    yuv_src->matrixCoefficients = mc;
+    ASSERT_EQ(avifImageAllocatePlanes(yuv_src.get(), AVIF_PLANES_YUV),
+              AVIF_RESULT_OK);
+    AvifRgbImage rgb_dst(yuv_src.get(), 8, AVIF_RGB_FORMAT_RGBA);
+    EXPECT_EQ(avifImageYUVToRGB(yuv_src.get(), &rgb_dst),
+              AVIF_RESULT_NOT_IMPLEMENTED)
+        << "mc=" << raw_mc;
+
+    ImagePtr yuv_dst(
+        avifImageCreate(kWidth, kHeight, 8, AVIF_PIXEL_FORMAT_YUV444));
+    ASSERT_NE(yuv_dst, nullptr);
+    yuv_dst->matrixCoefficients = mc;
+    EXPECT_EQ(avifImageRGBToYUV(yuv_dst.get(), &rgb_dst),
+              AVIF_RESULT_NOT_IMPLEMENTED)
+        << "mc=" << raw_mc;
+  }
+
+  ImagePtr ycgco_limited(
+      avifImageCreate(kWidth, kHeight, 8, AVIF_PIXEL_FORMAT_YUV444));
+  ASSERT_NE(ycgco_limited, nullptr);
+  ycgco_limited->matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_YCGCO;
+  ycgco_limited->yuvRange = AVIF_RANGE_LIMITED;
+  AvifRgbImage rgb8(ycgco_limited.get(), 8, AVIF_RGB_FORMAT_RGBA);
+  EXPECT_EQ(avifImageRGBToYUV(ycgco_limited.get(), &rgb8),
+            AVIF_RESULT_NOT_IMPLEMENTED);
+
+  ImagePtr re_limited(
+      avifImageCreate(kWidth, kHeight, 10, AVIF_PIXEL_FORMAT_YUV444));
+  ASSERT_NE(re_limited, nullptr);
+  re_limited->matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_YCGCO_RE;
+  re_limited->yuvRange = AVIF_RANGE_LIMITED;
+  EXPECT_EQ(avifImageRGBToYUV(re_limited.get(), &rgb8),
+            AVIF_RESULT_NOT_IMPLEMENTED);
+
+  ImagePtr re_bad_depth(
+      avifImageCreate(kWidth, kHeight, 8, AVIF_PIXEL_FORMAT_YUV444));
+  ASSERT_NE(re_bad_depth, nullptr);
+  re_bad_depth->matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_YCGCO_RE;
+  EXPECT_EQ(avifImageRGBToYUV(re_bad_depth.get(), &rgb8),
+            AVIF_RESULT_NOT_IMPLEMENTED);
+}
+
 }  // namespace
 }  // namespace avif
 
