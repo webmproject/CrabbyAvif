@@ -64,7 +64,7 @@ impl Format {
             Format::Abgr => [3, 2, 1, 0],
             Format::Rgb565 | Format::Rgba1010102 | Format::Gray => [0; 4],
             Format::GrayA => [0, 0, 0, 1],
-            Format::AGray => [1, 0, 0, 0],
+            Format::AGray => [1, 1, 1, 0],
         }
     }
 
@@ -1187,6 +1187,28 @@ mod tests {
         assert_eq!(
             image.shuffle_channels_to(format).unwrap().row(0).unwrap(),
             expected
+        );
+    }
+
+    #[test]
+    fn agray_offsets() {
+        assert_eq!(Format::AGray.offsets(), [1, 1, 1, 0]);
+        let image = Image {
+            width: 1,
+            height: 1,
+            depth: 8,
+            format: Format::AGray,
+            pixels: Some(Pixels::Buffer(vec![200u8, 50u8])),
+            row_bytes: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            image
+                .shuffle_channels_to(Format::Rgba)
+                .unwrap()
+                .row(0)
+                .unwrap(),
+            &[50, 50, 50, 200]
         );
     }
 
