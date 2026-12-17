@@ -1335,6 +1335,28 @@ mod tests {
     }
 
     #[test]
+    fn write_pixi_rejects_reserved_chroma_sample_position() {
+        let mut item = Item {
+            id: 1,
+            category: Category::Color,
+            ..Default::default()
+        };
+        let image_metadata = Image {
+            width: 16,
+            height: 16,
+            depth: 8,
+            yuv_format: PixelFormat::Yuv420,
+            chroma_sample_position: ChromaSamplePosition::Reserved,
+            ..Default::default()
+        };
+        let mut stream = OStream::default();
+        assert_eq!(
+            item.write_pixi(&mut stream, &image_metadata, true, false),
+            Err(AvifError::InvalidArgument)
+        );
+    }
+
+    #[test]
     fn write_iprp_deduplicates_properties() -> AvifResult<()> {
         let mut encoder = Encoder {
             final_recipe: Some(Recipe::None),

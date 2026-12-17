@@ -929,8 +929,12 @@ fn parse_pixi(stream: &mut IStream) -> AvifResult<ItemProperty> {
     }
     let mut planes = create_vec_exact(num_channels)?;
     for _ in 0..num_channels {
+        let depth = stream.read_u8()?; // unsigned int (8) bits_per_channel;
+        if depth == 0 {
+            return AvifError::bmff_parse_failed("Invalid zero bits_per_channel in pixi box");
+        }
         planes.try_push(PlanePixelInformation {
-            depth: stream.read_u8()?, // unsigned int (8) bits_per_channel;
+            depth,
             ..Default::default()
         })?;
         if planes.last().unwrap().depth != planes.first().unwrap().depth {
@@ -938,20 +942,27 @@ fn parse_pixi(stream: &mut IStream) -> AvifResult<ItemProperty> {
         }
     }
     if px_flags & 1 != 0 {
-        // See ISO/IEC 23008-12 Section 6.5.6.
-        let mut has_alpha_channel = false;
+        // See ISO/IEC 14496-12 Section 12.1.11 and ISO/IEC 23008-12 Section 6.5.6.
+        let mut seen_channel_idc: u8 = 0;
         for i in 0..num_channels {
             let plane = planes
                 .get_mut(i)
                 .ok_or_else(|| AvifError::BmffParseFailed("Invalid plane index in pixi".into()))?;
-            let channel_idc = ChannelIdc::from(stream.read_bits(3)?); // unsigned int(3) channel_idc;
-            if channel_idc == ChannelIdc::Alpha {
-                if has_alpha_channel {
-                    return AvifError::bmff_parse_failed("Multiple alpha channels in pixi box");
+            let channel_idc_raw = stream.read_bits(3)?; // unsigned int(3) channel_idc;
+
+            // 0 (unused) and 1 (unspecified) may repeat. 2 (first color channel), 3 (second color
+            // channel), 4 (third color channel), 5 (alpha), 6 (depth), and 7 (fourth color
+            // channel) shall each appear at most once.
+            if (2..=7).contains(&channel_idc_raw) {
+                let bit = 1u8 << channel_idc_raw;
+                if seen_channel_idc & bit != 0 {
+                    return AvifError::bmff_parse_failed(format!(
+                        "Duplicate channel_idc {channel_idc_raw} in pixi box"
+                    ));
                 }
-                has_alpha_channel = true;
+                seen_channel_idc |= bit;
             }
-            plane.channel_idc = Some(channel_idc);
+            plane.channel_idc = Some(ChannelIdc::from(channel_idc_raw));
             stream.skip_bits(1)?; // unsigned int(1) reserved = 0;
             let component_format = stream.read_bits(2)?; // unsigned int(2) component_format;
             if component_format != 0 && (!cfg!(feature = "satofloat") || component_format != 3) {
@@ -3000,14 +3011,29 @@ mod tests {
             }
         }
 
-        // At most one channel may have channel_idc == 5 (alpha).
+        // bits_per_channel shall not be 0.
+        for zero_depth in [&[0, 0, 0, 0, 1, 0][..], &[0, 0, 0, 0, 2, 8, 0][..]] {
+            assert!(matches!(
+                mp4box::parse_pixi(&mut IStream::create(zero_depth)),
+                Err(AvifError::BmffParseFailed(_))
+            ));
+        }
+
+        // channel_idc values 0 and 1 may repeat; values 2..=7 shall appear at most once.
         let one_alpha = [0, 0, 0, 1, 2, 8, 8, 2 << 5, 5 << 5];
         assert!(mp4box::parse_pixi(&mut IStream::create(&one_alpha)).is_ok());
-        let two_alphas = [0, 0, 0, 1, 2, 8, 8, 5 << 5, 5 << 5];
-        assert!(matches!(
-            mp4box::parse_pixi(&mut IStream::create(&two_alphas)),
-            Err(AvifError::BmffParseFailed(_))
-        ));
+        for channel_idc in 0u8..=7 {
+            let dup = [0, 0, 0, 1, 2, 8, 8, channel_idc << 5, channel_idc << 5];
+            let res = mp4box::parse_pixi(&mut IStream::create(&dup));
+            if channel_idc <= 1 {
+                assert!(res.is_ok(), "channel_idc={channel_idc}: {res:?}");
+            } else {
+                assert!(
+                    matches!(res, Err(AvifError::BmffParseFailed(_))),
+                    "channel_idc={channel_idc}: {res:?}"
+                );
+            }
+        }
         Ok(())
     }
 

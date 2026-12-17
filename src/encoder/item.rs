@@ -332,7 +332,9 @@ impl Item {
                             (ChromaSamplePosition::Unknown, _) => None,
                             (ChromaSamplePosition::Vertical, _) => Some(0), // (0, 0.5)
                             (ChromaSamplePosition::Colocated, _) => Some(2), // (0, 0)
-                            _ => unreachable!(),
+                            (ChromaSamplePosition::Reserved, _) => {
+                                return AvifError::invalid_argument();
+                            }
                         }
                     }
                     _ => unreachable!(),
