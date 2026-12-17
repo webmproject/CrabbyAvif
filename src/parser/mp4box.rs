@@ -938,12 +938,20 @@ fn parse_pixi(stream: &mut IStream) -> AvifResult<ItemProperty> {
         }
     }
     if px_flags & 1 != 0 {
-        // See ISO/IEC 23008-12 DAM 2.
+        // See ISO/IEC 23008-12 Section 6.5.6.
+        let mut has_alpha_channel = false;
         for i in 0..num_channels {
             let plane = planes
                 .get_mut(i)
                 .ok_or_else(|| AvifError::BmffParseFailed("Invalid plane index in pixi".into()))?;
-            plane.channel_idc = Some(ChannelIdc::from(stream.read_bits(3)?)); // unsigned int(3) channel_idc;
+            let channel_idc = ChannelIdc::from(stream.read_bits(3)?); // unsigned int(3) channel_idc;
+            if channel_idc == ChannelIdc::Alpha {
+                if has_alpha_channel {
+                    return AvifError::bmff_parse_failed("Multiple alpha channels in pixi box");
+                }
+                has_alpha_channel = true;
+            }
+            plane.channel_idc = Some(channel_idc);
             stream.skip_bits(1)?; // unsigned int(1) reserved = 0;
             let component_format = stream.read_bits(2)?; // unsigned int(2) component_format;
             if component_format != 0 && (!cfg!(feature = "satofloat") || component_format != 3) {
@@ -966,13 +974,13 @@ fn parse_pixi(stream: &mut IStream) -> AvifResult<ItemProperty> {
                 // unsigned int(4) subsampling_location;
                 let subsampling_location = stream.read_bits(4)?;
                 let horizontal_position = match (subsampling_type, subsampling_location) {
-                    (PixelFormat::Yuv444, 0..5) => 0.0,
+                    (PixelFormat::Yuv444, 0..=5) => 0.0,
                     (PixelFormat::Yuv422 | PixelFormat::Yuv420, 0 | 2 | 4) => 0.0,
                     (PixelFormat::Yuv422 | PixelFormat::Yuv420, 1 | 3 | 5) => 0.5,
                     _ => return AvifError::not_implemented(),
                 };
                 let vertical_position = match (subsampling_type, subsampling_location) {
-                    (PixelFormat::Yuv444 | PixelFormat::Yuv422, 0..5) => 0.0,
+                    (PixelFormat::Yuv444 | PixelFormat::Yuv422, 0..=5) => 0.0,
                     (PixelFormat::Yuv420, 0 | 1) => 0.5,
                     (PixelFormat::Yuv420, 2 | 3) => 0.0,
                     (PixelFormat::Yuv420, 4 | 5) => 1.0,
@@ -2926,6 +2934,58 @@ mod tests {
                 Err(AvifError::BmffParseFailed(_))
             ));
         }
+    }
+
+    #[test]
+    fn parse_pixi_subsampling_location_and_alpha_count() -> AvifResult<()> {
+        for subsampling_type in 0u8..=2 {
+            for subsampling_location in 0u8..=6 {
+                let payload = [
+                    0,
+                    0,
+                    0,
+                    1, // version=0, px_flags=1
+                    1, // num_channels=1
+                    8, // bits_per_channel=8
+                    // channel_idc=2, reserved=0, component_format=0, subsampling_flag=1, label=0
+                    (2 << 5) | 0b10,
+                    (subsampling_type << 4) | subsampling_location,
+                ];
+                let res = mp4box::parse_pixi(&mut IStream::create(&payload));
+                let expected = match (subsampling_type, subsampling_location) {
+                    (0, 0..=5) | (1, 0 | 2 | 4) | (2, 2) => {
+                        Some(crate::ChromaSamplePosition::Colocated)
+                    }
+                    (2, 0) => Some(crate::ChromaSamplePosition::Vertical),
+                    (1, 1 | 3 | 5) | (2, 1 | 3 | 4 | 5) => {
+                        Some(crate::ChromaSamplePosition::Unknown)
+                    }
+                    _ => None,
+                };
+                match expected {
+                    Some(expected_pos) => {
+                        let mp4box::ItemProperty::PixelInformation(pixi) = res? else {
+                            panic!("expected PixelInformation");
+                        };
+                        assert_eq!(pixi.planes[0].subsampling_location, Some(expected_pos));
+                    }
+                    None => assert!(
+                        matches!(res, Err(AvifError::NotImplemented)),
+                        "type={subsampling_type} loc={subsampling_location}: {res:?}"
+                    ),
+                }
+            }
+        }
+
+        // At most one channel may have channel_idc == 5 (alpha).
+        let one_alpha = [0, 0, 0, 1, 2, 8, 8, 2 << 5, 5 << 5];
+        assert!(mp4box::parse_pixi(&mut IStream::create(&one_alpha)).is_ok());
+        let two_alphas = [0, 0, 0, 1, 2, 8, 8, 5 << 5, 5 << 5];
+        assert!(matches!(
+            mp4box::parse_pixi(&mut IStream::create(&two_alphas)),
+            Err(AvifError::BmffParseFailed(_))
+        ));
+        Ok(())
     }
 
     #[test]
