@@ -68,6 +68,8 @@ pub struct Avm {
     encoder_config: Option<EncoderConfig>,
     current_layer: u32,
     has_alpha_layer: bool,
+    // Keeps CString option values alive when libavm retains raw pointers (e.g. film-grain-table).
+    retained_option_values: Vec<CString>,
 
     // Decoder.
     decoder_config: Option<DecoderConfig>,
@@ -467,29 +469,19 @@ impl Encoder for Avm {
                 }
             }
 
+            // Disabling these two gives 1.19% PSNR YUV loss in All-Intra config, but encode will
+            // be ~4X faster. Set before codec-specific options so caller-supplied options can
+            // override them.
+            self.set_option("enable-ext-partitions", "0")?;
+            self.set_option("enable-uneven-4way-partitions", "0")?;
+
             let codec_specific_options = config.codec_specific_options(category)?;
             for &(key, value) in &codec_specific_options {
                 if key == "end-usage" {
                     // This key is already processed before initialization of the encoder.
                     continue;
                 }
-                let key_str =
-                    CString::new(key).map_err(|_| AvifError::InvalidCodecSpecificOption)?;
-                let value_str =
-                    CString::new(value).map_err(|_| AvifError::InvalidCodecSpecificOption)?;
-                let ctx = self.context.as_mut().ok_or(AvifError::InvalidArgument)?;
-                let ctx_ptr: *mut avm_codec_ctx_t = ctx;
-                let key_ptr = key_str.as_ptr();
-                let value_ptr = value_str.as_ptr();
-                // SAFETY: `ctx_ptr` points to an initialized `avm_codec_ctx_t`, and `key_ptr` and
-                // `value_ptr` are valid NUL-terminated C strings borrowed from `key_str` and
-                // `value_str` which outlive the call.
-                let err = unsafe { avm_codec_set_option(ctx_ptr, key_ptr, value_ptr) };
-                if err != avm_codec_err_t_AVM_CODEC_OK {
-                    return AvifError::unknown_error(format!(
-                        "avm_codec_set_option({key}, {value}) failed: {err}"
-                    ));
-                }
+                self.set_option(key, value)?;
             }
             // Set tune=SSIM unless explicitly defined by the user.
             if !codec_specific_options.iter().any(|&(key, _)| key == "tune") {
@@ -1284,6 +1276,7 @@ impl Avm {
                 avm_codec_destroy(ctx_ptr);
             }
         }
+        self.retained_option_values.clear();
     }
 
     pub(crate) fn version() -> String {
@@ -1311,6 +1304,35 @@ impl Avm {
         let err = unsafe { avm_codec_control(ctx_ptr, key_id, value) };
         if err != avm_codec_err_t_AVM_CODEC_OK {
             return AvifError::unknown_error(format!("avm_codec_control({key}) failed: {err}"));
+        }
+        Ok(())
+    }
+
+    fn set_option(&mut self, key: &str, value: &str) -> AvifResult<()> {
+        if key.contains('=') {
+            return AvifError::invalid_codec_specific_option();
+        }
+        let key_str = CString::new(key).map_err(|_| AvifError::InvalidCodecSpecificOption)?;
+        let value_str = CString::new(value).map_err(|_| AvifError::InvalidCodecSpecificOption)?;
+        let ctx = self.context.as_mut().ok_or(AvifError::InvalidArgument)?;
+        let ctx_ptr: *mut avm_codec_ctx_t = ctx;
+        self.retained_option_values.try_push(value_str)?;
+        let key_ptr = key_str.as_ptr();
+        let value_ptr = self
+            .retained_option_values
+            .last()
+            .ok_or(AvifError::InvalidArgument)?
+            .as_ptr();
+        // SAFETY: `ctx_ptr` points to an initialized `avm_codec_ctx_t`, and `key_ptr` and
+        // `value_ptr` are valid NUL-terminated C strings. `value_str` is pushed into
+        // `self.retained_option_values` before the call (and popped on failure) so its buffer
+        // outlives both the call and `avm_codec_destroy` if libavm retains the raw pointer.
+        let err = unsafe { avm_codec_set_option(ctx_ptr, key_ptr, value_ptr) };
+        if err != avm_codec_err_t_AVM_CODEC_OK {
+            self.retained_option_values.pop();
+            return AvifError::unknown_error(format!(
+                "avm_codec_set_option({key}, {value}) failed: {err}"
+            ));
         }
         Ok(())
     }

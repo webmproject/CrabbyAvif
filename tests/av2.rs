@@ -254,3 +254,55 @@ fn embedded_alpha_failure_in_sequence() -> AvifResult<()> {
 
     Ok(())
 }
+
+// Caller codec-specific options must not be overwritten by post-init defaults.
+#[test]
+fn codec_specific_option_override() -> AvifResult<()> {
+    let image = generate_gradient_image(16, 16, 8, PixelFormat::Yuv420, YuvRange::Full, false)?;
+    // Use speed 1 (< 2) so libavm does not unconditionally disable extended/4-way partitions.
+    let settings = encoder::Settings {
+        codec_choice: CodecChoice::Avm,
+        speed: Some(1),
+        ..Default::default()
+    };
+
+    let mut default_encoder = encoder::Encoder::create_with_settings(&settings)?;
+    default_encoder.add_image(&image)?;
+    let encoded_default = default_encoder.finish()?;
+    assert!(!encoded_default.is_empty());
+
+    let mut override_encoder = encoder::Encoder::create_with_settings(&settings)?;
+    override_encoder.set_codec_specific_option(None, "enable-ext-partitions".into(), "1".into());
+    override_encoder.set_codec_specific_option(
+        None,
+        "enable-uneven-4way-partitions".into(),
+        "1".into(),
+    );
+    override_encoder.add_image(&image)?;
+    let encoded_override = override_encoder.finish()?;
+    assert!(!encoded_override.is_empty());
+    assert_ne!(encoded_default, encoded_override);
+
+    let mut decoder = decoder::Decoder::default();
+    decoder.set_io_vec(encoded_override);
+    assert_eq!(decoder.parse(), Ok(()));
+    assert_eq!(decoder.next_image(), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn codec_specific_option_rejects_equals_in_key() -> AvifResult<()> {
+    let image = generate_gradient_image(16, 16, 8, PixelFormat::Yuv420, YuvRange::Full, false)?;
+    let settings = encoder::Settings {
+        codec_choice: CodecChoice::Avm,
+        speed: Some(9),
+        ..Default::default()
+    };
+    let mut encoder = encoder::Encoder::create_with_settings(&settings)?;
+    encoder.set_codec_specific_option(None, "tune=ssim".into(), "1".into());
+    assert_eq!(
+        encoder.add_image(&image),
+        Err(AvifError::InvalidCodecSpecificOption)
+    );
+    Ok(())
+}
