@@ -81,7 +81,10 @@ impl Item {
     }
 
     pub(crate) fn stream<'a>(&'a mut self, io: &'a mut GenericIO) -> AvifResult<IStream<'a>> {
-        if let Some(idat) = self.idat.as_ref().filter(|idat| !idat.is_empty()) {
+        if let Some(idat) = self.idat.as_ref() {
+            if idat.is_empty() {
+                return AvifError::no_content();
+            }
             match self.extents.as_slice() {
                 [] => return AvifError::unknown_error("no extent"),
                 [extent] => {
@@ -486,7 +489,10 @@ impl Item {
     }
 
     pub(crate) fn max_extent(&self, sample: &DecodeSample) -> AvifResult<Extent> {
-        if self.idat.as_ref().is_some_and(|idat| !idat.is_empty()) {
+        if let Some(idat) = self.idat.as_ref() {
+            if idat.is_empty() {
+                return AvifError::no_content();
+            }
             return Ok(Extent::default());
         }
         if sample.size == 0 {
@@ -807,15 +813,15 @@ pub(crate) fn construct_items(
 
         if iloc.construction_method == 1 {
             if item.extents.is_empty() {
-                if !meta.idat.is_empty() {
-                    if shared_idat.is_none() {
-                        shared_idat = Some(Arc::new(meta.idat.try_clone()?));
-                    }
-                    // Cloning Arc only increments an atomic refcount across idat items.
-                    #[allow(clippy::disallowed_methods)]
-                    let idat_ref = shared_idat.as_ref().map(Arc::clone);
-                    item.idat = idat_ref;
+                if shared_idat.is_none() {
+                    shared_idat = Some(Arc::new(meta.idat.try_clone()?));
                 }
+                // Cloning Arc only increments an atomic refcount across idat items.
+                // Keep Some(empty) when meta.idat is absent so reads return NoContent instead of
+                // falling back to file offsets.
+                #[allow(clippy::disallowed_methods)]
+                let idat_ref = shared_idat.as_ref().map(Arc::clone);
+                item.idat = idat_ref;
             } else if item.idat.is_none() {
                 // This is not the first iloc entry for this item. Make sure that the earlier
                 // entry's extent is also from idat.
@@ -1096,7 +1102,8 @@ mod tests {
             ));
         }
 
-        // Empty idat with cm=1 leaves idat as None and rejects a second cm=1 entry.
+        // Missing idat with cm=1 stays marked as idat-stored (empty) and fails reads with
+        // NoContent instead of falling back to file offsets.
         meta.idat.clear();
         meta.iloc.items = vec![ItemLocationEntry {
             item_id: 1,
@@ -1104,15 +1111,33 @@ mod tests {
             extents: vec![Extent { offset: 0, size: 2 }],
             ..Default::default()
         }];
-        let items = construct_items(&meta, false, true)?;
-        assert!(items[&1].idat.is_none());
+        let mut items = construct_items(&meta, false, true)?;
+        let item = items.get_mut(&1).unwrap();
+        assert!(item.idat.as_ref().is_some_and(|idat| idat.is_empty()));
+        let mut io: GenericIO = Box::new(crate::internal_utils::io::DecoderMemoryIO {
+            data: vec![1, 2, 3, 4],
+        });
+        assert!(matches!(item.stream(&mut io), Err(AvifError::NoContent)));
+        let sample = DecodeSample {
+            item_id: 1,
+            offset: 0,
+            size: 2,
+            ..Default::default()
+        };
+        assert!(matches!(
+            item.max_extent(&sample),
+            Err(AvifError::NoContent)
+        ));
 
+        // A second cm=1 entry matches, while mixing cm=1 and cm=0 is rejected even without idat.
         meta.iloc.items.push(ItemLocationEntry {
             item_id: 1,
             construction_method: 1,
             extents: vec![Extent { offset: 2, size: 2 }],
             ..Default::default()
         });
+        assert!(construct_items(&meta, false, true).is_ok());
+        meta.iloc.items[1].construction_method = 0;
         assert!(matches!(
             construct_items(&meta, false, true),
             Err(AvifError::BmffParseFailed(_))

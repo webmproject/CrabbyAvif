@@ -2519,7 +2519,10 @@ impl Decoder {
             .ok_or(AvifError::BmffParseFailed("".into()))?;
         if item.extents.len() == 1 {
             if item.data_buffer.is_none() {
-                if let Some(idat) = item.idat.as_ref().filter(|idat| !idat.is_empty()) {
+                if let Some(idat) = item.idat.as_ref() {
+                    if idat.is_empty() {
+                        return AvifError::no_content();
+                    }
                     item.data_buffer = Some(idat.as_ref().try_clone()?);
                 }
             }
@@ -2534,9 +2537,13 @@ impl Decoder {
             }
         }
         // Item has multiple extents, merge them into a contiguous buffer.
-        if item.idat.as_ref().is_none_or(|idat| idat.is_empty()) {
-            let io = self.io.as_ref().ok_or(AvifError::IoNotSet)?;
-            item.validate_size_hint(io)?;
+        match item.idat.as_ref() {
+            Some(idat) if idat.is_empty() => return AvifError::no_content(),
+            Some(_) => {}
+            None => {
+                let io = self.io.as_ref().ok_or(AvifError::IoNotSet)?;
+                item.validate_size_hint(io)?;
+            }
         }
         let data = item.data_buffer.get_or_insert_with(Vec::new);
         let mut bytes_to_skip = data.len(); // These extents were already merged.
@@ -2545,7 +2552,7 @@ impl Decoder {
                 checked_decr!(bytes_to_skip, extent.size);
                 continue;
             }
-            if let Some(idat) = item.idat.as_ref().filter(|idat| !idat.is_empty()) {
+            if let Some(idat) = item.idat.as_ref() {
                 let offset = usize_from_u64(extent.offset)?;
                 let end_offset = checked_add!(offset, extent.size)?;
                 let range = offset..end_offset;
@@ -5115,6 +5122,39 @@ mod tests {
             .image
             .has_plane(Plane::A));
         Ok(())
+    }
+
+    #[test]
+    fn prepare_sample_missing_idat_returns_no_content() {
+        for extents in [
+            vec![Extent { offset: 0, size: 4 }],
+            vec![Extent { offset: 0, size: 2 }, Extent { offset: 2, size: 2 }],
+        ] {
+            let mut decoder = Decoder::default();
+            decoder.set_io_vec(vec![1, 2, 3, 4]);
+            decoder.items.insert(
+                1,
+                Item {
+                    id: 1,
+                    size: 4,
+                    extents,
+                    idat: Some(std::sync::Arc::new(Vec::new())),
+                    ..Item::default()
+                },
+            );
+            let mut tile = make_test_sequence_tile();
+            tile.input.samples.push(DecodeSample {
+                item_id: 1,
+                offset: 0,
+                size: 4,
+                ..Default::default()
+            });
+            decoder.tiles[DecodingItem::COLOR.usize()].push(tile);
+            assert_eq!(
+                decoder.prepare_sample(0, DecodingItem::COLOR, 0, None),
+                Err(AvifError::NoContent)
+            );
+        }
     }
 
     #[cfg(feature = "avm")]
