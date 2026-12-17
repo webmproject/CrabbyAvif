@@ -120,14 +120,20 @@ TEST_P(ImageAllocationTest, VariousCases) {
   // Minimum valid image dimensions.
   TestAllocation(1, 1, depth, yuv_format, planes, true);
 #if !defined(CRABBYAVIF_SANITIZER_BUILD)
-  // Maximum valid image dimensions. This allocation is too large for
+  // Default decoder image dimension limit. This allocation is too large for
   // sanitizers.
   TestAllocation(CRABBY_AVIF_DEFAULT_IMAGE_DIMENSION_LIMIT,
                  CRABBY_AVIF_DEFAULT_IMAGE_DIMENSION_LIMIT, depth, yuv_format,
                  planes, true);
 #endif
   // Invalid (too large).
-  TestAllocation((1 << 30), 1, depth, yuv_format, planes, false);
+  TestAllocation(std::numeric_limits<uint32_t>::max(),
+                 std::numeric_limits<uint32_t>::max(), depth, yuv_format,
+                 planes, false);
+  if (depth > 8) {
+    TestAllocation(std::numeric_limits<uint32_t>::max(), 1, depth, yuv_format,
+                   planes, false);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1131,6 +1137,49 @@ TEST(ImageTest, AvifBoolNonOneTruthy) {
     ASSERT_EQ(avifImageYUVToRGB(image.get(), &rgb), AVIF_RESULT_OK);
     EXPECT_GT(rgb.pixels[0], 240);
   }
+}
+
+TEST(ImageTest, AllocatePlanesDepthAndDimensions) {
+  for (uint32_t bad_depth : {0u, 17u, 32u}) {
+    for (avifPlanesFlag planes :
+         {AVIF_PLANES_YUV, AVIF_PLANES_A, AVIF_PLANES_ALL}) {
+      TestAllocation(4, 4, bad_depth, AVIF_PIXEL_FORMAT_YUV420, planes, false);
+    }
+  }
+  for (uint32_t depth : {1u, 7u, 8u}) {
+    ImagePtr image(avifImageCreate(4, 4, depth, AVIF_PIXEL_FORMAT_YUV420));
+    ASSERT_NE(image, nullptr);
+    ASSERT_EQ(avifImageAllocatePlanes(image.get(), AVIF_PLANES_ALL),
+              AVIF_RESULT_OK);
+    EXPECT_EQ(image->yuvRowBytes[AVIF_CHAN_Y], 4u);
+    EXPECT_EQ(image->alphaRowBytes, 4u);
+  }
+  {
+    ImagePtr image(avifImageCreate(4, 4, 10, AVIF_PIXEL_FORMAT_YUV420));
+    ASSERT_NE(image, nullptr);
+    ASSERT_EQ(avifImageAllocatePlanes(image.get(), AVIF_PLANES_ALL),
+              AVIF_RESULT_OK);
+    EXPECT_EQ(image->yuvRowBytes[AVIF_CHAN_Y], 8u);
+    EXPECT_EQ(image->alphaRowBytes, 8u);
+  }
+  {
+    ImagePtr overflow(avifImageCreate(std::numeric_limits<uint32_t>::max(),
+                                      std::numeric_limits<uint32_t>::max(), 8,
+                                      AVIF_PIXEL_FORMAT_YUV420));
+    ASSERT_NE(overflow, nullptr);
+    EXPECT_EQ(avifImageAllocatePlanes(overflow.get(), AVIF_PLANES_ALL),
+              AVIF_RESULT_INVALID_ARGUMENT);
+  }
+  {
+    ImagePtr overflow(avifImageCreate(std::numeric_limits<uint32_t>::max(), 1,
+                                      10, AVIF_PIXEL_FORMAT_YUV420));
+    ASSERT_NE(overflow, nullptr);
+    EXPECT_EQ(avifImageAllocatePlanes(overflow.get(), AVIF_PLANES_ALL),
+              AVIF_RESULT_INVALID_ARGUMENT);
+  }
+  TestAllocation(32769, 1, 8, AVIF_PIXEL_FORMAT_YUV420, AVIF_PLANES_ALL, true);
+  TestAllocation(65536, 1, 10, AVIF_PIXEL_FORMAT_YUV444, AVIF_PLANES_ALL, true);
+  TestAllocation(1, 32769, 8, AVIF_PIXEL_FORMAT_YUV420, AVIF_PLANES_ALL, true);
 }
 
 }  // namespace

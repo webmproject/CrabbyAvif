@@ -744,21 +744,20 @@ pub(crate) fn avif_image_allocate_planes_helper(
     image: &mut avifImage,
     planes: avifPlanesFlags,
 ) -> AvifResult<()> {
-    if image.width == 0
-        || image.height == 0
-        || image.width > decoder::DEFAULT_IMAGE_DIMENSION_LIMIT
-        || image.height > decoder::DEFAULT_IMAGE_DIMENSION_LIMIT
-    {
+    if image.width == 0 || image.height == 0 || image.depth == 0 || image.depth > 16 {
         return AvifError::invalid_argument();
     }
-    let channel_size: u32 = if image.depth == 8 { 1 } else { 2 };
+    let channel_size: u32 = if image.depth <= 8 { 1 } else { 2 };
     let alloc_width = round2_u32(image.width);
-    let y_row_bytes_u32 = checked_mul!(alloc_width, channel_size)?;
-    let y_row_bytes = usize_from_u32(y_row_bytes_u32)?;
+    let y_row_bytes_u32 = alloc_width
+        .checked_mul(channel_size)
+        .ok_or(AvifError::InvalidArgument)?;
+    let y_row_bytes = usize_from_u32(y_row_bytes_u32).map_err(|_| AvifError::InvalidArgument)?;
     let alloc_height = round2_u32(image.height);
     let y_size = y_row_bytes
-        .checked_mul(usize_from_u32(alloc_height)?)
+        .checked_mul(usize_from_u32(alloc_height).map_err(|_| AvifError::InvalidArgument)?)
         .ok_or(AvifError::InvalidArgument)?;
+    let _ = isize_from_usize(y_size).map_err(|_| AvifError::InvalidArgument)?;
     let yuv_format = PixelFormat::try_from(image.yuvFormat)?;
     let alloc_yuv =
         (planes & (avifPlanesFlag::AvifPlanesYuv as u32)) != 0 && yuv_format != PixelFormat::None;
@@ -791,14 +790,21 @@ pub(crate) fn avif_image_allocate_planes_helper(
                 let csx0 = yuv_format.chroma_shift_x().0 as u64;
                 let csx1 = yuv_format.chroma_shift_x().1 as u64;
                 let width = (((image.width as u64) + csx0) >> csx0) << csx1;
-                let alloc_width = round2_u32(u32_from_u64(width)?);
+                let alloc_width =
+                    round2_u32(u32_from_u64(width).map_err(|_| AvifError::InvalidArgument)?);
                 let csy = yuv_format.chroma_shift_y() as u64;
                 let height = ((image.height as u64) + csy) >> csy;
-                let alloc_height = round2_u32(u32_from_u64(height)?);
-                uv_row_bytes_u32 = checked_mul!(alloc_width, channel_size)?;
-                let uv_row_bytes = usize_from_u32(uv_row_bytes_u32)?;
+                let alloc_height =
+                    round2_u32(u32_from_u64(height).map_err(|_| AvifError::InvalidArgument)?);
+                uv_row_bytes_u32 = alloc_width
+                    .checked_mul(channel_size)
+                    .ok_or(AvifError::InvalidArgument)?;
+                let uv_row_bytes =
+                    usize_from_u32(uv_row_bytes_u32).map_err(|_| AvifError::InvalidArgument)?;
                 uv_size = uv_row_bytes
-                    .checked_mul(usize_from_u32(alloc_height)?)
+                    .checked_mul(
+                        usize_from_u32(alloc_height).map_err(|_| AvifError::InvalidArgument)?,
+                    )
                     .ok_or(AvifError::InvalidArgument)?;
             }
             for (plane, (existing, slot)) in image
@@ -1081,7 +1087,7 @@ pub unsafe extern "C" fn crabby_avifImageSetViewRect(
     dst.copy_no_alloc(src);
     dst.width = rect.width;
     dst.height = rect.height;
-    let pixel_size: u32 = if src.depth == 8 { 1 } else { 2 };
+    let pixel_size: u32 = if src.depth <= 8 { 1 } else { 2 };
     for channel in 0usize..4 {
         let (src_plane, src_row_bytes) = if channel < AVIF_PLANE_COUNT_YUV {
             (src.yuvPlanes[channel], src.yuvRowBytes[channel])
