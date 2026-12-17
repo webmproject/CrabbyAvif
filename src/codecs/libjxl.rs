@@ -511,7 +511,20 @@ impl Decoder for Libjxl {
                 let Some(pixi) = item.pixi() else {
                     return AvifError::bmff_parse_failed("pixi is mandatory with hxlI");
                 };
-                let premultiplied_alpha = item.alpi().is_some_and(|alpi| alpi.is_premultiplied);
+                let premultiplied_alpha = match item.alpi() {
+                    Some(alpi) => {
+                        if let Some(alpha_plane) = pixi
+                            .planes
+                            .iter()
+                            .find(|plane| plane.channel_idc == Some(ChannelIdc::Alpha))
+                            .or_else(|| pixi.planes.first())
+                        {
+                            alpi.validate_for_depth(alpha_plane.depth)?;
+                        }
+                        alpi.is_premultiplied
+                    }
+                    None => false,
+                };
                 let Some(codec_config) = item.properties.iter().find_map(|property| {
                     if let ItemProperty::CodecConfiguration(CodecConfiguration::JpegXl(
                         codec_config,
@@ -1058,5 +1071,99 @@ fn libjxl_enc_dec_test() -> Result<(), AvifError> {
     )?;
 
     assert!(are_images_equal(&image, &decoded)?);
+    Ok(())
+}
+
+#[test]
+fn alpi_depth_mismatch_rejected() -> AvifResult<()> {
+    let mut image = Image {
+        width: 4,
+        height: 4,
+        depth: 8,
+        yuv_format: PixelFormat::Yuv444,
+        ..Default::default()
+    };
+    image.allocate_planes(Category::Color)?;
+
+    let mut encoder = Libjxl::default();
+    let config = EncoderConfig {
+        quality: 90.0,
+        is_single_image: true,
+        ..Default::default()
+    };
+    let mut output_samples = vec![];
+    encoder.encode_image(&image, Category::Color, &config, &mut output_samples)?;
+    encoder.finish(&mut output_samples)?;
+
+    let item = Item {
+        width: image.width,
+        height: image.height,
+        properties: try_vec_exact![
+            ItemProperty::PixelInformation(PixelInformation {
+                planes: std::sync::Arc::new(try_vec_exact![
+                    PlanePixelInformation {
+                        depth: 8,
+                        channel_idc: Some(ChannelIdc::FirstColorChannel),
+                        subsampling_type: Some(image.yuv_format),
+                        subsampling_location: None,
+                    },
+                    PlanePixelInformation {
+                        depth: 8,
+                        channel_idc: Some(ChannelIdc::SecondColorChannel),
+                        subsampling_type: Some(image.yuv_format),
+                        subsampling_location: None,
+                    },
+                    PlanePixelInformation {
+                        depth: 8,
+                        channel_idc: Some(ChannelIdc::ThirdColorChannel),
+                        subsampling_type: Some(image.yuv_format),
+                        subsampling_location: None,
+                    },
+                    PlanePixelInformation {
+                        depth: 8,
+                        channel_idc: Some(ChannelIdc::Alpha),
+                        subsampling_type: None,
+                        subsampling_location: None,
+                    },
+                ]?),
+            }),
+            ItemProperty::AlphaInformation(crate::parser::mp4box::AlphaInformation {
+                is_premultiplied: true,
+                opaque_value: Some(1023),
+            }),
+            ItemProperty::CodecConfiguration(CodecConfiguration::JpegXl(
+                encoder.get_codec_configuration(&image, true, false),
+            )),
+        ]?,
+        is_made_up: true,
+        ..Default::default()
+    };
+
+    let mut decoder = Libjxl::default();
+    decoder.initialize(&DecoderConfig {
+        operating_point: 0,
+        all_layers: false,
+        width: image.width,
+        height: image.height,
+        depth: image.depth,
+        max_threads: 0,
+        image_size_limit: None,
+        max_input_size: 0,
+        codec_config: item.codec_config().unwrap().try_clone()?,
+        category: Category::Color,
+        android_mediacodec_output_color_format: AndroidMediaCodecOutputColorFormat::default(),
+    })?;
+    let mut decoded = Image::default();
+    assert_eq!(
+        decoder.get_next_image(
+            output_samples[0].sample_data()?,
+            0xff,
+            &mut decoded,
+            Category::Color,
+            Some(&item),
+            false,
+        ),
+        Err(AvifError::NotImplemented)
+    );
     Ok(())
 }

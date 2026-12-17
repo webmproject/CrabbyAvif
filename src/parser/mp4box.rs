@@ -213,6 +213,22 @@ impl TryClone for PixelInformation {
 #[derive(Debug, Default)]
 pub struct AlphaInformation {
     pub is_premultiplied: bool,
+    pub opaque_value: Option<u16>,
+}
+
+impl AlphaInformation {
+    pub(crate) fn validate_for_depth(&self, depth: u8) -> AvifResult<()> {
+        if let Some(opaque_value) = self.opaque_value {
+            let expected = 1u32
+                .checked_shl(u32::from(depth))
+                .and_then(|v| v.checked_sub(1))
+                .and_then(|v| u16::try_from(v).ok());
+            if Some(opaque_value) != expected {
+                return AvifError::not_implemented();
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(feature = "jpegxl")]
@@ -997,12 +1013,14 @@ fn parse_alpi(stream: &mut IStream) -> AvifResult<ItemProperty> {
     let opaque_value = stream.read_u16()?; // unsigned int (16) opaque_value;
     let transparent_value = stream.read_u16()?; // unsigned int (16) transparent_value;
 
-    // TODO: b/473502178 - Adapt the expected opaque_value to the alpha sample bit depth.
-    if opaque_value != 255 && transparent_value != 0 {
+    // Accepted standard max values for supported bit depths (8, 10, 12, 16); per-item depth
+    // compatibility is checked once pixel bit depth is known.
+    if !matches!(opaque_value, 255 | 1023 | 4095 | 65535) || transparent_value != 0 {
         return AvifError::not_implemented();
     }
     Ok(ItemProperty::AlphaInformation(AlphaInformation {
         is_premultiplied,
+        opaque_value: Some(opaque_value),
     }))
 }
 
@@ -3329,6 +3347,62 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn parse_alpi_values() -> AvifResult<()> {
+        for (flags, opaque_value, transparent_value, expected_ok) in [
+            (0u32, 255u16, 0u16, true),
+            (1, 255, 0, true),
+            (0, 1023, 0, true),
+            (1, 4095, 0, true),
+            (0, 65535, 0, true),
+            (0, 254, 0, false),
+            (0, 0, 0, false),
+            (1, 1000, 0, false),
+            (0, 255, 1, false),
+            (1, 255, 255, false),
+            (0, 100, 1, false),
+        ] {
+            let mut payload = flags.to_be_bytes().to_vec();
+            payload.extend_from_slice(&opaque_value.to_be_bytes());
+            payload.extend_from_slice(&transparent_value.to_be_bytes());
+            let res = mp4box::parse_alpi(&mut IStream::create(&payload));
+            if expected_ok {
+                assert!(
+                    res.is_ok(),
+                    "flags={flags} opaque={opaque_value} transparent={transparent_value}: {res:?}"
+                );
+            } else {
+                assert!(
+                    matches!(res, Err(AvifError::NotImplemented)),
+                    "flags={flags} opaque={opaque_value} transparent={transparent_value}: {res:?}"
+                );
+            }
+        }
+        for (opaque_value, valid_depth) in [(255, 8), (1023, 10), (4095, 12), (65535, 16)] {
+            let alpi = mp4box::AlphaInformation {
+                is_premultiplied: true,
+                opaque_value: Some(opaque_value),
+            };
+            assert_eq!(alpi.validate_for_depth(valid_depth), Ok(()));
+            for other_depth in [8, 10, 12, 16] {
+                if other_depth != valid_depth {
+                    assert_eq!(
+                        alpi.validate_for_depth(other_depth),
+                        Err(AvifError::NotImplemented)
+                    );
+                }
+            }
+        }
+        let alpi_mini = mp4box::AlphaInformation {
+            is_premultiplied: true,
+            opaque_value: None,
+        };
+        for depth in [8, 10, 12, 16] {
+            assert_eq!(alpi_mini.validate_for_depth(depth), Ok(()));
+        }
         Ok(())
     }
 }

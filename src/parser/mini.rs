@@ -612,6 +612,7 @@ pub(crate) fn parse_mini(
         if has_alpha && alpha_item_data_size == 0 {
             ItemProperty::AlphaInformation(AlphaInformation {
                 is_premultiplied: alpha_is_premultiplied,
+                opaque_value: None,
             })
         } else {
             ItemProperty::Unused
