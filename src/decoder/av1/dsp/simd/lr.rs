@@ -4619,8 +4619,15 @@ mod narrow {
         }
 
         /// The AVX2 row kernels (see [`RowKernels`]) with pluggable `ab` kernel `A`.
-        #[derive(Clone, Copy)]
         struct Avx2<A>(Avx2Token, A);
+
+        impl<A: Copy> Copy for Avx2<A> {}
+
+        impl<A: Copy> Clone for Avx2<A> {
+            fn clone(&self) -> Self {
+                *self
+            }
+        }
 
         impl<A: AbKernel> RowKernels for Avx2<A> {
             #[inline(always)]
@@ -4830,8 +4837,15 @@ pub mod avx2 {
         );
     }
 
-    #[derive(Clone, Copy)]
     struct WideAbAdapter<A>(A);
+
+    impl<A: Copy> Copy for WideAbAdapter<A> {}
+
+    impl<A: Copy> Clone for WideAbAdapter<A> {
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
 
     impl<A: WideAbKernel> WideAb for WideAbAdapter<A> {
         #[inline(always)]

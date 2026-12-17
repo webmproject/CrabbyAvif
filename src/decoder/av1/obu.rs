@@ -18,6 +18,7 @@
 use crate::decoder::av1::bitreader::BitReader;
 use crate::decoder::av1::error::{Error, Result};
 use crate::decoder::av1::headers::{FrameHeader, SequenceHeader};
+use crate::internal_utils::VecExtension;
 
 const OBU_SEQUENCE_HEADER: u32 = 1;
 const OBU_TEMPORAL_DELIMITER: u32 = 2;
@@ -140,7 +141,7 @@ fn parse_tile_group<'a>(
             s + 1
         };
         let tile = data.get(pos..pos + size).ok_or(Error::Truncated)?;
-        tiles.push(tile);
+        tiles.try_push(tile)?;
         pos += size;
     }
     Ok(tg_end == num_tiles - 1)
@@ -231,7 +232,7 @@ pub fn parse_first_frame(mut data: &[u8]) -> Result<FrameData<'_>> {
                     FrameHeader::parse(obu.payload, s, obu.temporal_id, obu.spatial_id)?;
                 let num_tiles = fh.tile_info.cols * fh.tile_info.rows;
                 if num_tiles > 1 {
-                    tiles.reserve(num_tiles);
+                    tiles.try_reserve_vec(num_tiles)?;
                 }
                 if obu.obu_type == OBU_FRAME {
                     let offset = header_bits.div_ceil(8);

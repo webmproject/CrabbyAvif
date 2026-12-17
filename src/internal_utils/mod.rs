@@ -15,25 +15,25 @@
 // Same as vec![] but returns an error if the allocation fails.
 macro_rules! try_vec_exact {
     () => {
-        Ok::<_, AvifError>(Vec::new())
+        Ok::<_, $crate::AvifError>(Vec::new())
     };
     ($elem:expr; $n:expr) => {{
         let n = $n;
-        match crate::internal_utils::create_vec_exact(n) {
+        match $crate::internal_utils::create_vec_exact(n) {
             Ok(mut vec) => {
                 #[allow(clippy::disallowed_methods)]
                 vec.resize(n, $elem);
-                Ok::<_, AvifError>(vec)
+                Ok::<_, $crate::AvifError>(vec)
             }
             Err(err) => Err(err),
         }
     }};
     ($($x:expr),+ $(,)?) => {{
         let items = [$($x),+];
-        match crate::internal_utils::create_vec_exact(items.len()) {
+        match $crate::internal_utils::create_vec_exact(items.len()) {
             Ok(mut vec) => {
                 vec.extend(items);
-                Ok::<_, AvifError>(vec)
+                Ok::<_, $crate::AvifError>(vec)
             }
             Err(err) => Err(err),
         }
@@ -562,6 +562,11 @@ pub(crate) trait VecExtension<T> {
     fn try_extend_from_slice(&mut self, value: &[T]) -> AvifResult<()>
     where
         T: Copy;
+    #[cfg(any(feature = "native_av1", test))]
+    #[allow(dead_code)] // Used in a follow-up change.
+    fn try_resize(&mut self, new_len: usize, value: T) -> AvifResult<()>
+    where
+        T: Copy;
 }
 
 impl<T> VecExtension<T> for Vec<T> {
@@ -629,6 +634,77 @@ impl<T> VecExtension<T> for Vec<T> {
         self.try_reserve_vec(value.len())?;
         #[allow(clippy::disallowed_methods)]
         self.extend_from_slice(value);
+        Ok(())
+    }
+
+    #[cfg(any(feature = "native_av1", test))]
+    #[allow(dead_code)] // Used in a follow-up change.
+    fn try_resize(&mut self, new_len: usize, value: T) -> AvifResult<()>
+    where
+        T: Copy,
+    {
+        if new_len > self.len() {
+            self.try_reserve_vec_exact(new_len - self.len())?;
+        }
+        #[allow(clippy::disallowed_methods)]
+        self.resize(new_len, value);
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "native_av1", test))]
+#[allow(dead_code)] // Used in a follow-up change.
+pub(crate) trait VecDequeExtension<T> {
+    fn try_push_back(&mut self, value: T) -> AvifResult<()>;
+    fn try_insert(&mut self, index: usize, value: T) -> AvifResult<()>;
+}
+
+#[cfg(any(feature = "native_av1", test))]
+#[allow(dead_code)] // Used in a follow-up change.
+fn try_reserve_vec_deque_one<T>(deque: &mut std::collections::VecDeque<T>) -> AvifResult<()> {
+    let required_capacity = deque
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| AvifError::map_out_of_memory(()))?;
+    if required_capacity <= deque.capacity() {
+        return Ok(());
+    }
+    check_allocation_size::<T>(required_capacity)?;
+    let doubled_capacity = deque.capacity().saturating_mul(2);
+    if doubled_capacity > required_capacity && check_allocation_size::<T>(doubled_capacity).is_err()
+    {
+        let max_count = match std::mem::size_of::<T>() {
+            0 => usize::MAX,
+            size => (MAX_ALLOCATION_SIZE - 1) / size,
+        };
+        let target_cap = deque
+            .capacity()
+            .saturating_add((deque.capacity() / 4).max(1))
+            .min(max_count)
+            .max(required_capacity);
+        let target_additional = target_cap - deque.len();
+        return deque
+            .try_reserve_exact(target_additional)
+            .or_else(|_| deque.try_reserve_exact(1))
+            .map_err(AvifError::map_out_of_memory);
+    }
+    deque.try_reserve(1).map_err(AvifError::map_out_of_memory)
+}
+
+#[cfg(any(feature = "native_av1", test))]
+impl<T> VecDequeExtension<T> for std::collections::VecDeque<T> {
+    fn try_push_back(&mut self, value: T) -> AvifResult<()> {
+        try_reserve_vec_deque_one(self)?;
+        self.push_back(value);
+        Ok(())
+    }
+
+    fn try_insert(&mut self, index: usize, value: T) -> AvifResult<()> {
+        if index > self.len() {
+            return AvifError::invalid_argument();
+        }
+        try_reserve_vec_deque_one(self)?;
+        self.insert(index, value);
         Ok(())
     }
 }
@@ -744,6 +820,31 @@ mod tests {
         );
         assert_eq!(
             non_empty.try_reserve_vec(usize::MAX),
+            Err(AvifError::OutOfMemory)
+        );
+
+        non_empty.try_resize(5, 9)?;
+        assert_eq!(non_empty, [1, 2, 3, 9, 9]);
+        non_empty.try_resize(2, 0)?;
+        assert_eq!(non_empty, [1, 2]);
+        assert_eq!(
+            vec_u32.try_resize(MAX_ALLOCATION_SIZE / 4, 0),
+            Err(AvifError::OutOfMemory)
+        );
+
+        let mut deque = std::collections::VecDeque::new();
+        deque.try_push_back(10u32)?;
+        deque.try_push_back(30u32)?;
+        deque.try_insert(1, 20u32)?;
+        assert_eq!(deque.iter().copied().collect::<Vec<_>>(), [10, 20, 30]);
+        assert_eq!(deque.try_insert(4, 40u32), AvifError::invalid_argument());
+
+        #[allow(dead_code)]
+        struct Oversized([u8; MAX_ALLOCATION_SIZE]);
+        let mut huge_deque: std::collections::VecDeque<Oversized> =
+            std::collections::VecDeque::new();
+        assert_eq!(
+            try_reserve_vec_deque_one(&mut huge_deque),
             Err(AvifError::OutOfMemory)
         );
         Ok(())

@@ -84,7 +84,6 @@ pub type SgrUnitsFn<T> =
 /// The decoder only calls kernels through this table. [`Dsp::new`] initializes
 /// it with `Self::simd(bd)`, while `Dsp::portable(bd)` provides the scalar
 /// implementation.
-#[derive(Clone, Copy)]
 pub struct Dsp<T: Pixel> {
     pub inv_txfm_add: InvTxfmAddFn<T>,
     pub predict_intra: PredictIntraFn<T>,
@@ -107,6 +106,14 @@ pub struct Dsp<T: Pixel> {
     /// [`simd::itx::itx16_table`]), populated for 8-bit `u8` streams.
     #[cfg(feature = "native_av1_simd")]
     pub itx16: Option<&'static [[Itx16Fn<T>; 16]; 19]>,
+}
+
+impl<T: Pixel> Copy for Dsp<T> {}
+
+impl<T: Pixel> Clone for Dsp<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<T: Pixel> Dsp<T> {

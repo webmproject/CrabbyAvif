@@ -16,7 +16,7 @@
 
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     /// The data ended before the syntax element could be read.
     Truncated,
@@ -27,9 +27,20 @@ pub enum Error {
     Unsupported(&'static str),
     /// Invalid decode options.
     InvalidOptions(&'static str),
+    /// Memory allocation failed or exceeded safe bounds.
+    OutOfMemory,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<crate::AvifError> for Error {
+    fn from(err: crate::AvifError) -> Self {
+        match err {
+            crate::AvifError::OutOfMemory => Error::OutOfMemory,
+            _ => Error::Invalid("unexpected internal error"),
+        }
+    }
+}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -38,6 +49,7 @@ impl fmt::Display for Error {
             Error::Invalid(s) => write!(f, "invalid bitstream: {s}"),
             Error::Unsupported(s) => write!(f, "unsupported feature: {s}"),
             Error::InvalidOptions(s) => write!(f, "invalid options: {s}"),
+            Error::OutOfMemory => write!(f, "out of memory"),
         }
     }
 }

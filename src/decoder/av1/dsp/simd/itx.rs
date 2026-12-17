@@ -1149,8 +1149,15 @@ impl<const N: usize> RowLanes<N> for S16<N> {
 }
 
 /// Signed clamping range of `r` bits, splatted.
-#[derive(Copy, Clone)]
 pub(crate) struct Clamp<V: TxLanes>(V::ClampData);
+
+impl<V: TxLanes> Copy for Clamp<V> {}
+
+impl<V: TxLanes> Clone for Clamp<V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
 
 const _: () = assert!(std::mem::size_of::<Clamp<S16<8>>>() == 0);
 const _: () = assert!(std::mem::size_of::<Clamp<S16<4>>>() == 0);

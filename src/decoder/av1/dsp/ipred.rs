@@ -57,7 +57,6 @@ pub const MAX_EDGE: usize = 128;
 ///
 /// Only the samples the selected predictor reads need to be valid, see
 /// [`edge_needs`]; the other entries are unspecified.
-#[derive(Clone)]
 pub struct IntraEdges<T: Pixel> {
     /// `AboveRow[-1]` (== `LeftCol[-1]`).
     pub top_left: T,
@@ -67,6 +66,14 @@ pub struct IntraEdges<T: Pixel> {
     /// `LeftCol[i]` for `i = 0..edge_needs().1` (entries beyond are
     /// unspecified).
     pub left: [T; MAX_EDGE],
+}
+
+impl<T: Pixel> Copy for IntraEdges<T> {}
+
+impl<T: Pixel> Clone for IntraEdges<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<T: Pixel> Default for IntraEdges<T> {

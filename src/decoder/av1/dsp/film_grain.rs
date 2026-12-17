@@ -46,7 +46,7 @@ use crate::decoder::av1::pixel::{clip3, round2, Pixel};
 /// Film grain parameters, field names as in spec 5.9.30 / 6.8.20.
 /// Arrays are sized to their maximum and only the first `num_*` entries are
 /// meaningful.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FilmGrainParams {
     pub apply_grain: bool,
     pub grain_seed: u16,

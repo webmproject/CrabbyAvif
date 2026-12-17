@@ -42,6 +42,7 @@ impl From<av1::Error> for AvifError {
     fn from(err: av1::Error) -> Self {
         match err {
             av1::Error::Truncated => AvifError::TruncatedData,
+            av1::Error::OutOfMemory => AvifError::OutOfMemory,
             _ => AvifError::UnknownError(format!("native: {err}")),
         }
     }
