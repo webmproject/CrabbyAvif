@@ -476,6 +476,21 @@ fn yuv8_to_rgb16_color(
     Ok(())
 }
 
+fn monochrome_y_lookup_table(
+    image: &image::Image,
+    kr: f32,
+    kg: f32,
+    kb: f32,
+) -> AvifResult<Vec<f32>> {
+    let (mut table_y, _table_uv) = unorm_lookup_tables(image, Mode::YuvCoefficients(kr, kg, kb))?;
+    if image.yuv_range == YuvRange::Limited {
+        for v in &mut table_y {
+            *v = clamp_f32(*v, 0.0, 1.0);
+        }
+    }
+    Ok(table_y)
+}
+
 fn yuv8_to_rgb8_monochrome(
     image: &image::Image,
     rgb: &mut rgb::Image,
@@ -483,7 +498,7 @@ fn yuv8_to_rgb8_monochrome(
     kg: f32,
     kb: f32,
 ) -> AvifResult<()> {
-    let (table_y, _table_uv) = unorm_lookup_tables(image, Mode::YuvCoefficients(kr, kg, kb))?;
+    let table_y = monochrome_y_lookup_table(image, kr, kg, kb)?;
     let rgb_max_channel_f = rgb.max_channel_f();
     let r_offset = rgb.format.r_offset();
     let g_offset = rgb.format.g_offset();
@@ -520,7 +535,7 @@ fn yuv16_to_rgb16_monochrome(
     kg: f32,
     kb: f32,
 ) -> AvifResult<()> {
-    let (table_y, _table_uv) = unorm_lookup_tables(image, Mode::YuvCoefficients(kr, kg, kb))?;
+    let table_y = monochrome_y_lookup_table(image, kr, kg, kb)?;
     let yuv_max_channel = image.max_channel();
     let rgb_max_channel_f = rgb.max_channel_f();
     let r_offset = rgb.format.r_offset();
@@ -548,7 +563,7 @@ fn yuv16_to_rgb8_monochrome(
     kg: f32,
     kb: f32,
 ) -> AvifResult<()> {
-    let (table_y, _table_uv) = unorm_lookup_tables(image, Mode::YuvCoefficients(kr, kg, kb))?;
+    let table_y = monochrome_y_lookup_table(image, kr, kg, kb)?;
     let yuv_max_channel = image.max_channel();
     let rgb_max_channel_f = rgb.max_channel_f();
     let r_offset = rgb.format.r_offset();
@@ -586,7 +601,7 @@ fn yuv8_to_rgb16_monochrome(
     kg: f32,
     kb: f32,
 ) -> AvifResult<()> {
-    let (table_y, _table_uv) = unorm_lookup_tables(image, Mode::YuvCoefficients(kr, kg, kb))?;
+    let table_y = monochrome_y_lookup_table(image, kr, kg, kb)?;
     let rgb_max_channel_f = rgb.max_channel_f();
     let r_offset = rgb.format.r_offset();
     let g_offset = rgb.format.g_offset();

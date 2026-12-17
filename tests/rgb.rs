@@ -1237,3 +1237,41 @@ fn depth32_image_rejected() -> AvifResult<()> {
     assert_eq!(rgb.convert_from_yuv(&image), Err(AvifError::ReformatFailed));
     Ok(())
 }
+
+#[test_matrix([8, 10, 12], [8, 10, 12])]
+fn yuv400_limited_range_clamping(yuv_depth: u8, rgb_depth: u8) -> AvifResult<()> {
+    let mut image = image::Image {
+        width: 2,
+        height: 1,
+        depth: yuv_depth,
+        yuv_format: PixelFormat::Yuv400,
+        yuv_range: YuvRange::Limited,
+        matrix_coefficients: MatrixCoefficients::Bt601,
+        ..Default::default()
+    };
+    image.allocate_planes(Category::Color)?;
+    let yuv_max = image.max_channel();
+    if yuv_depth == 8 {
+        image.row_mut(Plane::Y, 0)?.copy_from_slice(&[0, 255]);
+    } else {
+        image.row16_mut(Plane::Y, 0)?.copy_from_slice(&[0, yuv_max]);
+    }
+
+    let mut rgb = rgb::Image {
+        width: 2,
+        height: 1,
+        depth: rgb_depth,
+        format: rgb::Format::Rgb,
+        ..Default::default()
+    };
+    rgb.allocate()?;
+    rgb.convert_from_yuv(&image)?;
+
+    if rgb_depth == 8 {
+        assert_eq!(rgb.row(0)?, &[0, 0, 0, 255, 255, 255]);
+    } else {
+        let rgb_max = rgb.max_channel();
+        assert_eq!(rgb.row16(0)?, &[0, 0, 0, rgb_max, rgb_max, rgb_max]);
+    }
+    Ok(())
+}
