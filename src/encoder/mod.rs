@@ -80,9 +80,12 @@ impl TilingMode {
     fn log2(&self, width: u32, height: u32) -> (i32, i32) {
         match *self {
             Self::Auto => {
-                let image_area = width * height;
+                if width == 0 || height == 0 {
+                    return (0, 0);
+                }
+                let image_area = u64::from(width) * u64::from(height);
                 let tiles_log2 =
-                    floor_log2(std::cmp::min(image_area.div_ceil(512 * 512), 8)) as i32;
+                    floor_log2(std::cmp::min(image_area.div_ceil(512 * 512), 8) as u32) as i32;
                 let (dim1, dim2) = if width >= height { (width, height) } else { (height, width) };
                 let diff_log2 = floor_log2(dim1 / dim2) as i32;
                 let diff = std::cmp::max(0, tiles_log2 - diff_log2);
@@ -1284,6 +1287,17 @@ mod tests {
             tiling_mode.log2(height, width),
             (expected_tile_columns_log2, expected_tile_rows_log2)
         );
+    }
+
+    #[test]
+    fn auto_tiling_large_dimensions() {
+        let tiling_mode = TilingMode::Auto;
+        assert_eq!(tiling_mode.log2(65536, 65536), (1, 2));
+        assert_eq!(tiling_mode.log2(65536, 65535), (1, 2));
+        assert_eq!(tiling_mode.log2(65536, 16384), (0, 3));
+        assert_eq!(tiling_mode.log2(16384, 65536), (3, 0));
+        assert_eq!(tiling_mode.log2(0, 65536), (0, 0));
+        assert_eq!(tiling_mode.log2(65536, 0), (0, 0));
     }
 
     #[test]
