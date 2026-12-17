@@ -891,18 +891,25 @@ impl Item {
             stream.write_u32(0)?;
             // template unsigned int(16) frame_count = 1;
             stream.write_u16(1)?;
-            // string[32] compressorname;
-            let compressor_name = match self.codec_configuration {
-                Some(CodecConfiguration::Av1(_)) => "AOM Coding with CrabbyAvif      ",
+            // bit(8) compressorname[32];
+            // Section 12.1.3.3 of ISO/IEC 14496-12: byte 0 is the number of displayable UTF-8
+            // bytes (at most 31), followed by those bytes and padding to 32 bytes total.
+            let compressor_name: &[u8] = match self.codec_configuration {
+                Some(CodecConfiguration::Av1(_)) => b"AOM Coding with CrabbyAvif",
                 #[cfg(feature = "avm")]
-                Some(CodecConfiguration::Av2(_)) => "AVM Coding with CrabbyAvif      ",
+                Some(CodecConfiguration::Av2(_)) => b"AVM Coding with CrabbyAvif",
                 Some(CodecConfiguration::Hevc(_)) => unreachable!(),
                 #[cfg(feature = "jpegxl")]
-                Some(CodecConfiguration::JpegXl(_)) => "JPEG XL Coding with CrabbyAvif  ",
+                Some(CodecConfiguration::JpegXl(_)) => b"JPEG XL Coding with CrabbyAvif",
                 None => unreachable!(),
             };
-            assert_eq!(compressor_name.len(), 32);
-            stream.write_str(compressor_name)?;
+            let mut compressor_name_field = [0u8; 32];
+            let Some(dst) = compressor_name_field.get_mut(1..=compressor_name.len()) else {
+                return AvifError::unknown_error("compressorname exceeds 31 bytes");
+            };
+            dst.copy_from_slice(compressor_name);
+            compressor_name_field[0] = compressor_name.len() as u8;
+            stream.write_slice(&compressor_name_field)?;
             // template unsigned int(16) depth = 0x0018;
             stream.write_u16(0x0018)?;
             // int(16) pre_defined = -1
@@ -1056,5 +1063,61 @@ impl Item {
         self.write_stco(stream)?;
         self.write_stss(stream)?;
         stream.finish_box()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::mp4box::Av1CodecConfiguration;
+
+    #[test]
+    fn write_stsd_compressorname_is_length_prefixed() -> AvifResult<()> {
+        let cases = [
+            (
+                CodecConfiguration::Av1(Av1CodecConfiguration::default()),
+                b"AOM Coding with CrabbyAvif".as_slice(),
+            ),
+            #[cfg(feature = "avm")]
+            (
+                CodecConfiguration::Av2(crate::parser::mp4box::Av2CodecConfiguration {
+                    config_obus_count: 1,
+                    ..Default::default()
+                }),
+                b"AVM Coding with CrabbyAvif".as_slice(),
+            ),
+            #[cfg(feature = "jpegxl")]
+            (
+                CodecConfiguration::JpegXl(
+                    crate::parser::mp4box::JpegXlCodecConfiguration::default(),
+                ),
+                b"JPEG XL Coding with CrabbyAvif".as_slice(),
+            ),
+        ];
+        let image_metadata = Image {
+            width: 16,
+            height: 16,
+            depth: 8,
+            yuv_format: PixelFormat::Yuv420,
+            ..Default::default()
+        };
+        for (codec_config, expected_name) in cases {
+            let mut item = Item {
+                id: 1,
+                category: Category::Color,
+                codec_configuration: Some(codec_config),
+                ..Default::default()
+            };
+            let mut stream = OStream::default();
+            item.write_stsd(&mut stream, &image_metadata, false, false)?;
+            // stsd header (12) + entry_count (4) + sample entry header (8) + SampleEntry (8) +
+            // VisualSampleEntry fields before compressorname (2 + 2 + 12 + 2 + 2 + 4 + 4 + 4 + 2).
+            const COMPRESSORNAME_OFFSET: usize = 12 + 4 + 8 + 8 + 34;
+            let field = &stream.data[COMPRESSORNAME_OFFSET..COMPRESSORNAME_OFFSET + 32];
+            assert_eq!(field[0] as usize, expected_name.len());
+            assert_eq!(&field[1..1 + expected_name.len()], expected_name);
+            assert!(field[1 + expected_name.len()..].iter().all(|&b| b == 0));
+        }
+        Ok(())
     }
 }
