@@ -31,6 +31,28 @@ const MAX_VARTX_DEPTH: usize = 2;
 /// transform classes (the 2D class is unpadded, see `coef_tokens`).
 const LEVELS_PAD: usize = 4;
 
+pub(super) const OOM_ERR: &str = "oom";
+const TXB_ERR_INVALID: u32 = u32::MAX;
+const TXB_ERR_OOM: u32 = u32::MAX - 1;
+
+pub(super) fn map_block_error(s: &'static str) -> Error {
+    if s == OOM_ERR {
+        Error::OutOfMemory
+    } else {
+        Error::Invalid(s)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn txb_err(eob: u32) -> &'static str {
+    if eob == TXB_ERR_OOM {
+        OOM_ERR
+    } else {
+        "coef"
+    }
+}
+
 /// Register-sized internal result for block/partition decoding (`Ok(())` is
 /// `ptr == 0` in `x0`/`rax`, avoiding the 24-byte stack return of `Result<_, Error>`).
 type BlockResult<T = ()> = std::result::Result<T, &'static str>;
@@ -372,7 +394,7 @@ const TX_SET_INTER_2: usize = 2;
 const TX_SET_INTER_3: usize = 3;
 
 /// Per block state (the spec's block level variables).
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct Block {
     pub mi_row: usize,
     pub mi_col: usize,
@@ -477,7 +499,6 @@ impl std::ops::Index<usize> for BlockDecodedRow {
 }
 
 /// Scratch buffers reused across blocks.
-#[derive(Clone)]
 pub struct Scratch {
     /// Dequantized 8-bit coefficients (`T::MAX_BITDEPTH == 8`, range `[-32768, 32767]`).
     pub coeffs16: [i16; 1024],
@@ -672,41 +693,53 @@ fn record_parse_tx_qm<T: Pixel>(
     eob: usize,
     has_dc: bool,
     n_ac: usize,
-) {
-    let count = has_dc as usize + n_ac;
-    log.tx_entries.reserve(count);
+) -> BlockResult {
+    let mut out_idx = 0usize;
     if T::MAX_BITDEPTH == 8 {
         if has_dc {
             let val = sc.coeffs16[0] as i32;
             sc.coeffs16[0] = 0;
-            log.tx_entries.push(super::stage::pack_tx_entry(0, val));
+            sc.parse_entries[0] = super::stage::pack_tx_entry(0, val);
+            out_idx = 1;
         }
         let coeffs = &mut sc.coeffs16;
-        log.tx_entries.extend(sc.nz[..n_ac].iter().rev().map(|&e| {
+        for &e in sc.nz[..n_ac].iter().rev() {
             let rc = (e & 0x3FF) as usize;
             let val = coeffs[rc] as i32;
             coeffs[rc] = 0;
-            super::stage::pack_tx_entry(rc, val)
-        }));
+            if out_idx < sc.parse_entries.len() {
+                sc.parse_entries[out_idx] = super::stage::pack_tx_entry(rc, val);
+                out_idx += 1;
+            }
+        }
     } else {
         if has_dc {
             let val = sc.coeffs[0];
             sc.coeffs[0] = 0;
-            log.tx_entries.push(super::stage::pack_tx_entry(0, val));
+            sc.parse_entries[0] = super::stage::pack_tx_entry(0, val);
+            out_idx = 1;
         }
         let coeffs = &mut sc.coeffs;
-        log.tx_entries.extend(sc.nz[..n_ac].iter().rev().map(|&e| {
+        for &e in sc.nz[..n_ac].iter().rev() {
             let rc = (e & 0x3FF) as usize;
             let val = coeffs[rc];
             coeffs[rc] = 0;
-            super::stage::pack_tx_entry(rc, val)
-        }));
+            if out_idx < sc.parse_entries.len() {
+                sc.parse_entries[out_idx] = super::stage::pack_tx_entry(rc, val);
+                out_idx += 1;
+            }
+        }
     }
-    log.tx_headers.push(super::stage::TxRecHeader {
-        eob: eob as u16,
-        tx_type: plane_tx_type,
-        count: count as u16,
-    });
+    log.tx_entries
+        .try_extend_from_slice(&sc.parse_entries[..out_idx])
+        .map_err(|_| OOM_ERR)?;
+    log.tx_headers
+        .try_push(super::stage::TxRecHeader {
+            eob: eob as u16,
+            tx_type: plane_tx_type,
+            count: out_idx as u16,
+        })
+        .map_err(|_| OOM_ERR)
 }
 
 impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
@@ -809,8 +842,8 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
             if !skip {
                 let eob = self.coeffs::<false, false>(0, y_base_x, y_base_y, sub_y, y_plan);
                 if eob > 0 {
-                    if eob == u32::MAX {
-                        return Err("coef");
+                    if eob >= TXB_ERR_OOM {
+                        return Err(txb_err(eob));
                     }
                     self.reconstruct(0, y_base_x, y_base_y, y_tx, eob as usize);
                 }
@@ -888,8 +921,8 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
                         let eob =
                             self.coeffs::<true, false>(plane, uv_base_x, uv_base_y, sub_y, uv_plan);
                         if eob > 0 {
-                            if eob == u32::MAX {
-                                return Err("coef");
+                            if eob >= TXB_ERR_OOM {
+                                return Err(txb_err(eob));
                             }
                             self.reconstruct(plane, uv_base_x, uv_base_y, uv_tx, eob as usize);
                         }
@@ -1242,7 +1275,7 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
 
         // At most `32 * 32 * 3 = 3072` 4x4 transform blocks in a 128x128 coding block.
         if let super::stage::DecoderStage::Parse(log) = &mut self.stage {
-            log.tx_headers.reserve(3072);
+            log.tx_headers.try_reserve_vec(3072).map_err(|_| OOM_ERR)?;
         }
 
         #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
@@ -1267,11 +1300,12 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
                         let mut x = 0;
                         while x < y_n4w {
                             let start_x = y_base_x + 4 * (x + ox0);
-                            if start_x < y_max_x
-                                && self.coeffs::<false, true>(0, start_x, start_y, sub_y, y_plan)
-                                    == u32::MAX
-                            {
-                                return Err("coef");
+                            if start_x < y_max_x {
+                                let eob =
+                                    self.coeffs::<false, true>(0, start_x, start_y, sub_y, y_plan);
+                                if eob >= TXB_ERR_OOM {
+                                    return Err(txb_err(eob));
+                                }
                             }
                             x += y_step_x;
                         }
@@ -1315,12 +1349,13 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
                                 let mut x = 0;
                                 while x < uv_n4w {
                                     let start_x = uv_base_x + 4 * (x + ox);
-                                    if start_x < uv_max_x
-                                        && self.coeffs::<true, true>(
+                                    if start_x < uv_max_x {
+                                        let eob = self.coeffs::<true, true>(
                                             plane, start_x, start_y, sub_y, uv_plan,
-                                        ) == u32::MAX
-                                    {
-                                        return Err("coef");
+                                        );
+                                        if eob >= TXB_ERR_OOM {
+                                            return Err(txb_err(eob));
+                                        }
                                     }
                                     x += uv_step_x;
                                 }
@@ -1582,8 +1617,8 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         if c.coefs() {
             let eob = self.coeffs::<CHROMA, false>(plane, start_x, start_y, sub_y, plan);
             if eob > 0 {
-                if eob == u32::MAX {
-                    return Err("coef");
+                if eob >= TXB_ERR_OOM {
+                    return Err(txb_err(eob));
                 }
                 if c.recon() {
                     self.reconstruct(plane, start_x, start_y, tx_sz, eob as usize);
@@ -1809,11 +1844,17 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
             set_ctx_log2(&mut self.s.left.coef_ctx[plane], ly, plan.h4_log2, 0);
             if PARSE {
                 if let super::stage::DecoderStage::Parse(log) = &mut self.stage {
-                    log.tx_headers.push(super::stage::TxRecHeader {
-                        eob: 0,
-                        tx_type: TxType::DCT_DCT,
-                        count: 0,
-                    });
+                    if log
+                        .tx_headers
+                        .try_push(super::stage::TxRecHeader {
+                            eob: 0,
+                            tx_type: TxType::DCT_DCT,
+                            count: 0,
+                        })
+                        .is_err()
+                    {
+                        return TXB_ERR_OOM;
+                    }
                 }
             }
             return 0;
@@ -1940,16 +1981,25 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
             tok = msac.hi_tok(&mut cdf.coeff_br[tx_sz_ctx.min(3)][ptype][0]);
         }
         let Some((q, dc_category, dq)) = self.dc_coef(plane, plan, ax0, ly, y4, tok) else {
-            return u32::MAX;
+            return TXB_ERR_INVALID;
         };
         if PARSE {
             if let super::stage::DecoderStage::Parse(log) = &mut self.stage {
-                log.tx_entries.push(super::stage::pack_tx_entry(0, dq));
-                log.tx_headers.push(super::stage::TxRecHeader {
-                    eob: 1,
-                    tx_type,
-                    count: 1,
-                });
+                if log
+                    .tx_entries
+                    .try_push(super::stage::pack_tx_entry(0, dq))
+                    .is_err()
+                    || log
+                        .tx_headers
+                        .try_push(super::stage::TxRecHeader {
+                            eob: 1,
+                            tx_type,
+                            count: 1,
+                        })
+                        .is_err()
+                {
+                    return TXB_ERR_OOM;
+                }
             }
         } else if T::MAX_BITDEPTH == 8 {
             self.sc.coeffs16[0] = dq as i16;
@@ -2026,7 +2076,7 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         lbwl: usize,
         dc_dq: i32,
         eob_has_dc: usize,
-    ) -> Option<u32> {
+    ) -> u32 {
         #[cfg(all(feature = "native_av1_simd_tokens", target_arch = "x86_64"))]
         if let Some(token) = x86::avx2() {
             return self.coeffs_ac_no_qm_avx2::<PARSE, CLS0>(
@@ -2049,7 +2099,7 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         lbwl: usize,
         dc_dq: i32,
         eob_has_dc: usize,
-    ) -> Option<u32> {
+    ) -> u32 {
         self.coeffs_ac_no_qm_body::<PARSE, CLS0>(
             n_ac, ac_q, dq_shift, cf_max, lbwl, dc_dq, eob_has_dc,
         )
@@ -2066,8 +2116,8 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         lbwl: usize,
         dc_dq: i32,
         eob_has_dc: usize,
-    ) -> Option<u32> {
-        let mut m = self.t.msac.clone();
+    ) -> u32 {
+        let mut m = self.t.msac.clone_state();
         let log_opt = if PARSE {
             if let super::stage::DecoderStage::Parse(log) = &mut self.stage {
                 Some(&mut **log)
@@ -2155,7 +2205,7 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         let (dc_tok, num_ac, lbwl) = {
             let scan = coef_scan(tx_sz, tx_cls);
             let Some(scan) = scan.get(..eob) else {
-                return u32::MAX;
+                return TXB_ERR_INVALID;
             };
             let adj_bh = ADJ_BWL_HLOG2[ts];
             let bwl = ((adj_bh & 15) as usize).clamp(2, 5);
@@ -2193,7 +2243,7 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         if has_dc {
             let Some((q, cat, dq)) = self.dc_coef(plane, plan, ax0, ly, y4, dc_tok) else {
                 reset_scratch_on_err(self.sc);
-                return u32::MAX;
+                return TXB_ERR_INVALID;
             };
             cul_level = q;
             dc_category = cat;
@@ -2221,18 +2271,23 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
                     lbwl.max(2),
                 ) else {
                     reset_scratch_on_err(self.sc);
-                    return u32::MAX;
+                    return TXB_ERR_INVALID;
                 };
                 cul_level = cul_level.wrapping_add(c);
             }
             if PARSE {
                 if let super::stage::DecoderStage::Parse(log) = &mut self.stage {
-                    record_parse_tx_qm::<T>(self.sc, self.plane_tx_type, log, eob, has_dc, n_ac);
+                    if record_parse_tx_qm::<T>(self.sc, self.plane_tx_type, log, eob, has_dc, n_ac)
+                        .is_err()
+                    {
+                        reset_scratch_on_err(self.sc);
+                        return TXB_ERR_OOM;
+                    }
                 }
             }
         } else {
             let eob_has_dc = (eob << 1) | (has_dc as usize);
-            let Some(c) = (if tx_cls == 0 {
+            let c = if tx_cls == 0 {
                 self.coeffs_ac_no_qm::<PARSE, true>(
                     n_ac,
                     ac_q,
@@ -2252,10 +2307,11 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
                     dc_dq,
                     eob_has_dc,
                 )
-            }) else {
-                reset_scratch_on_err(self.sc);
-                return u32::MAX;
             };
+            if c >= TXB_ERR_OOM {
+                reset_scratch_on_err(self.sc);
+                return c;
+            }
             cul_level = cul_level.wrapping_add(c);
         }
         cul_level = cul_level.min(63);
@@ -2344,7 +2400,7 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         #[inline(always)]
         fn cold_hi_tok() {}
 
-        let mut m = self.t.msac.clone();
+        let mut m = self.t.msac.clone_state();
         let sc = &mut *self.sc;
         let mut cul_level = 0u32;
         let mut i = n_ac;
@@ -2417,7 +2473,7 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         } else {
             (1u64 << (7 + self.f.bd)) - 1
         };
-        let mut m = self.t.msac.clone();
+        let mut m = self.t.msac.clone_state();
         let sc = &mut *self.sc;
         let mut cul_level = 0u32;
         let mut i = n_ac;
@@ -2591,7 +2647,7 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
             (1u64 << (7 + self.f.bd)) - 1
         };
         let cf_max32 = cf_max as u32;
-        let mut m = self.t.msac.clone();
+        let mut m = self.t.msac.clone_state();
         let sc = &mut *self.sc;
         let mut i = n_ac;
         while i > 0 && !m.equi_locked() {
@@ -2818,7 +2874,7 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         ptype: usize,
         height: usize,
     ) -> (u32, usize) {
-        let mut m = self.t.msac.clone();
+        let mut m = self.t.msac.clone_state();
         let res = coef_tokens_core::<CLS, BWL, UPD>(
             &mut m,
             &mut self.t.cdf,
@@ -2876,7 +2932,7 @@ fn coeffs_ac_no_qm_core<T: Pixel, const PARSE: bool, const CLS0: bool, const LOS
     lbwl: usize,
     dc_dq: i32,
     eob_has_dc: usize,
-) -> Option<u32> {
+) -> u32 {
     #[cold]
     #[inline(always)]
     fn cold_hi_tok() {}
@@ -2914,7 +2970,7 @@ fn coeffs_ac_no_qm_core<T: Pixel, const PARSE: bool, const CLS0: bool, const LOS
             cold_hi_tok();
             let (q_hi, dq_hi) = m.ac_golomb(ac_q, dq_shift, cf_max);
             if q_hi == 0 {
-                return None;
+                return TXB_ERR_INVALID;
             }
             cul_level = cul_level.wrapping_add(q_hi & 0xFFFFF);
             dq_hi
@@ -2996,7 +3052,7 @@ fn coeffs_ac_no_qm_core<T: Pixel, const PARSE: bool, const CLS0: bool, const LOS
                 } else {
                     let (q_hi, dq_hi) = m.ac_golomb(ac_q, dq_shift, cf_max);
                     if q_hi == 0 {
-                        return None;
+                        return TXB_ERR_INVALID;
                     }
                     (q_hi & 0xFFFFF, dq_hi)
                 };
@@ -3015,19 +3071,24 @@ fn coeffs_ac_no_qm_core<T: Pixel, const PARSE: bool, const CLS0: bool, const LOS
     if PARSE {
         if let Some(log) = log {
             let count = out_idx.min(1024);
-            log.tx_entries
+            if log
+                .tx_entries
                 .try_extend_from_slice(&sc.parse_entries[..count])
-                .ok()?;
-            log.tx_headers
-                .try_push(super::stage::TxRecHeader {
-                    eob: eob as u16,
-                    tx_type,
-                    count: count as u16,
-                })
-                .ok()?;
+                .is_err()
+                || log
+                    .tx_headers
+                    .try_push(super::stage::TxRecHeader {
+                        eob: eob as u16,
+                        tx_type,
+                        count: count as u16,
+                    })
+                    .is_err()
+            {
+                return TXB_ERR_OOM;
+            }
         }
     }
-    Some(cul_level)
+    cul_level
 }
 
 #[inline(always)]
@@ -3231,7 +3292,7 @@ fn coeffs_ac_no_qm_m_avx2<T: Pixel, const PARSE: bool, const CLS0: bool>(
     lbwl: usize,
     dc_dq: i32,
     eob_has_dc: usize,
-) -> Option<u32> {
+) -> u32 {
     coeffs_ac_no_qm_core::<T, PARSE, CLS0, false>(
         m, sc, log, tx_type, n_ac, ac_q, dq_shift, cf_max, lbwl, dc_dq, eob_has_dc,
     )
@@ -3372,7 +3433,7 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
                                         tx_type: TxType::DCT_DCT,
                                         count: 0,
                                     })
-                                    .map_err(|_| "oom")?;
+                                    .map_err(|_| OOM_ERR)?;
                             }
                         }
                     } else {
@@ -3475,14 +3536,14 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
                                 if let super::stage::DecoderStage::Parse(log) = &mut self.stage {
                                     log.tx_entries
                                         .try_push(super::stage::pack_tx_entry(0, dq))
-                                        .map_err(|_| "oom")?;
+                                        .map_err(|_| OOM_ERR)?;
                                     log.tx_headers
                                         .try_push(super::stage::TxRecHeader {
                                             eob: 1,
                                             tx_type,
                                             count: 1,
                                         })
-                                        .map_err(|_| "oom")?;
+                                        .map_err(|_| OOM_ERR)?;
                                 }
                             } else if lc.recon() {
                                 if T::MAX_BITDEPTH == 8 {
@@ -3625,9 +3686,12 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
                                 if PARSE {
                                     if let super::stage::DecoderStage::Parse(log) = &mut self.stage
                                     {
-                                        record_parse_tx_qm::<T>(
+                                        if let Err(err) = record_parse_tx_qm::<T>(
                                             self.sc, tx_type, log, eob, has_dc, n_ac,
-                                        );
+                                        ) {
+                                            reset_scratch_on_err(self.sc);
+                                            return Err(err);
+                                        }
                                     }
                                 } else if !lc.recon() {
                                     self.clear_coeffs(tx_sz);
@@ -3644,7 +3708,7 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
                                 } else {
                                     None
                                 };
-                                let Some(c) = (if LOSSLESS {
+                                let c = if LOSSLESS {
                                     coeffs_ac_no_qm_core::<T, PARSE, true, true>(
                                         m,
                                         self.sc,
@@ -3686,10 +3750,11 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
                                         dc_dq,
                                         eob_has_dc,
                                     )
-                                }) else {
-                                    reset_scratch_on_err(self.sc);
-                                    return Err("coef");
                                 };
+                                if c >= TXB_ERR_OOM {
+                                    reset_scratch_on_err(self.sc);
+                                    return Err(txb_err(c));
+                                }
                                 cul_level = cul_level.wrapping_add(c);
                                 if !PARSE && !lc.recon() {
                                     self.clear_coeffs(tx_sz);
@@ -3758,7 +3823,7 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
             && y_base_x + y_n4w * 4 <= self.f.max_x[0]
             && y_base_y + y_n4h * 4 <= self.f.max_y[0]
         {
-            let mut m = self.t.msac.clone();
+            let mut m = self.t.msac.clone_state();
             let res = if y_plan.tx_sz == TxSize::Tx4x4 {
                 self.residual_chunk_plane_body::<false, false, false, true>(
                     &mut m, lc, 0, y_base_x, y_base_y, y_plan, 0, 0, y_n4w, y_n4h,
@@ -3792,7 +3857,7 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
     ) -> BlockResult {
         // Non-lossless multi-TU chroma is always >= 16x32 (`state.rs`).
         debug_assert_ne!(uv_plan.tx_sz, TxSize::Tx4x4);
-        let mut m = self.t.msac.clone();
+        let mut m = self.t.msac.clone_state();
         for plane in 1..3 {
             if plane == 2 {
                 if let Some(d) = self.sc.block_decoded[1].get_mut(by0..by0 + 16) {
@@ -3842,12 +3907,13 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
                 let mut x = 0;
                 while x < uv_n4w {
                     let start_x = uv_base_x + 4 * (x + ox);
-                    if start_x < uv_max_x
-                        && self.coeffs::<true, true>(plane, start_x, start_y, sub_y, uv_plan)
-                            == u32::MAX
-                    {
-                        err = Err("coef");
-                        break;
+                    if start_x < uv_max_x {
+                        let eob =
+                            self.coeffs::<true, true>(plane, start_x, start_y, sub_y, uv_plan);
+                        if eob >= TXB_ERR_OOM {
+                            err = Err(txb_err(eob));
+                            break;
+                        }
                     }
                     x += uv_step_x;
                 }
@@ -4006,7 +4072,7 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
         let uv_multi = !PARSE && (uv_n4w > uv_step_x || uv_n4h > uv_step_y);
         let uv_tx4 = LOSSLESS || uv_tx == TxSize::Tx4x4;
 
-        let mut m = self.t.msac.clone();
+        let mut m = self.t.msac.clone_state();
         for chunk_y in 0..height_chunks {
             for chunk_x in 0..width_chunks {
                 let ox0 = chunk_x << 4;

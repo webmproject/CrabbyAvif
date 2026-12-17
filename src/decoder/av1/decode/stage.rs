@@ -19,8 +19,10 @@
 
 use crate::decoder::av1::decode::block::{bh4, bw4, Block, Scratch};
 use crate::decoder::av1::decode::state::FrameCtx;
+use crate::decoder::av1::error::Result;
 use crate::decoder::av1::pixel::Pixel;
 use crate::decoder::av1::types::{BlockSize, IntraMode, TxSize, TxType};
+use crate::internal_utils::VecExtension;
 
 pub const FLAG_HAS_CHROMA: u16 = 1 << 0;
 pub const FLAG_AVAIL_U: u16 = 1 << 1;
@@ -116,7 +118,7 @@ impl LogChunk {
 
     #[cold]
     #[inline(never)]
-    fn record_palette(&mut self, b: &Block, sc: &Scratch, f: &FrameCtx) {
+    fn record_palette(&mut self, b: &Block, sc: &Scratch, f: &FrameCtx) -> Result<()> {
         let map_offset = self.palette_bytes.len() as u32;
         let block_h = b.bh4 * 4;
         let block_w = b.bw4 * 4;
@@ -125,7 +127,7 @@ impl LogChunk {
             yw = block_w;
             yh = block_h;
             for row in &sc.color_map_y[..yh] {
-                self.palette_bytes.extend_from_slice(&row[..yw]);
+                self.palette_bytes.try_extend_from_slice(&row[..yw])?;
             }
         }
         let (mut uvw, mut uvh) = (0, 0);
@@ -139,10 +141,10 @@ impl LogChunk {
                 uvh += 2;
             }
             for row in &sc.color_map_uv[..uvh] {
-                self.palette_bytes.extend_from_slice(&row[..uvw]);
+                self.palette_bytes.try_extend_from_slice(&row[..uvw])?;
             }
         }
-        self.palettes.push(PaletteRec {
+        self.palettes.try_push(PaletteRec {
             palette_y: b.palette_y,
             palette_u: b.palette_u,
             palette_v: b.palette_v,
@@ -151,7 +153,8 @@ impl LogChunk {
             map_uv_w: uvw as u8,
             map_uv_h: uvh as u8,
             map_offset,
-        });
+        })?;
+        Ok(())
     }
 
     pub fn record_block(
@@ -161,7 +164,7 @@ impl LogChunk {
         f: &FrameCtx,
         filter_type_y: bool,
         filter_type_uv: bool,
-    ) {
+    ) -> Result<()> {
         let flags = (b.has_chroma as u16 * FLAG_HAS_CHROMA)
             | (b.avail_u as u16 * FLAG_AVAIL_U)
             | (b.avail_l as u16 * FLAG_AVAIL_L)
@@ -175,10 +178,10 @@ impl LogChunk {
 
         let palette_sizes = (b.palette_size_y as u8) | ((b.palette_size_uv as u8) << 4);
         if palette_sizes != 0 {
-            self.record_palette(b, sc, f);
+            self.record_palette(b, sc, f)?;
         }
 
-        self.blocks.push(BlockRec {
+        self.blocks.try_push(BlockRec {
             mi_row: b.mi_row as u16,
             mi_col: b.mi_col as u16,
             flags,
@@ -192,7 +195,8 @@ impl LogChunk {
             cfl_alpha_u: b.cfl_alpha_u as i8,
             cfl_alpha_v: b.cfl_alpha_v as i8,
             palette_sizes,
-        });
+        })?;
+        Ok(())
     }
 }
 

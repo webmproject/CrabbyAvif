@@ -24,10 +24,19 @@ const EC_PROB_SHIFT: u32 = 6;
 const EC_MIN_PROB: u32 = 4;
 const WIN_SIZE: i32 = 64;
 
-#[derive(Clone)]
 struct ByteReader<'a> {
     buf: &'a [u8],
     pos: usize,
+}
+
+impl<'a> ByteReader<'a> {
+    #[inline(always)]
+    fn copy_state(&self) -> Self {
+        Self {
+            buf: self.buf,
+            pos: self.pos,
+        }
+    }
 }
 
 #[cold]
@@ -799,7 +808,6 @@ macro_rules! simd_symbol_body_hot {
     }};
 }
 
-#[derive(Clone)]
 pub struct SymbolDecoder<'a> {
     raw: ByteReader<'a>,
     dif: u64,
@@ -813,6 +821,18 @@ pub struct SymbolDecoder<'a> {
 fn cold_refill() {}
 
 impl<'a> SymbolDecoder<'a> {
+    /// Duplicates the decoder cursor state without copying via `Clone`.
+    #[inline(always)]
+    pub(crate) fn clone_state(&self) -> Self {
+        Self {
+            raw: self.raw.copy_state(),
+            dif: self.dif,
+            rng: self.rng,
+            cnt: self.cnt,
+            allow_update: self.allow_update,
+        }
+    }
+
     /// Spec `init_symbol(sz)` over the tile data `buf`.
     pub fn new(buf: &'a [u8], disable_cdf_update: bool) -> Self {
         let mut s = Self {

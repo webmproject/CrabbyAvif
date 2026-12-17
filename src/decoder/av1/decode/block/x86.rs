@@ -113,7 +113,7 @@ impl<T: Pixel> SbDecoder<'_, '_, '_, T> {
         dc_dq: i32,
         eob_has_dc: usize,
         _token: impl SimdToken,
-    ) -> Option<u32> {
+    ) -> u32 {
         self.coeffs_ac_no_qm_body::<PARSE, CLS0>(
             n_ac, ac_q, dq_shift, cf_max, lbwl, dc_dq, eob_has_dc,
         )

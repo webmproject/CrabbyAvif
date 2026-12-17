@@ -282,10 +282,10 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
                 0
             };
         self.decode_partition(r, c, self.f.sb_size)
-            .map_err(Error::Invalid)?;
+            .map_err(super::map_block_error)?;
         if let crate::decoder::av1::decode::stage::DecoderStage::Parse(log) = &mut self.stage {
             let num_blocks = log.blocks.len() - start_block;
-            log.sbs.push((r, c, num_blocks));
+            log.sbs.try_push((r, c, num_blocks))?;
         }
         Ok(())
     }
@@ -711,7 +711,8 @@ impl<'a, 'b, 's, T: Pixel> SbDecoder<'a, 'b, 's, T> {
             let fty = self.get_filter_type(0);
             let ftuv = if self.b.has_chroma { self.get_filter_type(1) } else { false };
             if let crate::decoder::av1::decode::stage::DecoderStage::Parse(log) = &mut self.stage {
-                log.record_block(&self.b, self.sc, self.f, fty, ftuv);
+                log.record_block(&self.b, self.sc, self.f, fty, ftuv)
+                    .map_err(|_| super::OOM_ERR)?;
             }
         }
         self.residual()
@@ -1707,7 +1708,7 @@ fn color_map_n<const N: usize>(
     w: usize,
     h: usize,
 ) {
-    let mut m = msac.clone();
+    let mut m = msac.clone_state();
     if m.allow_update() {
         for i in 1..(h + w - 1) {
             let j_max = i.min(w - 1);
