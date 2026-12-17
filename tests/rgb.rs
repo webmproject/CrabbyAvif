@@ -1350,3 +1350,187 @@ fn identity_gray_round_trip(depth: u8, format: rgb::Format) -> AvifResult<()> {
     }
     Ok(())
 }
+
+fn check_rgb_to_yuv_alpha_premultiply(
+    depth: u8,
+    yuv_format: PixelFormat,
+    rgb_format: rgb::Format,
+    image_premul: bool,
+    chroma_downsampling: ChromaDownsampling,
+) -> AvifResult<()> {
+    let width = 4;
+    let height = 4;
+    let max = ((1u32 << depth) - 1) as u16;
+    let alpha_half = max.div_ceil(2);
+    let raw_color = max / 2; // In premultiplied form with ~0.5 alpha, unpremultiplied == ~max.
+    let expected_color = if image_premul { raw_color / 2 } else { max };
+
+    let fill_image = |rgb: &mut rgb::Image, val: u16| -> AvifResult<()> {
+        let count = rgb.channel_count() as usize;
+        for j in 0..height {
+            if depth == 8 {
+                let row = rgb.row_mut(j)?;
+                for i in 0..width as usize {
+                    let base = i * count;
+                    match rgb_format {
+                        rgb::Format::Rgba => {
+                            row[base] = val as u8;
+                            row[base + 1] = (val / 2) as u8;
+                            row[base + 2] = (val / 4) as u8;
+                            row[base + 3] = alpha_half as u8;
+                        }
+                        rgb::Format::GrayA => {
+                            row[base] = val as u8;
+                            row[base + 1] = alpha_half as u8;
+                        }
+                        rgb::Format::AGray => {
+                            row[base] = alpha_half as u8;
+                            row[base + 1] = val as u8;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            } else {
+                let row = rgb.row16_mut(j)?;
+                for i in 0..width as usize {
+                    let base = i * count;
+                    match rgb_format {
+                        rgb::Format::Rgba => {
+                            row[base] = val;
+                            row[base + 1] = val / 2;
+                            row[base + 2] = val / 4;
+                            row[base + 3] = alpha_half;
+                        }
+                        rgb::Format::GrayA => {
+                            row[base] = val;
+                            row[base + 1] = alpha_half;
+                        }
+                        rgb::Format::AGray => {
+                            row[base] = alpha_half;
+                            row[base + 1] = val;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let mut src = rgb::Image {
+        width,
+        height,
+        depth,
+        format: rgb_format,
+        chroma_downsampling,
+        premultiply_alpha: !image_premul,
+        ..Default::default()
+    };
+    src.allocate()?;
+    fill_image(&mut src, raw_color)?;
+
+    let mut reference = rgb::Image {
+        width,
+        height,
+        depth,
+        format: rgb_format,
+        chroma_downsampling,
+        premultiply_alpha: image_premul,
+        ..Default::default()
+    };
+    reference.allocate()?;
+    fill_image(&mut reference, expected_color)?;
+
+    let mut yuv = image::Image {
+        width,
+        height,
+        depth,
+        yuv_format,
+        yuv_range: YuvRange::Full,
+        matrix_coefficients: MatrixCoefficients::Bt601,
+        alpha_premultiplied: image_premul,
+        ..Default::default()
+    };
+    src.convert_to_yuv(&mut yuv)?;
+
+    let mut expected_yuv = image::Image {
+        width,
+        height,
+        depth,
+        yuv_format,
+        yuv_range: YuvRange::Full,
+        matrix_coefficients: MatrixCoefficients::Bt601,
+        alpha_premultiplied: image_premul,
+        ..Default::default()
+    };
+    reference.convert_to_yuv(&mut expected_yuv)?;
+
+    for plane in [Plane::Y, Plane::U, Plane::V] {
+        if !yuv.has_plane(plane) {
+            continue;
+        }
+        let plane_height = yuv.height(plane) as u32;
+        let plane_width = yuv.width(plane);
+        for j in 0..plane_height {
+            if depth == 8 {
+                let got_row = yuv.row(plane, j)?;
+                let exp_row = expected_yuv.row(plane, j)?;
+                for i in 0..plane_width {
+                    let diff = got_row[i].abs_diff(exp_row[i]);
+                    assert!(
+                        diff <= 2,
+                        "depth={depth} {yuv_format:?} {rgb_format:?} image_premul={image_premul} {plane:?} ({i},{j}): got {}, expected {}",
+                        got_row[i],
+                        exp_row[i]
+                    );
+                }
+            } else {
+                let got_row = yuv.row16(plane, j)?;
+                let exp_row = expected_yuv.row16(plane, j)?;
+                for i in 0..plane_width {
+                    let diff = got_row[i].abs_diff(exp_row[i]);
+                    assert!(
+                        diff <= 4,
+                        "depth={depth} {yuv_format:?} {rgb_format:?} image_premul={image_premul} {plane:?} ({i},{j}): got {}, expected {}",
+                        got_row[i],
+                        exp_row[i]
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test_matrix(
+    [8, 10],
+    [PixelFormat::Yuv444, PixelFormat::Yuv422, PixelFormat::Yuv420, PixelFormat::Yuv400],
+    [rgb::Format::Rgba, rgb::Format::GrayA, rgb::Format::AGray],
+    [false, true]
+)]
+fn rgb_to_yuv_alpha_premultiply(
+    depth: u8,
+    yuv_format: PixelFormat,
+    rgb_format: rgb::Format,
+    image_premul: bool,
+) -> AvifResult<()> {
+    check_rgb_to_yuv_alpha_premultiply(
+        depth,
+        yuv_format,
+        rgb_format,
+        image_premul,
+        ChromaDownsampling::Automatic,
+    )
+}
+
+#[cfg(feature = "sharpyuv")]
+#[test_matrix([8, 10], [false, true])]
+fn rgb_to_yuv_sharpyuv_alpha_premultiply(depth: u8, image_premul: bool) -> AvifResult<()> {
+    check_rgb_to_yuv_alpha_premultiply(
+        depth,
+        PixelFormat::Yuv420,
+        rgb::Format::Rgba,
+        image_premul,
+        ChromaDownsampling::SharpYuv,
+    )
+}

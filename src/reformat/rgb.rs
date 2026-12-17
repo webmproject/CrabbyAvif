@@ -164,7 +164,7 @@ pub struct Image {
     pub row_bytes: u32,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum AlphaMultiplyMode {
     #[default]
     NoOp,
@@ -922,16 +922,49 @@ impl Image {
                 _ => AlphaMultiplyMode::NoOp,
             };
         if self.chroma_downsampling == ChromaDownsampling::SharpYuv {
-            sharpyuv::rgb_to_yuv(self, image)?;
+            if cfg!(feature = "sharpyuv")
+                && matches!(image.depth, 8 | 10 | 12)
+                && alpha_multiply_mode != AlphaMultiplyMode::NoOp
+                && image.yuv_format == PixelFormat::Yuv420
+                && !self.format.is_gray()
+            {
+                let mut tmp = Image {
+                    width: self.width,
+                    height: self.height,
+                    depth: self.depth,
+                    format: self.format,
+                    chroma_downsampling: self.chroma_downsampling,
+                    premultiply_alpha: self.premultiply_alpha,
+                    ..Default::default()
+                };
+                tmp.allocate()?;
+                for j in 0..self.height {
+                    if self.depth > 8 {
+                        let src_row = self.row16(j)?;
+                        tmp.row16_mut(j)?[..src_row.len()].copy_from_slice(src_row);
+                    } else {
+                        let src_row = self.row(j)?;
+                        tmp.row_mut(j)?[..src_row.len()].copy_from_slice(src_row);
+                    }
+                }
+                match alpha_multiply_mode {
+                    AlphaMultiplyMode::Multiply => tmp.premultiply_alpha()?,
+                    AlphaMultiplyMode::UnMultiply => tmp.unpremultiply_alpha()?,
+                    AlphaMultiplyMode::NoOp => {}
+                }
+                sharpyuv::rgb_to_yuv(&tmp, image)?;
+            } else {
+                sharpyuv::rgb_to_yuv(self, image)?;
+            }
         } else if self.format.is_gray() {
-            rgb_impl::rgb_gray_to_yuv(self, image)?;
+            rgb_impl::rgb_gray_to_yuv(self, image, alpha_multiply_mode)?;
         } else {
             let mut conversion_complete = false;
             if alpha_multiply_mode == AlphaMultiplyMode::NoOp {
                 conversion_complete = libyuv::rgb_to_yuv(self, image)?.is_some();
             }
             if !conversion_complete {
-                rgb_impl::rgb_to_yuv(self, image)?;
+                rgb_impl::rgb_to_yuv(self, image, alpha_multiply_mode)?;
             }
         }
         if image.has_plane(Plane::A) {

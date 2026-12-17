@@ -1225,29 +1225,74 @@ pub(crate) fn yuv_to_rgb_any(
 #[derive(Debug, Default)]
 struct YUVBlock(f32, f32, f32);
 
-pub(crate) fn rgb_gray_to_yuv(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> {
+#[inline(always)]
+fn apply_alpha_multiply_mode(mode: AlphaMultiplyMode, a: f32, channels: &mut [f32]) {
+    match mode {
+        AlphaMultiplyMode::NoOp => {}
+        AlphaMultiplyMode::Multiply => {
+            if a == 0.0 {
+                channels.fill(0.0);
+            } else if a < 1.0 {
+                for c in channels {
+                    *c *= a;
+                }
+            }
+        }
+        AlphaMultiplyMode::UnMultiply => {
+            if a == 0.0 {
+                channels.fill(0.0);
+            } else if a < 1.0 {
+                for c in channels {
+                    *c = (*c / a).min(1.0);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn rgb_gray_to_yuv(
+    rgb: &rgb::Image,
+    image: &mut image::Image,
+    alpha_multiply_mode: AlphaMultiplyMode,
+) -> AvifResult<()> {
     let rgb_channel_count = rgb.channel_count() as usize;
     let gray_offset = rgb.format.r_offset();
+    let alpha_offset = rgb.format.alpha_offset();
     let rgb_max_channel_f = rgb.max_channel_f();
     let (bias_y, range_y) = bias_and_range_y(image);
     let yuv_max_channel = image.max_channel();
     for j in 0..image.height {
-        for i in 0..image.width as usize {
-            let gray_pixel = if rgb.depth == 8 {
-                let src = rgb.row(j)?;
-                src[(i * rgb_channel_count) + gray_offset] as f32 / rgb_max_channel_f
-            } else {
-                let src = rgb.row16(j)?;
-                src[(i * rgb_channel_count) + gray_offset] as f32 / rgb_max_channel_f
-            };
-            // TODO: b/410088660 - handle alpha multiply/unmultiply.
-            let gray_pixel = to_unorm(bias_y, range_y, yuv_max_channel, gray_pixel);
-            if image.depth == 8 {
-                let dst_y = image.row_mut(Plane::Y, j)?;
-                dst_y[i] = gray_pixel as u8;
-            } else {
-                let dst_y = image.row16_mut(Plane::Y, j)?;
-                dst_y[i] = gray_pixel;
+        if rgb.depth == 8 {
+            let src = rgb.row(j)?;
+            for i in 0..image.width as usize {
+                let mut gray =
+                    [src[(i * rgb_channel_count) + gray_offset] as f32 / rgb_max_channel_f];
+                if alpha_multiply_mode != AlphaMultiplyMode::NoOp {
+                    let a = src[(i * rgb_channel_count) + alpha_offset] as f32 / rgb_max_channel_f;
+                    apply_alpha_multiply_mode(alpha_multiply_mode, a, &mut gray);
+                }
+                let gray_pixel = to_unorm(bias_y, range_y, yuv_max_channel, gray[0]);
+                if image.depth == 8 {
+                    image.row_mut(Plane::Y, j)?[i] = gray_pixel as u8;
+                } else {
+                    image.row16_mut(Plane::Y, j)?[i] = gray_pixel;
+                }
+            }
+        } else {
+            let src = rgb.row16(j)?;
+            for i in 0..image.width as usize {
+                let mut gray =
+                    [src[(i * rgb_channel_count) + gray_offset] as f32 / rgb_max_channel_f];
+                if alpha_multiply_mode != AlphaMultiplyMode::NoOp {
+                    let a = src[(i * rgb_channel_count) + alpha_offset] as f32 / rgb_max_channel_f;
+                    apply_alpha_multiply_mode(alpha_multiply_mode, a, &mut gray);
+                }
+                let gray_pixel = to_unorm(bias_y, range_y, yuv_max_channel, gray[0]);
+                if image.depth == 8 {
+                    image.row_mut(Plane::Y, j)?[i] = gray_pixel as u8;
+                } else {
+                    image.row16_mut(Plane::Y, j)?[i] = gray_pixel;
+                }
             }
         }
     }
@@ -1345,9 +1390,9 @@ fn rgb_pixel_to_yuv_pixel(
 
 // Reads an RGB pixel and converts it into YUV.
 macro_rules! yuv_pixel {
-    ($rgb:expr, $src16:expr, $src:expr, $i:expr, $rgb_channel_count:expr, $r_offset:expr, $g_offset:expr, $b_offset:expr, $rgb_max_channel_f:expr, $mode:expr, $range_y:expr, $range_uv:expr) => {{
+    ($rgb:expr, $src16:expr, $src:expr, $i:expr, $rgb_channel_count:expr, $r_offset:expr, $g_offset:expr, $b_offset:expr, $a_offset:expr, $alpha_multiply_mode:expr, $rgb_max_channel_f:expr, $mode:expr, $range_y:expr, $range_uv:expr) => {{
         let base = $i * $rgb_channel_count;
-        let rgb_pixel = if $rgb.depth > 8 {
+        let mut rgb_pixel = if $rgb.depth > 8 {
             [
                 $src16[base + $r_offset] as f32 / $rgb_max_channel_f,
                 $src16[base + $g_offset] as f32 / $rgb_max_channel_f,
@@ -1360,7 +1405,14 @@ macro_rules! yuv_pixel {
                 $src[base + $b_offset] as f32 / 255.0,
             ]
         };
-        // TODO: b/410088660 - handle alpha multiply/unmultiply.
+        if $alpha_multiply_mode != AlphaMultiplyMode::NoOp {
+            let a = if $rgb.depth > 8 {
+                $src16[base + $a_offset] as f32 / $rgb_max_channel_f
+            } else {
+                $src[base + $a_offset] as f32 / 255.0
+            };
+            apply_alpha_multiply_mode($alpha_multiply_mode, a, &mut rgb_pixel);
+        }
         rgb_pixel_to_yuv_pixel(
             $mode,
             rgb_pixel[0],
@@ -1438,10 +1490,15 @@ fn plane_two_rows16_mut<'a>(
     Ok((row0, row1))
 }
 
-fn rgb_to_yuv_420(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> {
+fn rgb_to_yuv_420(
+    rgb: &rgb::Image,
+    image: &mut image::Image,
+    alpha_multiply_mode: AlphaMultiplyMode,
+) -> AvifResult<()> {
     let r_offset = rgb.format.r_offset();
     let g_offset = rgb.format.g_offset();
     let b_offset = rgb.format.b_offset();
+    let a_offset = rgb.format.alpha_offset();
     let rgb_channel_count = rgb.channel_count() as usize;
     let rgb_max_channel_f = rgb.max_channel_f();
     let mode = (image as &image::Image).into();
@@ -1504,6 +1561,8 @@ fn rgb_to_yuv_420(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
                     r_offset,
                     g_offset,
                     b_offset,
+                    a_offset,
+                    alpha_multiply_mode,
                     rgb_max_channel_f,
                     mode,
                     range_y,
@@ -1518,6 +1577,8 @@ fn rgb_to_yuv_420(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
                     r_offset,
                     g_offset,
                     b_offset,
+                    a_offset,
+                    alpha_multiply_mode,
                     rgb_max_channel_f,
                     mode,
                     range_y,
@@ -1532,6 +1593,8 @@ fn rgb_to_yuv_420(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
                     r_offset,
                     g_offset,
                     b_offset,
+                    a_offset,
+                    alpha_multiply_mode,
                     rgb_max_channel_f,
                     mode,
                     range_y,
@@ -1546,6 +1609,8 @@ fn rgb_to_yuv_420(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
                     r_offset,
                     g_offset,
                     b_offset,
+                    a_offset,
+                    alpha_multiply_mode,
                     rgb_max_channel_f,
                     mode,
                     range_y,
@@ -1584,6 +1649,8 @@ fn rgb_to_yuv_420(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
                     r_offset,
                     g_offset,
                     b_offset,
+                    a_offset,
+                    alpha_multiply_mode,
                     rgb_max_channel_f,
                     mode,
                     range_y,
@@ -1598,6 +1665,8 @@ fn rgb_to_yuv_420(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
                     r_offset,
                     g_offset,
                     b_offset,
+                    a_offset,
+                    alpha_multiply_mode,
                     rgb_max_channel_f,
                     mode,
                     range_y,
@@ -1657,6 +1726,8 @@ fn rgb_to_yuv_420(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
                     r_offset,
                     g_offset,
                     b_offset,
+                    a_offset,
+                    alpha_multiply_mode,
                     rgb_max_channel_f,
                     mode,
                     range_y,
@@ -1674,6 +1745,8 @@ fn rgb_to_yuv_420(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
                         r_offset,
                         g_offset,
                         b_offset,
+                        a_offset,
+                        alpha_multiply_mode,
                         rgb_max_channel_f,
                         mode,
                         range_y,
@@ -1710,10 +1783,15 @@ fn rgb_to_yuv_420(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
     Ok(())
 }
 
-fn rgb_to_yuv_422(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> {
+fn rgb_to_yuv_422(
+    rgb: &rgb::Image,
+    image: &mut image::Image,
+    alpha_multiply_mode: AlphaMultiplyMode,
+) -> AvifResult<()> {
     let r_offset = rgb.format.r_offset();
     let g_offset = rgb.format.g_offset();
     let b_offset = rgb.format.b_offset();
+    let a_offset = rgb.format.alpha_offset();
     let rgb_channel_count = rgb.channel_count() as usize;
     let rgb_max_channel_f = rgb.max_channel_f();
     let mode = (image as &image::Image).into();
@@ -1765,6 +1843,8 @@ fn rgb_to_yuv_422(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
                     r_offset,
                     g_offset,
                     b_offset,
+                    a_offset,
+                    alpha_multiply_mode,
                     rgb_max_channel_f,
                     mode,
                     range_y,
@@ -1779,6 +1859,8 @@ fn rgb_to_yuv_422(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
                     r_offset,
                     g_offset,
                     b_offset,
+                    a_offset,
+                    alpha_multiply_mode,
                     rgb_max_channel_f,
                     mode,
                     range_y,
@@ -1812,6 +1894,8 @@ fn rgb_to_yuv_422(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
                 r_offset,
                 g_offset,
                 b_offset,
+                a_offset,
+                alpha_multiply_mode,
                 rgb_max_channel_f,
                 mode,
                 range_y,
@@ -1832,10 +1916,15 @@ fn rgb_to_yuv_422(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
     Ok(())
 }
 
-fn rgb_to_yuv_444(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> {
+fn rgb_to_yuv_444(
+    rgb: &rgb::Image,
+    image: &mut image::Image,
+    alpha_multiply_mode: AlphaMultiplyMode,
+) -> AvifResult<()> {
     let r_offset = rgb.format.r_offset();
     let g_offset = rgb.format.g_offset();
     let b_offset = rgb.format.b_offset();
+    let a_offset = rgb.format.alpha_offset();
     let rgb_channel_count = rgb.channel_count() as usize;
     let rgb_max_channel_f = rgb.max_channel_f();
     let mode = (image as &image::Image).into();
@@ -1871,6 +1960,8 @@ fn rgb_to_yuv_444(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
                     r_offset,
                     g_offset,
                     b_offset,
+                    a_offset,
+                    alpha_multiply_mode,
                     rgb_max_channel_f,
                     mode,
                     range_y,
@@ -1894,6 +1985,8 @@ fn rgb_to_yuv_444(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
                     r_offset,
                     g_offset,
                     b_offset,
+                    a_offset,
+                    alpha_multiply_mode,
                     rgb_max_channel_f,
                     mode,
                     range_y,
@@ -1908,10 +2001,15 @@ fn rgb_to_yuv_444(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
     Ok(())
 }
 
-fn rgb_to_yuv_400(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> {
+fn rgb_to_yuv_400(
+    rgb: &rgb::Image,
+    image: &mut image::Image,
+    alpha_multiply_mode: AlphaMultiplyMode,
+) -> AvifResult<()> {
     let r_offset = rgb.format.r_offset();
     let g_offset = rgb.format.g_offset();
     let b_offset = rgb.format.b_offset();
+    let a_offset = rgb.format.alpha_offset();
     let rgb_channel_count = rgb.channel_count() as usize;
     let rgb_max_channel_f = rgb.max_channel_f();
     let mode = (image as &image::Image).into();
@@ -1936,6 +2034,8 @@ fn rgb_to_yuv_400(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
                     r_offset,
                     g_offset,
                     b_offset,
+                    a_offset,
+                    alpha_multiply_mode,
                     rgb_max_channel_f,
                     mode,
                     range_y,
@@ -1955,6 +2055,8 @@ fn rgb_to_yuv_400(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
                     r_offset,
                     g_offset,
                     b_offset,
+                    a_offset,
+                    alpha_multiply_mode,
                     rgb_max_channel_f,
                     mode,
                     range_y,
@@ -1967,12 +2069,16 @@ fn rgb_to_yuv_400(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> 
     Ok(())
 }
 
-pub(crate) fn rgb_to_yuv(rgb: &rgb::Image, image: &mut image::Image) -> AvifResult<()> {
+pub(crate) fn rgb_to_yuv(
+    rgb: &rgb::Image,
+    image: &mut image::Image,
+    alpha_multiply_mode: AlphaMultiplyMode,
+) -> AvifResult<()> {
     match image.yuv_format {
-        PixelFormat::Yuv420 => rgb_to_yuv_420(rgb, image),
-        PixelFormat::Yuv422 => rgb_to_yuv_422(rgb, image),
-        PixelFormat::Yuv444 => rgb_to_yuv_444(rgb, image),
-        PixelFormat::Yuv400 => rgb_to_yuv_400(rgb, image),
+        PixelFormat::Yuv420 => rgb_to_yuv_420(rgb, image, alpha_multiply_mode),
+        PixelFormat::Yuv422 => rgb_to_yuv_422(rgb, image, alpha_multiply_mode),
+        PixelFormat::Yuv444 => rgb_to_yuv_444(rgb, image, alpha_multiply_mode),
+        PixelFormat::Yuv400 => rgb_to_yuv_400(rgb, image, alpha_multiply_mode),
         _ => Err(AvifError::NotImplemented),
     }
 }
