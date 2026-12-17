@@ -987,7 +987,10 @@ impl Image {
         if self.format == format {
             return Ok(self);
         }
-        if self.format == Format::Rgb565 || format == Format::Rgb565 {
+        if matches!(self.format, Format::Rgb565 | Format::Rgba1010102)
+            || matches!(format, Format::Rgb565 | Format::Rgba1010102)
+            || (!self.format.is_gray() && format.is_gray())
+        {
             return AvifError::not_implemented();
         }
         if !self.has_valid_pixels() {
@@ -1226,6 +1229,70 @@ mod tests {
         assert_eq!(
             image.shuffle_channels_to(format).unwrap().row(0).unwrap(),
             expected
+        );
+    }
+
+    #[test]
+    fn shuffle_channels_to_unsupported_formats() {
+        let rgba = Image {
+            width: 2,
+            height: 1,
+            depth: 8,
+            format: Format::Rgba,
+            pixels: Some(Pixels::Buffer(vec![10, 20, 30, 40, 50, 60, 70, 80])),
+            row_bytes: 8,
+            ..Default::default()
+        };
+        for dst_format in [
+            Format::Rgba1010102,
+            Format::Rgb565,
+            Format::Gray,
+            Format::GrayA,
+            Format::AGray,
+        ] {
+            let src = Image {
+                pixels: Some(Pixels::Buffer(vec![10, 20, 30, 40, 50, 60, 70, 80])),
+                ..rgba
+            };
+            assert!(
+                matches!(
+                    src.shuffle_channels_to(dst_format),
+                    Err(AvifError::NotImplemented)
+                ),
+                "Rgba -> {dst_format:?} should return NotImplemented"
+            );
+        }
+
+        let rgba10 = Image {
+            width: 2,
+            height: 1,
+            depth: 10,
+            format: Format::Rgba1010102,
+            pixels: Some(Pixels::Buffer(vec![0u8; 8])),
+            row_bytes: 8,
+            ..Default::default()
+        };
+        assert!(matches!(
+            rgba10.shuffle_channels_to(Format::Rgba),
+            Err(AvifError::NotImplemented)
+        ));
+
+        let gray_a = Image {
+            width: 1,
+            height: 1,
+            depth: 8,
+            format: Format::GrayA,
+            pixels: Some(Pixels::Buffer(vec![50, 200])),
+            row_bytes: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            gray_a
+                .shuffle_channels_to(Format::AGray)
+                .unwrap()
+                .row(0)
+                .unwrap(),
+            &[200, 50]
         );
     }
 
