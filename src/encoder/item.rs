@@ -366,14 +366,18 @@ impl Item {
         stream.finish_box()
     }
 
-    pub(crate) fn write_alpi(
+    pub(crate) fn write_alpx(
         &mut self,
         stream: &mut OStream,
         image_metadata: &Image,
     ) -> AvifResult<()> {
         let version = 0;
+        // Section 12.11.5.3.3 of ISO/IEC 14496-12: premultiplication_mode 0x01 means
+        // premultiplied in non-linear RGB signal space, whereas 0x02 means linear RGB display
+        // light space (after applying an EOTF). CrabbyAvif only supports premultiplication
+        // directly in non-linear RGB signal space (see b/473502178).
         let flags = if image_metadata.alpha_premultiplied { 0x01 } else { 0x00 };
-        stream.start_full_box("alpi", (version, flags))?;
+        stream.start_full_box("alpx", (version, flags))?;
         stream.write_u16(image_metadata.max_channel())?; // unsigned int (16) opaque_value;
         stream.write_u16(0)?; // unsigned int (16) transparent_value;
         stream.finish_box()
@@ -634,12 +638,12 @@ impl Item {
         })?;
         self.associations.try_push((index, false))?;
 
-        let force_write_alpi = force_write_extended_pixi; // Assumed.
+        let force_write_alpx = force_write_extended_pixi; // Assumed.
         if codec_supports_native_alpha_channel
             && item_metadata.alpha_present
-            && (item_metadata.alpha_premultiplied || force_write_alpi)
+            && (item_metadata.alpha_premultiplied || force_write_alpx)
         {
-            let index = ipco.write_property(|s| self.write_alpi(s, item_metadata))?;
+            let index = ipco.write_property(|s| self.write_alpx(s, item_metadata))?;
             self.associations.try_push((index, false))?;
         }
 
@@ -932,13 +936,13 @@ impl Item {
                     codec_supports_native_alpha_channel,
                 )?;
             }
-            let force_write_alpi = force_write_extended_pixi; // Assumed.
+            let force_write_alpx = force_write_extended_pixi; // Assumed.
             if self.category == Category::Color
                 && codec_supports_native_alpha_channel
                 && image_metadata.alpha_present
-                && (image_metadata.alpha_premultiplied || force_write_alpi)
+                && (image_metadata.alpha_premultiplied || force_write_alpx)
             {
-                self.write_alpi(stream, image_metadata)?;
+                self.write_alpx(stream, image_metadata)?;
             }
             self.write_ccst(stream)?;
             if self.category == Category::Alpha {

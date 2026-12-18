@@ -385,7 +385,7 @@ impl Item {
     }
 
     #[cfg(feature = "jpegxl")]
-    pub(crate) fn alpi(&self) -> Option<&AlphaInformation> {
+    pub(crate) fn alpx(&self) -> Option<&AlphaInformation> {
         find_property!(self.properties, AlphaInformation)
     }
 

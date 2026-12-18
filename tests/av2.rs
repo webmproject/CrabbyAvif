@@ -111,7 +111,9 @@ fn encode_decode(
     let expected_alpha_present =
         alpha != Alpha::None && (image_count > 1 || alpha != Alpha::Opaque);
     if !expected_alpha_present {
-        assert!(!encoded.windows(4).any(|w| w == b"alpi"));
+        assert!(!encoded.windows(4).any(|w| w == b"alpx"));
+    } else if image.alpha_premultiplied {
+        assert!(encoded.windows(4).any(|w| w == b"alpx"));
     }
 
     let mut decoder = decoder::Decoder::default();

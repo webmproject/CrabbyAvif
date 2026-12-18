@@ -1600,12 +1600,12 @@ impl Decoder {
             {
                 return AvifError::not_implemented();
             }
-            if let Some(alpi) = find_property!(alpha_properties, AlphaInformation) {
+            if let Some(alpx) = find_property!(alpha_properties, AlphaInformation) {
                 let alpha_depth = find_property!(alpha_properties, PixelInformation)
                     .and_then(|pixi| pixi.planes.first())
                     .map(|plane| Ok(plane.depth))
                     .unwrap_or_else(|| depth_from_properties(alpha_properties, "alpha"))?;
-                alpi.validate_for_depth(alpha_depth)?;
+                alpx.validate_for_depth(alpha_depth)?;
             }
         }
 
@@ -1621,20 +1621,20 @@ impl Decoder {
                 }
                 image.alpha_present = true;
                 image.alpha_premultiplied =
-                    if let Some(alpi) = find_property!(color_properties, AlphaInformation) {
-                        alpi.validate_for_depth(alpha_plane.depth)?;
-                        alpi.is_premultiplied
+                    if let Some(alpx) = find_property!(color_properties, AlphaInformation) {
+                        alpx.validate_for_depth(alpha_plane.depth)?;
+                        alpx.is_premultiplied
                     } else {
                         false
                     };
-            } else if let (Some(alpi), Some(plane)) = (
+            } else if let (Some(alpx), Some(plane)) = (
                 find_property!(color_properties, AlphaInformation),
                 pixi.planes.first(),
             ) {
-                alpi.validate_for_depth(plane.depth)?;
+                alpx.validate_for_depth(plane.depth)?;
             }
-        } else if let Some(alpi) = find_property!(color_properties, AlphaInformation) {
-            alpi.validate_for_depth(depth_from_properties(color_properties, "color")?)?;
+        } else if let Some(alpx) = find_property!(color_properties, AlphaInformation) {
+            alpx.validate_for_depth(depth_from_properties(color_properties, "color")?)?;
         }
 
         if let Some(gainmap_properties) = gainmap_properties {
@@ -5393,7 +5393,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_samples_and_populate_image_properties_alpi_depth_mismatch() -> AvifResult<()> {
+    fn validate_samples_and_populate_image_properties_alpx_depth_mismatch() -> AvifResult<()> {
         let pixi_8bit = ItemProperty::PixelInformation(PixelInformation {
             planes: vec![PlanePixelInformation {
                 depth: 8,
@@ -5412,7 +5412,7 @@ mod tests {
             }]
             .into(),
         });
-        let alpi_10bit = ItemProperty::AlphaInformation(AlphaInformation {
+        let alpx_10bit = ItemProperty::AlphaInformation(AlphaInformation {
             is_premultiplied: false,
             opaque_value: Some(1023),
         });
@@ -5425,14 +5425,14 @@ mod tests {
         let mut image = Image::default();
         let mut compression_format = CompressionFormat::Avif;
 
-        // Color item with alpha plane in pixi and mismatched alpi.
+        // Color item with alpha plane in pixi and mismatched alpx.
         assert_eq!(
             Decoder::validate_samples_and_populate_image_properties(
                 &tiles,
                 &[
                     ispe.try_clone()?,
                     pixi_8bit.try_clone()?,
-                    alpi_10bit.try_clone()?
+                    alpx_10bit.try_clone()?
                 ],
                 None,
                 None,
@@ -5444,14 +5444,14 @@ mod tests {
             ),
             Err(AvifError::NotImplemented)
         );
-        // Color item without ChannelIdc::Alpha in pixi and mismatched alpi.
+        // Color item without ChannelIdc::Alpha in pixi and mismatched alpx.
         assert_eq!(
             Decoder::validate_samples_and_populate_image_properties(
                 &tiles,
                 &[
                     ispe.try_clone()?,
                     pixi_8bit_no_idc.try_clone()?,
-                    alpi_10bit.try_clone()?,
+                    alpx_10bit.try_clone()?,
                 ],
                 None,
                 None,
@@ -5463,12 +5463,12 @@ mod tests {
             ),
             Err(AvifError::NotImplemented)
         );
-        // Alpha item with mismatched alpi.
+        // Alpha item with mismatched alpx.
         assert_eq!(
             Decoder::validate_samples_and_populate_image_properties(
                 &tiles,
                 &[ispe.try_clone()?],
-                Some(&vec![ispe, pixi_8bit_no_idc, alpi_10bit]),
+                Some(&vec![ispe, pixi_8bit_no_idc, alpx_10bit]),
                 None,
                 false,
                 false,

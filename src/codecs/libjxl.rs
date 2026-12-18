@@ -511,17 +511,17 @@ impl Decoder for Libjxl {
                 let Some(pixi) = item.pixi() else {
                     return AvifError::bmff_parse_failed("pixi is mandatory with hxlI");
                 };
-                let premultiplied_alpha = match item.alpi() {
-                    Some(alpi) => {
+                let premultiplied_alpha = match item.alpx() {
+                    Some(alpx) => {
                         if let Some(alpha_plane) = pixi
                             .planes
                             .iter()
                             .find(|plane| plane.channel_idc == Some(ChannelIdc::Alpha))
                             .or_else(|| pixi.planes.first())
                         {
-                            alpi.validate_for_depth(alpha_plane.depth)?;
+                            alpx.validate_for_depth(alpha_plane.depth)?;
                         }
-                        alpi.is_premultiplied
+                        alpx.is_premultiplied
                     }
                     None => false,
                 };
@@ -1075,7 +1075,7 @@ fn libjxl_enc_dec_test() -> Result<(), AvifError> {
 }
 
 #[test]
-fn alpi_depth_mismatch_rejected() -> AvifResult<()> {
+fn alpx_depth_mismatch_rejected() -> AvifResult<()> {
     let mut image = Image {
         width: 4,
         height: 4,

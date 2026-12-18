@@ -1022,15 +1022,15 @@ fn parse_pixi(stream: &mut IStream) -> AvifResult<ItemProperty> {
     }))
 }
 
-fn parse_alpi(stream: &mut IStream) -> AvifResult<ItemProperty> {
-    // Section 12.1.11.2 of ISO/IEC 14496-12 8th ed DAM 2.
+fn parse_alpx(stream: &mut IStream) -> AvifResult<ItemProperty> {
+    // Section 6.5.46 of ISO/IEC 23008-12 and AlphaInformationBox in ISO/IEC 14496-12.
     let (_, flags) = stream.read_and_enforce_version_and_flags(0)?;
     let is_premultiplied = match flags & 0x3 {
         0 => false,
         1 => true,
         // TODO: b/473502178 - Support color samples premultiplied by alpha in linear RGB space
         2 => return AvifError::not_implemented(),
-        _ => return AvifError::bmff_parse_failed("Reserved premultiplication_mode in alpi box"),
+        _ => return AvifError::bmff_parse_failed("Reserved premultiplication_mode in alpx box"),
     };
     if flags & 0x4 != 0 {
         return AvifError::not_implemented();
@@ -1457,7 +1457,7 @@ fn parse_ipco(stream: &mut IStream, is_track: bool) -> AvifResult<Vec<ItemProper
         match &header.box_type.0 {
             b"ispe" => properties.try_push(parse_ispe(&mut sub_stream)?)?,
             b"pixi" => properties.try_push(parse_pixi(&mut sub_stream)?)?,
-            b"alpi" => properties.try_push(parse_alpi(&mut sub_stream)?)?,
+            b"alpx" => properties.try_push(parse_alpx(&mut sub_stream)?)?,
             b"av1C" => properties.try_push(parse_av1C(&mut sub_stream)?)?,
             #[cfg(feature = "avm")]
             b"av2C" => properties.try_push(parse_av2C(&mut sub_stream)?)?,
@@ -3636,7 +3636,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_alpi_values() -> AvifResult<()> {
+    fn parse_alpx_values() -> AvifResult<()> {
         for (flags, opaque_value, transparent_value, expected_ok) in [
             (0u32, 255u16, 0u16, true),
             (1, 255, 0, true),
@@ -3653,7 +3653,7 @@ mod tests {
             let mut payload = flags.to_be_bytes().to_vec();
             payload.extend_from_slice(&opaque_value.to_be_bytes());
             payload.extend_from_slice(&transparent_value.to_be_bytes());
-            let res = mp4box::parse_alpi(&mut IStream::create(&payload));
+            let res = mp4box::parse_alpx(&mut IStream::create(&payload));
             if expected_ok {
                 assert!(
                     res.is_ok(),
@@ -3667,26 +3667,42 @@ mod tests {
             }
         }
         for (opaque_value, valid_depth) in [(255, 8), (1023, 10), (4095, 12), (65535, 16)] {
-            let alpi = mp4box::AlphaInformation {
+            let alpx = mp4box::AlphaInformation {
                 is_premultiplied: true,
                 opaque_value: Some(opaque_value),
             };
-            assert_eq!(alpi.validate_for_depth(valid_depth), Ok(()));
+            assert_eq!(alpx.validate_for_depth(valid_depth), Ok(()));
             for other_depth in [8, 10, 12, 16] {
                 if other_depth != valid_depth {
                     assert_eq!(
-                        alpi.validate_for_depth(other_depth),
+                        alpx.validate_for_depth(other_depth),
                         Err(AvifError::NotImplemented)
                     );
                 }
             }
         }
-        let alpi_mini = mp4box::AlphaInformation {
+        let alpx_mini = mp4box::AlphaInformation {
             is_premultiplied: true,
             opaque_value: None,
         };
         for depth in [8, 10, 12, 16] {
-            assert_eq!(alpi_mini.validate_for_depth(depth), Ok(()));
+            assert_eq!(alpx_mini.validate_for_depth(depth), Ok(()));
+        }
+        // 'alpx' is parsed in both item properties and sample entries.
+        let alpx_box = [
+            0, 0, 0, 16, b'a', b'l', b'p', b'x', 0, 0, 0, 1, 0, 255, 0, 0,
+        ];
+        for is_track in [false, true] {
+            let props = mp4box::parse_ipco(&mut IStream::create(&alpx_box), is_track)?;
+            assert!(matches!(
+                props.as_slice(),
+                [mp4box::ItemProperty::AlphaInformation(
+                    mp4box::AlphaInformation {
+                        is_premultiplied: true,
+                        opaque_value: Some(255),
+                    }
+                )]
+            ));
         }
         Ok(())
     }
