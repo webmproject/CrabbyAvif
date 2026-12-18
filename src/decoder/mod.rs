@@ -1302,20 +1302,33 @@ impl Decoder {
             if source_items.len() != tile_count {
                 return AvifError::invalid_image_grid("expected number of tiles not found");
             }
-            if !source_items.iter().all(|item| item.is_image_codec_item()) {
+            // MIAF allows grids of iden items, but we don't support them.
+            // See ISO/IEC 23000-22:2024, section 7.3.11.1.
+            if source_items
+                .iter()
+                .any(|item| !item.is_image_codec_item() && !item.is_identity_item())
+            {
                 return AvifError::invalid_image_grid("invalid grid items");
+            }
+            if source_items.iter().any(|item| item.is_identity_item()) {
+                return AvifError::not_implemented();
             }
         } else if item.is_overlay_item() {
             if source_items.is_empty() {
                 return AvifError::bmff_parse_failed("no dimg items found for iovl");
             }
-            // MIAF allows overlays of grid but we don't support them.
-            // See ISO/IEC 23000-12:2025, section 7.3.11.1.
-            if source_items.iter().any(|item| item.is_grid_item()) {
-                return AvifError::not_implemented();
-            }
-            if !source_items.iter().all(|item| item.is_image_codec_item()) {
+            // MIAF allows overlays of grid or iden items, but we don't support them.
+            // See ISO/IEC 23000-22:2024, section 7.3.11.1.
+            if source_items.iter().any(|item| {
+                !item.is_image_codec_item() && !item.is_grid_item() && !item.is_identity_item()
+            }) {
                 return AvifError::invalid_image_grid("invalid overlay items");
+            }
+            if source_items
+                .iter()
+                .any(|item| item.is_grid_item() || item.is_identity_item())
+            {
+                return AvifError::not_implemented();
             }
         } else if item.is_identity_item() {
             if source_items.len() != 1 {
@@ -5521,5 +5534,50 @@ mod tests {
             }
         );
         Ok(())
+    }
+
+    #[test]
+    fn validate_source_items_grid_and_iovl_of_iden_not_implemented() {
+        let mut decoder = Decoder::default();
+        for (id, item_type) in [(1, b"av01"), (2, b"iden"), (3, b"Exif")] {
+            decoder.items.insert(
+                id,
+                Item {
+                    id,
+                    item_type: item_type.into(),
+                    ..Item::default()
+                },
+            );
+        }
+        let grid_info = TileInfo {
+            grid: Grid {
+                rows: 1,
+                columns: 2,
+                width: 64,
+                height: 64,
+            },
+            ..TileInfo::default()
+        };
+        for item_type in [b"grid", b"iovl"] {
+            decoder.items.insert(
+                10,
+                Item {
+                    id: 10,
+                    item_type: item_type.into(),
+                    source_item_ids: vec![1, 2],
+                    ..Item::default()
+                },
+            );
+            assert_eq!(
+                decoder.validate_source_items(10, &grid_info),
+                Err(AvifError::NotImplemented)
+            );
+
+            decoder.items.get_mut(&10).unwrap().source_item_ids = vec![2, 3];
+            assert!(matches!(
+                decoder.validate_source_items(10, &grid_info),
+                Err(AvifError::InvalidImageGrid(_))
+            ));
+        }
     }
 }
