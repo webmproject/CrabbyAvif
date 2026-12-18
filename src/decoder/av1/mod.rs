@@ -36,6 +36,8 @@
     clippy::too_many_arguments,
     clippy::if_same_then_else
 )]
+#![deny(clippy::disallowed_methods, clippy::disallowed_macros)]
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
 mod bitreader;
 mod decode;

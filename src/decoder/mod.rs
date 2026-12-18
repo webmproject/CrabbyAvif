@@ -21,11 +21,12 @@ macro_rules! find_property {
     };
 }
 
+// TODO: b/578110464 - The native AV1 decoder does not conform to all clippy style lints yet.
+// Fallible allocation lints (`disallowed_methods`, `disallowed_macros`) are explicitly
+// re-enabled inside `av1` (`src/decoder/av1/mod.rs`).
+#[allow(clippy::all)]
 /// cbindgen:ignore
 #[cfg(feature = "native_av1")]
-// TODO: b/578110464 - The native AV1 decoder does not conform to the clippy lints used by the
-// rest of CrabbyAvif yet. Remove this once the decoder code has been cleaned up to pass clippy.
-#[allow(clippy::all)]
 #[forbid(unsafe_code)]
 pub mod av1;
 #[forbid(unsafe_code)]

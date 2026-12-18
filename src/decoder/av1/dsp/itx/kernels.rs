@@ -19,6 +19,8 @@
 //! Each kernel reads `t[..K]` and writes `t[..n]`.
 
 #![allow(clippy::all, unused_variables)]
+#![deny(clippy::disallowed_methods, clippy::disallowed_macros)]
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
 use super::{ladd, lclamp, lmul1, lmul2, lneg, lsub, r12, Clamp};
 

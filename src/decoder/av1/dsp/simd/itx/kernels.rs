@@ -20,6 +20,8 @@
 //! `t[..K]` and writes `t[..n]`.
 
 #![allow(clippy::all, unused_variables)]
+#![deny(clippy::disallowed_methods, clippy::disallowed_macros)]
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
 use super::{Clamp, CosTable, TxLanes};
 
