@@ -18,14 +18,16 @@
 //! of rows (a few superblock rows), never the whole frame (except for
 //! frames using intra block copy, where the window covers the frame).
 
+use crate::decoder::av1::error::{Error, Result};
 use crate::decoder::av1::pixel::Pixel;
+use crate::internal_utils::VecExtension;
 
 /// A window of rows of one plane. Row `y` (absolute, in plane samples) is
 /// stored at data row `y - y0`.
 ///
 /// The samples are a plain `Vec` (`data()[0]` is sample (x0, y0)); its
 /// start has no alignment guarantee beyond that of `T`.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct PlaneWin<T> {
     buf: Vec<T>,
     pub stride: usize,
@@ -39,19 +41,20 @@ impl<T: Pixel> PlaneWin<T> {
         self.rows == 0
     }
 
-    pub fn new(stride: usize, rows: usize) -> Self {
+    pub fn new(stride: usize, rows: usize) -> Result<Self> {
         Self::new_tile(stride, rows, 0, 0)
     }
 
-    pub fn from_vec(mut buf: Vec<T>, stride: usize, rows: usize) -> Self {
-        Self::fit(&mut buf, stride * rows);
-        Self {
+    pub fn from_vec(mut buf: Vec<T>, stride: usize, rows: usize) -> Result<Self> {
+        let n = stride.checked_mul(rows).ok_or(Error::OutOfMemory)?;
+        Self::fit(&mut buf, n)?;
+        Ok(Self {
             buf,
             stride,
             x0: 0,
             y0: 0,
             rows,
-        }
+        })
     }
 
     pub fn from_vec_uninit(mut buf: Vec<T>, stride: usize, rows: usize) -> Self {
@@ -70,35 +73,42 @@ impl<T: Pixel> PlaneWin<T> {
         &mut self.buf
     }
 
-    /// Resizes `buf` to `n` samples. A buffer that has to grow is
-    /// replaced by a zeroed allocation (`calloc`: fresh pages are zero
-    /// already) instead of being filled, which for frame sized planes
-    /// would write (and fault in) every page once more before decoding.
-    fn fit(buf: &mut Vec<T>, n: usize) {
+    /// Resizes `buf` to `n` samples. When capacity is insufficient, the
+    /// old buffer is dropped before allocating `n` samples to avoid 2x
+    /// peak memory and `realloc` copying.
+    fn fit(buf: &mut Vec<T>, n: usize) -> Result<()> {
         if buf.capacity() < n {
-            *buf = vec![T::default(); n];
+            *buf = Vec::new();
+            *buf = try_vec_exact!(T::default(); n)?;
         } else {
-            buf.resize(n, T::default());
+            buf.try_resize(n, T::default())?;
         }
+        Ok(())
     }
 
-    pub fn new_tile(stride: usize, rows: usize, x0: usize, y0: usize) -> Self {
-        let buf = vec![T::default(); stride * rows];
-        Self {
+    pub fn new_tile(stride: usize, rows: usize, x0: usize, y0: usize) -> Result<Self> {
+        let n = stride.checked_mul(rows).ok_or(Error::OutOfMemory)?;
+        let buf = try_vec_exact!(T::default(); n)?;
+        Ok(Self {
             buf,
             stride,
             x0,
             y0,
             rows,
-        }
+        })
     }
 
-    pub fn reset(&mut self, stride: usize, rows: usize, x0: usize, y0: usize) {
-        Self::fit(&mut self.buf, stride * rows);
+    pub fn reset(&mut self, stride: usize, rows: usize, x0: usize, y0: usize) -> Result<()> {
+        let n = stride.checked_mul(rows).ok_or(Error::OutOfMemory)?;
+        if let Err(e) = Self::fit(&mut self.buf, n) {
+            *self = Self::default();
+            return Err(e);
+        }
         self.stride = stride;
         self.x0 = x0;
         self.y0 = y0;
         self.rows = rows;
+        Ok(())
     }
 
     /// The samples: `data()[0]` is sample (x0, y0), rows `stride` apart.
@@ -246,7 +256,7 @@ impl MiInfo {
 
 /// Window of mode info rows (in 4x4 units). `rows` is a power of two
 /// (`2 * sb4`), so rows wrap in place without copying on `slide_to`.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct MiWin {
     pub data: Vec<MiInfo>,
     /// `LoopfilterTxSizes` for luma (`0`) and chroma (`1`, subsampled
@@ -276,7 +286,7 @@ impl MiWin {
         deblock_uv: bool,
         delta_lf: bool,
         intrabc: bool,
-    ) -> Self {
+    ) -> Result<Self> {
         Self::new_tile(
             stride, rows, 0, 0, ss_x, ss_y, deblock_y, deblock_uv, delta_lf, intrabc,
         )
@@ -294,12 +304,12 @@ impl MiWin {
         deblock_uv: bool,
         delta_lf: bool,
         intrabc: bool,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut w = Self::default();
         w.reset(
             stride, rows, col0, y0, ss_x, ss_y, deblock_y, deblock_uv, delta_lf, intrabc,
-        );
-        w
+        )?;
+        Ok(w)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -315,31 +325,33 @@ impl MiWin {
         deblock_uv: bool,
         delta_lf: bool,
         intrabc: bool,
-    ) {
+    ) -> Result<()> {
         debug_assert!(rows.is_power_of_two());
-        let n = stride * rows;
+        let n = stride.checked_mul(rows).ok_or(Error::OutOfMemory)?;
         let uv_stride = stride >> ss_x;
         let uv_rows = rows >> ss_y;
-        let uv_n = uv_stride * uv_rows;
+        let uv_n = uv_stride.checked_mul(uv_rows).ok_or(Error::OutOfMemory)?;
         if intrabc {
             let pl = self.data.len().min(n);
             self.data[..pl].fill(MiInfo::default());
         }
-        self.data.resize(n, MiInfo::default());
+        self.data.try_resize(n, MiInfo::default())?;
         if deblock_y {
             if self.lf_tx[0].capacity() < n {
-                self.lf_tx[0] = vec![0; n];
+                self.lf_tx[0] = Vec::new();
+                self.lf_tx[0] = try_vec_exact!(0; n)?;
             } else {
-                self.lf_tx[0].resize(n, 0);
+                self.lf_tx[0].try_resize(n, 0)?;
             }
         } else {
             self.lf_tx[0].clear();
         }
         if deblock_uv {
             if self.lf_tx[1].capacity() < uv_n {
-                self.lf_tx[1] = vec![0; uv_n];
+                self.lf_tx[1] = Vec::new();
+                self.lf_tx[1] = try_vec_exact!(0; uv_n)?;
             } else {
-                self.lf_tx[1].resize(uv_n, 0);
+                self.lf_tx[1].try_resize(uv_n, 0)?;
             }
         } else {
             self.lf_tx[1].clear();
@@ -347,14 +359,14 @@ impl MiWin {
         self.lf_stride = [stride, uv_stride];
         self.lf_mask = [rows - 1, uv_rows - 1];
         if delta_lf {
-            self.delta_lf.resize(n, [0; 4]);
+            self.delta_lf.try_resize(n, [0; 4])?;
         } else {
             self.delta_lf.clear();
         }
         if intrabc {
             let pl = self.mv.len().min(n);
             self.mv[..pl].fill([0; 2]);
-            self.mv.resize(n, [0; 2]);
+            self.mv.try_resize(n, [0; 2])?;
         } else {
             self.mv.clear();
         }
@@ -363,6 +375,7 @@ impl MiWin {
         self.y0 = y0;
         self.rows = rows;
         self.row_mask = rows - 1;
+        Ok(())
     }
 
     #[inline(always)]

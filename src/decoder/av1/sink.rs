@@ -17,12 +17,15 @@
 
 use crate::decoder::av1::decode::{PlaneRows, RowSink};
 use crate::decoder::av1::dsp::film_grain::FilmGrain;
-use crate::decoder::av1::error::Result;
+use crate::decoder::av1::error::{Error, Result};
 use crate::decoder::av1::pixel::Pixel;
 use crate::decoder::av1::scale::PlaneScaler;
+use crate::internal_utils::{create_vec_exact, TryClone, VecExtension};
+use crate::AvifResult;
 
 /// A plane of output samples.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Plane<T> {
     pub width: usize,
     pub height: usize,
@@ -33,15 +36,28 @@ pub struct Plane<T> {
     pub data: Vec<T>,
 }
 
+impl<T: Copy> TryClone for Plane<T> {
+    fn try_clone(&self) -> AvifResult<Self> {
+        Ok(Self {
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            offset: self.offset,
+            data: self.data.try_clone()?,
+        })
+    }
+}
+
 impl<T: Copy + Default> Plane<T> {
-    pub fn new(width: usize, height: usize) -> Self {
-        Self {
+    pub fn new(width: usize, height: usize) -> Result<Self> {
+        let len = width.checked_mul(height).ok_or(Error::OutOfMemory)?;
+        Ok(Self {
             width,
             height,
             stride: width,
             offset: 0,
-            data: vec![T::default(); width * height],
-        }
+            data: try_vec_exact!(T::default(); len)?,
+        })
     }
 
     /// The samples from (0, 0) on, rows `stride` apart.
@@ -77,6 +93,7 @@ pub struct OutputSink<T: Pixel> {
     crops: [PlaneCrop; 3],
     out_dims: [(usize, usize); 3],
     scalers: [Option<Box<PlaneScaler>>; 3],
+    scale_row: Vec<u16>,
     pub planes: Vec<Plane<T>>,
     grain: Option<Box<GrainStage<T>>>,
     /// The output planes are the whole frame (no crop or scaling), so
@@ -93,11 +110,42 @@ struct GrainStage<T> {
     frame_w: usize,
     frame_h: usize,
     sub_y: usize,
+    num_planes: usize,
     /// Buffered full-width rows per plane, starting at luma row `y0`.
-    buf: Vec<Vec<T>>,
-    widths: Vec<usize>,
+    buf: [Vec<T>; 3],
+    widths: [usize; 3],
     y0: usize,
     rows: usize,
+}
+
+impl<T: Pixel> GrainStage<T> {
+    fn apply_to_planes(&mut self, planes: &mut [Plane<T>], chunk: usize) {
+        let sub_y = self.sub_y;
+        let y0 = self.y0;
+        match planes {
+            [p0] => {
+                let strides = [p0.stride];
+                let off = y0 * strides[0];
+                let mut refs = [&mut p0.samples_mut()[off..]];
+                self.fg
+                    .apply_band(&mut refs, &strides, y0, chunk, self.frame_w, self.frame_h);
+            }
+            [p0, p1, p2] => {
+                let strides = [p0.stride, p1.stride, p2.stride];
+                let off0 = y0 * strides[0];
+                let off1 = (y0 >> sub_y) * strides[1];
+                let off2 = (y0 >> sub_y) * strides[2];
+                let mut refs = [
+                    &mut p0.samples_mut()[off0..],
+                    &mut p1.samples_mut()[off1..],
+                    &mut p2.samples_mut()[off2..],
+                ];
+                self.fg
+                    .apply_band(&mut refs, &strides, y0, chunk, self.frame_w, self.frame_h);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl<T: Pixel> OutputSink<T> {
@@ -109,16 +157,21 @@ impl<T: Pixel> OutputSink<T> {
         crops: [PlaneCrop; 3],
         out_dims: [(usize, usize); 3],
         grain: Option<(FilmGrain, usize)>,
-    ) -> Self {
+    ) -> Result<Self> {
         let np = plane_dims.len();
+        if np != 1 && np != 3 {
+            return Err(Error::Invalid("unexpected plane count"));
+        }
         let mut scalers = [None, None, None];
         let mut full = true;
+        let mut max_scale_w = 0usize;
         for p in 0..np {
             let c = crops[p];
             let (ow, oh) = out_dims[p];
             let (w, h) = plane_dims[p];
             if ow != c.w || oh != c.h {
-                scalers[p] = Some(Box::new(PlaneScaler::new(c.w, c.h, ow, oh)));
+                scalers[p] = Some(Box::new(PlaneScaler::new(c.w, c.h, ow, oh)?));
+                max_scale_w = max_scale_w.max(c.w);
                 full = false;
             } else if c.x0 != 0 || c.y0 != 0 || c.w != w || c.h != h {
                 full = false;
@@ -130,49 +183,60 @@ impl<T: Pixel> OutputSink<T> {
         let planes = if full {
             Vec::new()
         } else {
-            out_dims[..np]
-                .iter()
-                .map(|&(ow, oh)| Plane::new(ow, oh))
-                .collect()
+            let mut v = create_vec_exact(np)?;
+            for &(ow, oh) in &out_dims[..np] {
+                v.try_push(Plane::new(ow, oh)?)?;
+            }
+            v
         };
         let grain_in_place = full && grain.is_some();
-        let grain = grain.map(|(fg, sub_y)| {
-            Box::new(GrainStage {
-                fg,
-                frame_w: plane_dims[0].0,
-                frame_h: plane_dims[0].1,
-                sub_y,
-                buf: if grain_in_place {
-                    Vec::new()
-                } else {
-                    plane_dims
-                        .iter()
-                        .map(|&(w, _)| vec![T::default(); w * 96])
-                        .collect()
-                },
-                widths: plane_dims.iter().map(|&(w, _)| w).collect(),
-                y0: 0,
-                rows: 0,
-            })
-        });
-        Self {
+        let grain = match grain {
+            Some((fg, sub_y)) => {
+                let mut buf: [Vec<T>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                let mut widths = [0usize; 3];
+                for (p, &(w, _)) in plane_dims.iter().enumerate() {
+                    widths[p] = w;
+                    if !grain_in_place {
+                        let len = w.checked_mul(96).ok_or(Error::OutOfMemory)?;
+                        buf[p] = try_vec_exact!(T::default(); len)?;
+                    }
+                }
+                Some(Box::new(GrainStage {
+                    fg,
+                    frame_w: plane_dims[0].0,
+                    frame_h: plane_dims[0].1,
+                    sub_y,
+                    num_planes: np,
+                    buf,
+                    widths,
+                    y0: 0,
+                    rows: 0,
+                }))
+            }
+            None => None,
+        };
+        let scale_row =
+            if max_scale_w > 0 { try_vec_exact!(0u16; max_scale_w)? } else { Vec::new() };
+        Ok(Self {
             next_y: [0; 3],
             crops,
             out_dims,
             scalers,
+            scale_row,
             planes,
             grain,
             grain_in_place,
             full,
-        }
+        })
     }
 
-    fn forward(&mut self, bands: &[PlaneRows<'_, T>]) {
+    fn forward(&mut self, bands: &[PlaneRows<'_, T>]) -> Result<()> {
         if self.planes.is_empty() {
-            self.planes = self.out_dims[..bands.len()]
-                .iter()
-                .map(|&(ow, oh)| Plane::new(ow, oh))
-                .collect();
+            let mut v = create_vec_exact(bands.len())?;
+            for &(ow, oh) in &self.out_dims[..bands.len()] {
+                v.try_push(Plane::new(ow, oh)?)?;
+            }
+            self.planes = v;
         }
         for (p, b) in bands.iter().enumerate() {
             self.next_y[p] = b.y0 + b.h;
@@ -187,20 +251,22 @@ impl<T: Pixel> OutputSink<T> {
                 match &mut self.scalers[p] {
                     Some(s) => {
                         let ow = out.width;
-                        s.push_row(
-                            &row.iter().map(|v| v.to_u16()).collect::<Vec<u16>>(),
-                            |oy, r| {
-                                let dst = &mut out.data[oy * ow..(oy + 1) * ow];
-                                for (d, &v) in dst.iter_mut().zip(r.iter()) {
-                                    *d = T::from_i32(v as i32);
-                                }
-                            },
-                        );
+                        let scaled_in = &mut self.scale_row[..c.w];
+                        for (d, v) in scaled_in.iter_mut().zip(row) {
+                            *d = v.to_u16();
+                        }
+                        s.push_row(scaled_in, |oy, r| {
+                            let dst = &mut out.data[oy * ow..(oy + 1) * ow];
+                            for (d, &v) in dst.iter_mut().zip(r.iter()) {
+                                *d = T::from_i32(v as i32);
+                            }
+                        });
                     }
                     None => out.row_mut(y - c.y0).copy_from_slice(row),
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -221,26 +287,8 @@ impl<T: Pixel> RowSink<T> for OutputSink<T> {
             // Rows not yet handled by `rows_final` (all of them if the
             // decoder did not call it).
             if g.y0 < g.frame_h {
-                let sub_y = g.sub_y;
-                let y0 = g.y0;
-                let strides: Vec<usize> = planes.iter().map(|p| p.stride).collect();
-                let mut refs: Vec<&mut [T]> = planes
-                    .iter_mut()
-                    .enumerate()
-                    .map(|(p, pl)| {
-                        let sy = if p > 0 { sub_y } else { 0 };
-                        let off = (y0 >> sy) * pl.stride;
-                        &mut pl.samples_mut()[off..]
-                    })
-                    .collect();
-                g.fg.apply_band(
-                    &mut refs,
-                    &strides,
-                    y0,
-                    g.frame_h - y0,
-                    g.frame_w,
-                    g.frame_h,
-                );
+                let chunk = g.frame_h - g.y0;
+                g.apply_to_planes(&mut planes, chunk);
                 g.y0 = g.frame_h;
             }
         }
@@ -266,28 +314,32 @@ impl<T: Pixel> RowSink<T> for OutputSink<T> {
         }
         let sub_y = g.sub_y;
         let y0 = g.y0;
-        let mut refs: Vec<&mut [T]> = planes
-            .iter_mut()
-            .zip(strides)
-            .enumerate()
-            .map(|(p, (pl, &stride))| {
-                let sy = if p > 0 { sub_y } else { 0 };
-                &mut pl[(y0 >> sy) * stride..]
-            })
-            .collect();
-        g.fg.apply_band(&mut refs, strides, y0, chunk, g.frame_w, g.frame_h);
+        match planes {
+            [p0] => {
+                let mut refs = [&mut p0[y0 * strides[0]..]];
+                g.fg.apply_band(&mut refs, strides, y0, chunk, g.frame_w, g.frame_h);
+            }
+            [p0, p1, p2] => {
+                let mut refs = [
+                    &mut p0[y0 * strides[0]..],
+                    &mut p1[(y0 >> sub_y) * strides[1]..],
+                    &mut p2[(y0 >> sub_y) * strides[2]..],
+                ];
+                g.fg.apply_band(&mut refs, strides, y0, chunk, g.frame_w, g.frame_h);
+            }
+            _ => return,
+        }
         g.y0 += chunk;
     }
 
     fn push(&mut self, bands: &[PlaneRows<'_, T>]) -> Result<()> {
         let Some(g) = self.grain.as_mut() else {
-            self.forward(bands);
-            return Ok(());
+            return self.forward(bands);
         };
         if self.grain_in_place {
             // Output planes are the full frame: copy the rows there and
             // apply the grain in place to every complete 32 row block.
-            self.forward(bands);
+            self.forward(bands)?;
             let OutputSink { planes, grain, .. } = self;
             let g = grain.as_mut().unwrap();
             g.rows += bands[0].h;
@@ -296,19 +348,7 @@ impl<T: Pixel> RowSink<T> for OutputSink<T> {
             if chunk == 0 {
                 return Ok(());
             }
-            let sub_y = g.sub_y;
-            let y0 = g.y0;
-            let strides: Vec<usize> = planes.iter().map(|p| p.stride).collect();
-            let mut refs: Vec<&mut [T]> = planes
-                .iter_mut()
-                .enumerate()
-                .map(|(p, pl)| {
-                    let sy = if p > 0 { sub_y } else { 0 };
-                    let off = (y0 >> sy) * pl.stride;
-                    &mut pl.samples_mut()[off..]
-                })
-                .collect();
-            g.fg.apply_band(&mut refs, &strides, y0, chunk, g.frame_w, g.frame_h);
+            g.apply_to_planes(planes, chunk);
             g.y0 += chunk;
             g.rows -= chunk;
             return Ok(());
@@ -331,9 +371,12 @@ impl<T: Pixel> RowSink<T> for OutputSink<T> {
             let pskip = skip >> sy;
             let at = (g.rows >> sy) * w;
             let h = b.h - pskip;
-            let need = at + h * w;
+            let need = h
+                .checked_mul(w)
+                .and_then(|n| at.checked_add(n))
+                .ok_or(Error::OutOfMemory)?;
             if g.buf[p].len() < need {
-                g.buf[p].resize(need, T::default());
+                g.buf[p].try_resize(need, T::default())?;
             }
             for i in 0..h {
                 let si = (i + pskip) * b.stride;
@@ -347,40 +390,50 @@ impl<T: Pixel> RowSink<T> for OutputSink<T> {
         if chunk == 0 {
             return Ok(());
         }
-        {
-            let strides = g.widths.clone();
-            let mut refs: Vec<&mut [T]> = g.buf.iter_mut().map(|v| &mut v[..]).collect();
-            g.fg.apply_band(&mut refs, &strides, g.y0, chunk, g.frame_w, g.frame_h);
-        }
+        let np = g.num_planes;
         let sub_y = g.sub_y;
         let y0 = g.y0;
-        let mut out_bands = Vec::new();
-        let bufs = std::mem::take(&mut g.buf);
-        let widths = g.widths.clone();
-        for p in 0..bufs.len() {
+        let widths = g.widths;
+        let frame_w = g.frame_w;
+        let frame_h = g.frame_h;
+        match &mut g.buf[..np] {
+            [b0] => {
+                let mut refs = [&mut b0[..]];
+                g.fg.apply_band(&mut refs, &widths[..1], y0, chunk, frame_w, frame_h);
+            }
+            [b0, b1, b2] => {
+                let mut refs = [&mut b0[..], &mut b1[..], &mut b2[..]];
+                g.fg.apply_band(&mut refs, &widths[..3], y0, chunk, frame_w, frame_h);
+            }
+            _ => return Err(Error::Invalid("unexpected plane count")),
+        }
+        let mut out_bands = [(0usize, 0usize, 0usize); 3];
+        for p in 0..np {
             let sy = if p > 0 { sub_y } else { 0 };
             let py0 = y0 >> sy;
             let py1 = if end { (y0 + chunk + sy) >> sy } else { (y0 + chunk) >> sy };
-            out_bands.push((py0, py1 - py0, widths[p]));
+            out_bands[p] = (py0, py1 - py0, widths[p]);
         }
-        {
-            let bands: Vec<PlaneRows<'_, T>> = out_bands
-                .iter()
-                .enumerate()
-                .map(|(p, &(py0, h, w))| PlaneRows {
-                    y0: py0,
-                    h,
-                    w,
-                    data: &bufs[p][..],
-                    stride: w,
-                })
-                .collect();
-            self.forward(&bands);
-        }
+        let bufs = std::mem::take(&mut g.buf);
+        let fwd_res = {
+            let make_row = |p: usize| PlaneRows {
+                y0: out_bands[p].0,
+                h: out_bands[p].1,
+                w: out_bands[p].2,
+                data: &bufs[p][..],
+                stride: out_bands[p].2,
+            };
+            if np == 1 {
+                self.forward(&[make_row(0)])
+            } else {
+                self.forward(&[make_row(0), make_row(1), make_row(2)])
+            }
+        };
         let g = self.grain.as_mut().unwrap();
         g.buf = bufs;
+        fwd_res?;
         // Drop the forwarded rows.
-        for (p, b) in g.buf.iter_mut().enumerate() {
+        for (p, b) in g.buf[..np].iter_mut().enumerate() {
             let sy = if p > 0 { sub_y } else { 0 };
             let w = widths[p];
             let drop = out_bands[p].1 * w;

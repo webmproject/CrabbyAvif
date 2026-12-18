@@ -15,6 +15,7 @@
 //! Frame / tile level decoding state shared by the superblock decoder.
 
 use crate::decoder::av1::dsp::lr::SGR_PARAMS;
+use crate::decoder::av1::error::{Error, Result};
 use crate::decoder::av1::headers::{FrameHeader, RestorationType, SequenceHeader};
 use crate::decoder::av1::msac::SymbolDecoder;
 use crate::decoder::av1::pixel::Pixel;
@@ -25,6 +26,7 @@ use crate::decoder::av1::tables::block::{
 use crate::decoder::av1::tables::cdf::CdfContext;
 use crate::decoder::av1::tables::misc::{SGRPROJ_XQD_MID, WIENER_TAPS_MID};
 use crate::decoder::av1::types::*;
+use crate::internal_utils::VecExtension;
 
 use super::buffers::{MiWin, PlaneWin};
 
@@ -255,7 +257,7 @@ pub struct LrUnit {
 
 /// Loop restoration units of one plane (the whole frame; units are at
 /// least 32x32 so this is small).
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct LrPlane {
     pub unit_size: usize,
     pub unit_rows: usize,
@@ -269,31 +271,38 @@ pub fn count_units_in_frame(unit_size: usize, frame_size: usize) -> usize {
 }
 
 impl LrPlane {
-    pub fn new(fh: &FrameHeader, plane: usize, ss_x: usize, ss_y: usize) -> Self {
+    pub fn new(fh: &FrameHeader, plane: usize, ss_x: usize, ss_y: usize) -> Result<Self> {
         let mut lp = Self::default();
-        lp.reset(fh, plane, ss_x, ss_y);
-        lp
+        lp.reset(fh, plane, ss_x, ss_y)?;
+        Ok(lp)
     }
 
-    pub fn reset(&mut self, fh: &FrameHeader, plane: usize, ss_x: usize, ss_y: usize) {
+    pub fn reset(
+        &mut self,
+        fh: &FrameHeader,
+        plane: usize,
+        ss_x: usize,
+        ss_y: usize,
+    ) -> Result<()> {
         if fh.lr.frame_restoration_type[plane] == RestorationType::None {
             self.unit_size = 0;
             self.unit_rows = 0;
             self.unit_cols = 0;
             self.units.clear();
-            return;
+            return Ok(());
         }
         let unit_size = fh.lr.loop_restoration_size[plane];
         let (sx, sy) = if plane == 0 { (0, 0) } else { (ss_x, ss_y) };
         let unit_rows = count_units_in_frame(unit_size, (fh.frame_height + sy) >> sy);
         let unit_cols = count_units_in_frame(unit_size, (fh.upscaled_width + sx) >> sx);
-        let n = unit_rows * unit_cols;
+        let n = unit_rows.checked_mul(unit_cols).ok_or(Error::OutOfMemory)?;
         let pl = self.units.len().min(n);
         self.units[..pl].fill(LrUnit::default());
-        self.units.resize(n, LrUnit::default());
+        self.units.try_resize(n, LrUnit::default())?;
         self.unit_size = unit_size;
         self.unit_rows = unit_rows;
         self.unit_cols = unit_cols;
+        Ok(())
     }
 }
 
@@ -317,18 +326,25 @@ pub struct AboveCtx {
 }
 
 impl AboveCtx {
-    pub fn reset(&mut self, col0: usize, above_w: usize, np: usize, screen_content: bool) {
+    pub fn reset(
+        &mut self,
+        col0: usize,
+        above_w: usize,
+        np: usize,
+        screen_content: bool,
+    ) -> Result<()> {
         self.col0 = col0;
         for a in self.coef_ctx[..np].iter_mut() {
             let pl = a.len().min(above_w);
             a[..pl].fill(0);
-            a.resize(above_w, 0);
+            a.try_resize(above_w, 0)?;
         }
         if screen_content {
             for p in self.palette.iter_mut() {
-                p.resize(above_w, [0; 8]);
+                p.try_resize(above_w, [0; 8])?;
             }
         }
+        Ok(())
     }
 }
 

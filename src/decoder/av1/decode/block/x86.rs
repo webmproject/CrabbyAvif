@@ -368,13 +368,14 @@ mod tests {
                 let (sx, sy) = f.sub(p);
                 let stride = (f.sb_px >> sx).next_multiple_of(64);
                 let rows = (f.sb_px >> sy) + 16;
-                s.planes[p] = PlaneWin::new(stride, rows);
+                s.planes[p] = PlaneWin::new(stride, rows).unwrap();
                 for (i, px) in s.planes[p].data_mut().iter_mut().enumerate() {
                     *px = ((i * 37 + p * 13) & 0xFF) as u8;
                 }
             }
             s.above
-                .reset(0, f.mi_cols + 32, 3, fh.allow_screen_content_tools);
+                .reset(0, f.mi_cols + 32, 3, fh.allow_screen_content_tools)
+                .unwrap();
             for p in 0..3 {
                 for (i, v) in s.above.coef_ctx[p].iter_mut().enumerate() {
                     *v = ((i & 63) as u8) | (((i % 3) as u8) << 6);

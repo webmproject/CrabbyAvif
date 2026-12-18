@@ -19,9 +19,12 @@
 //! the scaler only keeps O(output width) state. The result is identical
 //! to scaling a whole image at once with [`scale_plane`].
 
+use crate::decoder::av1::error::{Error, Result};
+use crate::internal_utils::{create_vec_exact, VecExtension};
+
 /// Per output sample: index of the first source sample and the 16-bit
 /// fixed point weights of the covered source samples (they sum to 1<<16).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Taps {
     start: Vec<u32>,
     offsets: Vec<u32>,
@@ -30,11 +33,19 @@ struct Taps {
 
 const WBITS: u32 = 16;
 
-fn make_taps(src: usize, dst: usize) -> Taps {
-    assert!(dst >= 1 && src >= dst);
-    let mut start = Vec::with_capacity(dst);
-    let mut offsets = Vec::with_capacity(dst + 1);
-    let mut weights = Vec::new();
+fn make_taps(src: usize, dst: usize) -> Result<Taps> {
+    if dst == 0 || src < dst {
+        return Err(Error::InvalidOptions("invalid scaler dimensions"));
+    }
+    let mut start = create_vec_exact(dst)?;
+    let offsets_cap = dst.checked_add(1).ok_or(Error::OutOfMemory)?;
+    let mut offsets = create_vec_exact(offsets_cap)?;
+    let weights_cap = if src % dst == 0 {
+        src
+    } else {
+        src.checked_add(dst - 1).ok_or(Error::OutOfMemory)?
+    };
+    let mut weights = create_vec_exact(weights_cap)?;
     let (s, d) = (src as u64, dst as u64);
     for x in 0..d {
         // Output sample x covers [x*s, (x+1)*s) in units of 1/d source.
@@ -42,23 +53,23 @@ fn make_taps(src: usize, dst: usize) -> Taps {
         let hi = (x + 1) * s;
         let i0 = lo / d;
         let i1 = (hi - 1) / d;
-        start.push(i0 as u32);
-        offsets.push(weights.len() as u32);
+        start.try_push(i0 as u32)?;
+        offsets.try_push(weights.len() as u32)?;
         let mut sum = 0u64;
         for i in i0..=i1 {
             let a = lo.max(i * d);
             let b = hi.min((i + 1) * d);
             let w = if i == i1 { (1u64 << WBITS) - sum } else { ((b - a) << WBITS) / s };
             sum += w;
-            weights.push(w as u32);
+            weights.try_push(w as u32)?;
         }
     }
-    offsets.push(weights.len() as u32);
-    Taps {
+    offsets.try_push(weights.len() as u32)?;
+    Ok(Taps {
         start,
         offsets,
         weights,
-    }
+    })
 }
 
 /// Streaming scaler for one plane.
@@ -75,22 +86,24 @@ pub struct PlaneScaler {
     dst_y: usize,
     acc: [Vec<u64>; 2],
     hrow: Vec<u32>,
+    tmp: Vec<u32>,
 }
 
 impl PlaneScaler {
-    pub fn new(src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Self {
-        Self {
+    pub fn new(src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Result<Self> {
+        Ok(Self {
             src_w,
             src_h,
             dst_w,
             dst_h,
-            h_taps: make_taps(src_w, dst_w),
-            v_taps: make_taps(src_h, dst_h),
+            h_taps: make_taps(src_w, dst_w)?,
+            v_taps: make_taps(src_h, dst_h)?,
             src_y: 0,
             dst_y: 0,
-            acc: [vec![0; dst_w], vec![0; dst_w]],
-            hrow: vec![0; dst_w],
-        }
+            acc: [try_vec_exact!(0; dst_w)?, try_vec_exact!(0; dst_w)?],
+            hrow: try_vec_exact!(0; dst_w)?,
+            tmp: try_vec_exact!(0u32; dst_w)?,
+        })
     }
 
     pub fn dst_size(&self) -> (usize, usize) {
@@ -134,19 +147,15 @@ impl PlaneScaler {
         }
         self.src_y += 1;
         // Finish output rows whose last source row is y.
-        let mut tmp = vec![0u32; 0];
         for &oy in &out[..n] {
             let s = self.v_taps.start[oy] as usize;
             let cnt = (self.v_taps.offsets[oy + 1] - self.v_taps.offsets[oy]) as usize;
             if y + 1 == s + cnt {
                 debug_assert_eq!(oy, self.dst_y);
-                tmp.clear();
-                tmp.extend(
-                    self.acc[0]
-                        .iter()
-                        .map(|&a| ((a + (1u64 << (2 * WBITS - 1))) >> (2 * WBITS)) as u32),
-                );
-                emit(oy, &tmp);
+                for (d, &a) in self.tmp.iter_mut().zip(self.acc[0].iter()) {
+                    *d = ((a + (1u64 << (2 * WBITS - 1))) >> (2 * WBITS)) as u32;
+                }
+                emit(oy, &self.tmp);
                 self.acc.swap(0, 1);
                 self.acc[1].iter_mut().for_each(|a| *a = 0);
                 self.dst_y += 1;
@@ -164,15 +173,16 @@ pub fn scale_plane<T: Copy + Into<u32>>(
     h: usize,
     dw: usize,
     dh: usize,
-) -> Vec<u32> {
-    let mut s = PlaneScaler::new(w, h, dw, dh);
-    let mut out = vec![0u32; dw * dh];
+) -> Result<Vec<u32>> {
+    let mut s = PlaneScaler::new(w, h, dw, dh)?;
+    let out_len = dw.checked_mul(dh).ok_or(Error::OutOfMemory)?;
+    let mut out = try_vec_exact!(0u32; out_len)?;
     for y in 0..h {
         s.push_row(&src[y * stride..y * stride + w], |oy, row| {
             out[oy * dw..(oy + 1) * dw].copy_from_slice(row)
         });
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -182,9 +192,9 @@ mod tests {
     #[test]
     fn identity_and_average() {
         let src: Vec<u16> = (0..64).collect();
-        let out = scale_plane(&src, 8, 8, 8, 8, 8);
+        let out = scale_plane(&src, 8, 8, 8, 8, 8).unwrap();
         assert_eq!(out, (0..64).collect::<Vec<u32>>());
-        let out = scale_plane(&src, 8, 8, 8, 4, 4);
+        let out = scale_plane(&src, 8, 8, 8, 4, 4).unwrap();
         // 2x2 averages.
         for y in 0..4 {
             for x in 0..4 {
@@ -196,7 +206,7 @@ mod tests {
             }
         }
         let flat = vec![200u8; 7 * 5];
-        let out = scale_plane(&flat, 7, 7, 5, 3, 2);
+        let out = scale_plane(&flat, 7, 7, 5, 3, 2).unwrap();
         assert!(out.iter().all(|&v| v == 200));
     }
 }

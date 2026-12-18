@@ -563,7 +563,6 @@ pub(crate) trait VecExtension<T> {
     where
         T: Copy;
     #[cfg(any(feature = "native_av1", test))]
-    #[allow(dead_code)] // Used in a follow-up change.
     fn try_resize(&mut self, new_len: usize, value: T) -> AvifResult<()>
     where
         T: Copy;
@@ -638,7 +637,6 @@ impl<T> VecExtension<T> for Vec<T> {
     }
 
     #[cfg(any(feature = "native_av1", test))]
-    #[allow(dead_code)] // Used in a follow-up change.
     fn try_resize(&mut self, new_len: usize, value: T) -> AvifResult<()>
     where
         T: Copy,
@@ -653,14 +651,12 @@ impl<T> VecExtension<T> for Vec<T> {
 }
 
 #[cfg(any(feature = "native_av1", test))]
-#[allow(dead_code)] // Used in a follow-up change.
 pub(crate) trait VecDequeExtension<T> {
     fn try_push_back(&mut self, value: T) -> AvifResult<()>;
     fn try_insert(&mut self, index: usize, value: T) -> AvifResult<()>;
 }
 
 #[cfg(any(feature = "native_av1", test))]
-#[allow(dead_code)] // Used in a follow-up change.
 fn try_reserve_vec_deque_one<T>(deque: &mut std::collections::VecDeque<T>) -> AvifResult<()> {
     let required_capacity = deque
         .len()

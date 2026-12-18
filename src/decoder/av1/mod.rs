@@ -54,6 +54,8 @@ pub use decode::FilterMask;
 pub use error::{Error, Result};
 pub use sink::Plane;
 
+use crate::internal_utils::{create_vec_exact, TryClone, VecExtension};
+use crate::AvifResult;
 use decode::{DecodeParams, SbRegion};
 use dsp::film_grain::FilmGrain;
 use headers::MC_IDENTITY;
@@ -89,7 +91,7 @@ impl ChromaLayout {
 }
 
 /// Options for [`decode`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct DecodeOptions {
     /// Only decode this region of the frame (luma coordinates). `None`
     /// decodes the whole frame.
@@ -150,7 +152,8 @@ pub struct ImageInfo {
 }
 
 /// Decoded samples.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Planes {
     /// 8-bit samples.
     U8(Vec<Plane<u8>>),
@@ -158,14 +161,44 @@ pub enum Planes {
     U16(Vec<Plane<u16>>),
 }
 
+fn try_clone_planes<T: Copy>(ps: &[Plane<T>]) -> AvifResult<Vec<Plane<T>>> {
+    let mut out = create_vec_exact(ps.len())?;
+    for p in ps {
+        out.try_push(p.try_clone()?)?;
+    }
+    Ok(out)
+}
+
+impl TryClone for Planes {
+    fn try_clone(&self) -> AvifResult<Self> {
+        match self {
+            Planes::U8(ps) => Ok(Planes::U8(try_clone_planes(ps)?)),
+            Planes::U16(ps) => Ok(Planes::U16(try_clone_planes(ps)?)),
+        }
+    }
+}
+
 /// A decoded frame (1 plane for monochrome, else Y, U, V).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Frame {
     pub width: usize,
     pub height: usize,
     pub bit_depth: u32,
     pub layout: ChromaLayout,
     pub planes: Planes,
+}
+
+impl TryClone for Frame {
+    fn try_clone(&self) -> AvifResult<Self> {
+        Ok(Self {
+            width: self.width,
+            height: self.height,
+            bit_depth: self.bit_depth,
+            layout: self.layout,
+            planes: self.planes.try_clone()?,
+        })
+    }
 }
 
 impl Frame {
@@ -192,7 +225,8 @@ impl Frame {
             }
             return Ok(());
         }
-        let mut buf = vec![0u8; WRITE_BUF];
+        let mut buf = try_vec_exact!(0u8; WRITE_BUF)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
         let mut len = 0;
         match &self.planes {
             Planes::U8(ps) => {
@@ -245,23 +279,40 @@ impl Frame {
 
     /// Planar YUV bytes (16-bit little endian for high bit depth), the
     /// format written by `dav1d -o out.yuv`.
-    pub fn to_yuv_bytes(&self) -> Vec<u8> {
+    pub fn to_yuv_bytes(&self) -> Result<Vec<u8>> {
         match &self.planes {
             Planes::U8(ps) => {
-                let mut out = Vec::with_capacity(ps.iter().map(|p| p.width * p.height).sum());
+                let total = ps
+                    .iter()
+                    .try_fold(0usize, |acc, p| {
+                        p.width
+                            .checked_mul(p.height)
+                            .and_then(|n| acc.checked_add(n))
+                    })
+                    .ok_or(Error::OutOfMemory)?;
+                let mut out = create_vec_exact(total)?;
                 for p in ps {
                     if p.stride == p.width {
-                        out.extend_from_slice(&p.samples()[..p.width * p.height]);
+                        out.try_extend_from_slice(&p.samples()[..p.width * p.height])?;
                     } else {
                         for y in 0..p.height {
-                            out.extend_from_slice(p.row(y));
+                            out.try_extend_from_slice(p.row(y))?;
                         }
                     }
                 }
-                out
+                Ok(out)
             }
             Planes::U16(ps) => {
-                let mut out = vec![0u8; ps.iter().map(|p| 2 * p.width * p.height).sum()];
+                let total = ps
+                    .iter()
+                    .try_fold(0usize, |acc, p| {
+                        p.width
+                            .checked_mul(p.height)
+                            .and_then(|n| n.checked_mul(2))
+                            .and_then(|n| acc.checked_add(n))
+                    })
+                    .ok_or(Error::OutOfMemory)?;
+                let mut out = try_vec_exact!(0u8; total)?;
                 let mut at = 0;
                 for p in ps {
                     for y in 0..p.height {
@@ -272,7 +323,7 @@ impl Frame {
                         at += 2 * p.width;
                     }
                 }
-                out
+                Ok(out)
             }
         }
     }
@@ -295,7 +346,8 @@ fn write_rows<'a, W: std::io::Write>(
 ) -> std::io::Result<()> {
     use std::io::{ErrorKind, IoSlice};
     let mut rows = rows.peekable();
-    let mut bufs: Vec<IoSlice<'a>> = Vec::with_capacity(WRITE_BATCH);
+    let mut bufs: Vec<IoSlice<'a>> = create_vec_exact(WRITE_BATCH)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
     while rows.peek().is_some() {
         bufs.clear();
         bufs.extend(rows.by_ref().take(WRITE_BATCH).map(IoSlice::new));
@@ -506,7 +558,7 @@ fn decode_typed<T: Pixel>(
     } else {
         None
     };
-    let mut sink = OutputSink::<T>::new(&plane_dims[..np], crops, out_dims, grain);
+    let mut sink = OutputSink::<T>::new(&plane_dims[..np], crops, out_dims, grain)?;
     let region = if opts.crop.is_some() { Some(sb_region(fd, &crop)) } else { None };
     let threads = if opts.threads == 0 {
         std::thread::available_parallelism()
@@ -561,7 +613,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let mut pl = Plane::<u16>::new(w, h);
+            let mut pl = Plane::<u16>::new(w, h).unwrap();
             for (i, v) in pl.data.iter_mut().enumerate() {
                 *v = ((i * 7 + p * 13) % 4096) as u16;
             }
@@ -582,7 +634,7 @@ mod tests {
             let f = frame_u16(w, h);
             let mut out = Vec::new();
             f.write_yuv(&mut out).unwrap();
-            assert_eq!(out, f.to_yuv_bytes());
+            assert_eq!(out, f.to_yuv_bytes().unwrap());
             let Planes::U16(ps) = &f.planes else {
                 unreachable!()
             };
@@ -603,7 +655,7 @@ mod tests {
             };
             let mut out = Vec::new();
             f8.write_yuv(&mut out).unwrap();
-            assert_eq!(out, f8.to_yuv_bytes());
+            assert_eq!(out, f8.to_yuv_bytes().unwrap());
             assert_eq!(out.len(), w * h + 2 * w.div_ceil(2) * h.div_ceil(2));
         }
     }
@@ -683,7 +735,7 @@ mod tests {
                 layout: ChromaLayout::Yuv420,
                 planes: Planes::U8(planes),
             };
-            assert_eq!(f.to_yuv_bytes(), want);
+            assert_eq!(f.to_yuv_bytes().unwrap(), want);
             let mut out = Vec::new();
             f.write_yuv(&mut out).unwrap();
             assert_eq!(out, want);

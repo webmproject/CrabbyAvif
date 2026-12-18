@@ -19,9 +19,11 @@
 use std::simd::prelude::*;
 
 use crate::decoder::av1::dsp::loopfilter::{filter_limits, kernel_filter_size, FilterLimits};
+use crate::decoder::av1::error::{Error, Result};
 use crate::decoder::av1::pixel::Pixel;
 use crate::decoder::av1::tables::block::{TX_HEIGHT, TX_WIDTH};
 use crate::decoder::av1::types::*;
+use crate::internal_utils::VecExtension;
 
 use super::buffers::{MiWin, PlaneWin};
 use super::state::FrameCtx;
@@ -194,7 +196,7 @@ pub fn deblock_rows<T: Pixel>(
     cols: (usize, usize),
     dsp: &crate::decoder::av1::dsp::Dsp<T>,
     grid: &mut Vec<u8>,
-) {
+) -> Result<()> {
     deblock_rows_passes(
         f,
         mi,
@@ -205,7 +207,7 @@ pub fn deblock_rows<T: Pixel>(
         dsp,
         grid,
         PASS_V | PASS_H,
-    );
+    )
 }
 
 /// [`deblock_rows`] restricted to the edges selected by `passes`.
@@ -232,10 +234,10 @@ pub fn deblock_rows_passes<T: Pixel>(
     dsp: &crate::decoder::av1::dsp::Dsp<T>,
     grid: &mut Vec<u8>,
     passes: u8,
-) {
+) -> Result<()> {
     let fh = f.fh;
     if fh.lf.level[0] == 0 && fh.lf.level[1] == 0 {
-        return;
+        return Ok(());
     }
     let limits_lut = &LIMITS_LUT[(fh.lf.sharpness as usize) & 7];
     let mi_row1 = mi_row1.min(f.mi_rows);
@@ -252,15 +254,14 @@ pub fn deblock_rows_passes<T: Pixel>(
                     .any(|&b| b)
             });
         if !seg_lf && !fh.delta_lf_present {
-            deblock_rows_const(
+            return deblock_rows_const(
                 f, mi, planes, mi_row0, col_lim, row_lim, cols.0, dsp, limits_lut, grid, passes,
             );
-            return;
         }
     }
     deblock_rows_var(
         f, mi, planes, mi_row0, col_lim, row_lim, cols.0, dsp, limits_lut, grid, passes,
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -278,7 +279,7 @@ fn deblock_rows_var<T: Pixel>(
     limits_lut: &[FilterLimits; 64],
     grid: &mut Vec<u8>,
     passes: u8,
-) {
+) -> Result<()> {
     let fh = f.fh;
     for plane in 0..f.num_planes {
         if plane > 0 && fh.lf.level[1 + plane] == 0 {
@@ -309,10 +310,13 @@ fn deblock_rows_var<T: Pixel>(
         // One superblock row: at most 32 4x4 rows (see `deblock_rows`).
         debug_assert!(n_r <= 32);
         let n_r = n_r.min(32);
-        let nv = 32 * n_c;
-        let needed = 2 * nv + 3 * n_c;
+        let nv = 32usize.checked_mul(n_c).ok_or(Error::OutOfMemory)?;
+        let needed = nv
+            .checked_mul(2)
+            .and_then(|v| n_c.checked_mul(3).and_then(|w| v.checked_add(w)))
+            .ok_or(Error::OutOfMemory)?;
         if grid.len() < needed {
-            grid.resize(needed, 0);
+            grid.try_resize(needed, 0)?;
         }
         let (vs, rest) = grid[..needed].split_at_mut(nv);
         let (vl, rest) = rest.split_at_mut(nv);
@@ -361,8 +365,8 @@ fn deblock_rows_var<T: Pixel>(
                     stride,
                     xp,
                     yp0,
-                    &vs[col.clone()],
-                    &vl[col],
+                    &vs[col.start..col.end],
+                    &vl[col.start..col.end],
                     limits_lut,
                     f.bd,
                 );
@@ -412,6 +416,7 @@ fn deblock_rows_var<T: Pixel>(
             }
         }
     }
+    Ok(())
 }
 
 /// Fills `dst` with `val` 16 bytes at a time without calling `slice::fill`
@@ -627,7 +632,7 @@ fn deblock_rows_const<T: Pixel>(
     limits_lut: &[FilterLimits; 64],
     grid: &mut Vec<u8>,
     passes: u8,
-) {
+) -> Result<()> {
     let fh = f.fh;
     let (do_v, do_h) = ((passes & PASS_V) != 0, (passes & PASS_H) != 0);
     let h_range = |n_r: usize| h_rows(passes, n_r);
@@ -652,9 +657,9 @@ fn deblock_rows_const<T: Pixel>(
         let lvl_v = if do_v { const_lvl(0, 0) } else { 0 };
         let lvl_h = if do_h { const_lvl(0, 1) } else { 0 };
         let ncp = n_c.next_multiple_of(16);
-        let needed = (VS_ROWS + 3) * ncp;
+        let needed = (VS_ROWS + 3).checked_mul(ncp).ok_or(Error::OutOfMemory)?;
         if grid.len() < needed {
-            grid.resize(needed, 0);
+            grid.try_resize(needed, 0)?;
         }
         let (vs, rest) = grid[..needed].split_at_mut(VS_ROWS * ncp);
         let (any, rest) = rest.split_at_mut(ncp);
@@ -703,25 +708,25 @@ fn deblock_rows_const<T: Pixel>(
 
     // Chroma (planes 1 and 2 share edge sizes).
     if f.num_planes <= 1 {
-        return;
+        return Ok(());
     }
     let lvl_u = const_lvl(1, 0);
     let lvl_v = const_lvl(2, 0);
     if lvl_u == 0 && lvl_v == 0 {
-        return;
+        return Ok(());
     }
     let (sx, sy) = (f.ss_x, f.ss_y);
     let n_c = col_lim.saturating_sub(col0).div_ceil(1 << sx);
     let n_r = row_lim.saturating_sub(mi_row0).div_ceil(1 << sy);
     if n_c == 0 || n_r == 0 {
-        return;
+        return Ok(());
     }
     debug_assert!(n_r <= 32);
     let n_r = n_r.min(32);
     let ncp = n_c.next_multiple_of(16);
-    let needed = (VS_ROWS + 4) * ncp;
+    let needed = (VS_ROWS + 4).checked_mul(ncp).ok_or(Error::OutOfMemory)?;
     if grid.len() < needed {
-        grid.resize(needed, 0);
+        grid.try_resize(needed, 0)?;
     }
     let (vs, rest) = grid[..needed].split_at_mut(VS_ROWS * ncp);
     let (any, rest) = rest.split_at_mut(ncp);
@@ -747,7 +752,7 @@ fn deblock_rows_const<T: Pixel>(
         );
     }
     if !do_h {
-        return;
+        return Ok(());
     }
     fill_u8(&mut hl_u[..ncp], lvl_u);
     fill_u8(&mut hl_v[..ncp], lvl_v);
@@ -774,4 +779,5 @@ fn deblock_rows_const<T: Pixel>(
             }
         }
     }
+    Ok(())
 }

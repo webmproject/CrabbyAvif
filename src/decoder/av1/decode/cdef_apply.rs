@@ -31,7 +31,9 @@
 use std::any::Any;
 
 use crate::decoder::av1::dsp::cdef::{CdefPlane, CdefUnit, CDEF_BORDER, CDEF_SRC_SLACK};
+use crate::decoder::av1::error::{Error, Result};
 use crate::decoder::av1::pixel::Pixel;
+use crate::internal_utils::VecExtension;
 
 use super::buffers::{MiWin, PlaneWin};
 use super::state::FrameCtx;
@@ -280,12 +282,15 @@ fn build_strip<T: Pixel>(
     plane_w: usize,
     plane_h: usize,
     has_left: bool,
-) {
+) -> Result<()> {
     const B: usize = CDEF_BORDER;
     let w = x1 - x0;
     let stride = max_w + 2 * B;
     let rows = y1 - y0 + 2 * B;
-    let len = stride * rows + CDEF_SRC_SLACK;
+    let len = stride
+        .checked_mul(rows)
+        .and_then(|n| n.checked_add(CDEF_SRC_SLACK))
+        .ok_or(Error::OutOfMemory)?;
     let prev_w = src.prev_w;
     let prev_ya0 = src.prev_ya0;
     let prev_ya1 = src.prev_ya1;
@@ -302,7 +307,7 @@ fn build_strip<T: Pixel>(
     // Every sample inside the frame is written below, so the buffer is
     // only resized.
     if data.len() != len {
-        data.resize(len, T::default());
+        data.try_resize(len, T::default())?;
     }
     let r_end_x = (x1 + B).min(plane_w);
     if (!can_left_from_prev || prev_w == w) && (x0 == 0 || x0 >= B) {
@@ -322,7 +327,7 @@ fn build_strip<T: Pixel>(
                     prev_ya0,
                     prev_ya1,
                 );
-                return;
+                return Ok(());
             }
             if wb == 64 {
                 build_strip_const::<T, 64, 64, 66, 68>(
@@ -338,7 +343,7 @@ fn build_strip<T: Pixel>(
                     prev_ya0,
                     prev_ya1,
                 );
-                return;
+                return Ok(());
             }
         }
         if max_w == 32 && w == 32 {
@@ -356,7 +361,7 @@ fn build_strip<T: Pixel>(
                     prev_ya0,
                     prev_ya1,
                 );
-                return;
+                return Ok(());
             }
             if wb == 32 {
                 build_strip_const::<T, 32, 32, 34, 36>(
@@ -372,7 +377,7 @@ fn build_strip<T: Pixel>(
                     prev_ya0,
                     prev_ya1,
                 );
-                return;
+                return Ok(());
             }
         }
     }
@@ -392,6 +397,7 @@ fn build_strip<T: Pixel>(
         let left_from_prev = can_left_from_prev && y >= prev_ya0 && y < prev_ya1;
         fill_strip_row(drow, line, x0, x1, w, plane_w, prev_w, left_from_prev);
     }
+    Ok(())
 }
 
 /// Strengths and filtered blocks of one 64x64 unit of a strip.
@@ -435,7 +441,7 @@ pub fn cdef_sbrow<T: Pixel>(
     mi_row1: usize,
     cols: (usize, usize),
     dsp: &crate::decoder::av1::dsp::Dsp<T>,
-) {
+) -> Result<()> {
     let np = f.num_planes;
     let cd = &f.fh.cdef;
     let coeff_shift = f.bd - 8;
@@ -547,7 +553,7 @@ pub fn cdef_sbrow<T: Pixel>(
                 pw,
                 ph,
                 prev_filtered[p],
-            );
+            )?;
             prev_filtered[p] = true;
             built[p] = true;
         }
@@ -596,4 +602,5 @@ pub fn cdef_sbrow<T: Pixel>(
         }
         c0 = c1;
     }
+    Ok(())
 }

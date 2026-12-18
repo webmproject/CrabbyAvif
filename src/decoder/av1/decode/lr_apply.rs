@@ -18,8 +18,10 @@
 #[cfg(feature = "native_av1_simd")]
 use crate::decoder::av1::dsp::lr::LR_MAX_W;
 use crate::decoder::av1::dsp::lr::{LR_BORDER, LR_MAX_H, LR_SRC_SLACK};
+use crate::decoder::av1::error::{Error, Result};
 use crate::decoder::av1::headers::RestorationType;
 use crate::decoder::av1::pixel::Pixel;
+use crate::internal_utils::VecExtension;
 
 use super::buffers::PlaneWin;
 use super::state::LrPlane;
@@ -120,7 +122,7 @@ pub fn lr_stripe<T: Pixel>(
     bd: u32,
     cols: (usize, usize),
     dsp: &crate::decoder::av1::dsp::Dsp<T>,
-) {
+) -> Result<()> {
     let y_first = g.start_y.max(0) as usize;
     let y_last = (g.end_y as usize).min(g.plane_h - 1);
     let h = y_last + 1 - y_first;
@@ -260,9 +262,12 @@ pub fn lr_stripe<T: Pixel>(
             }
         } else {
             let sstride = w + 2 * LR_BORDER;
-            let len = sstride * srows + LR_SRC_SLACK;
+            let len = sstride
+                .checked_mul(srows)
+                .and_then(|n| n.checked_add(LR_SRC_SLACK))
+                .ok_or(Error::OutOfMemory)?;
             if scratch.len() < len {
-                scratch.resize(len, T::default());
+                scratch.try_resize(len, T::default())?;
             }
             for r in 0..srows {
                 let row = stripe_src_row(g, cdef, above, below, y_first, r);
@@ -294,6 +299,7 @@ pub fn lr_stripe<T: Pixel>(
             ),
         }
     }
+    Ok(())
 }
 
 /// Source row of row `r` of the padded source of a stripe (stripe rows
@@ -348,7 +354,7 @@ pub fn lr_stripe_in_place<T: Pixel>(
     ss_y: usize,
     bd: u32,
     dsp: &crate::decoder::av1::dsp::Dsp<T>,
-) {
+) -> Result<()> {
     const B: usize = LR_BORDER;
     let y_first = g.start_y.max(0) as usize;
     let y_last = (g.end_y as usize).min(g.plane_h - 1);
@@ -365,13 +371,19 @@ pub fn lr_stripe_in_place<T: Pixel>(
     // `count_units_in_frame`); it always takes the edge path below.
     let last_w = pw.saturating_sub(lr.unit_cols.saturating_sub(1) * unit_size);
     let max_sstride = unit_size.max(last_w) + 2 * B;
-    let edge_len = max_sstride * srows + LR_SRC_SLACK;
+    let edge_len = max_sstride
+        .checked_mul(srows)
+        .and_then(|n| n.checked_add(LR_SRC_SLACK))
+        .ok_or(Error::OutOfMemory)?;
     // Only units followed by another unit are delayed (never the last one),
     // so these are at most `unit_size` wide.
-    let out_len = unit_size * h;
-    let total_len = edge_len + 2 * out_len;
+    let out_len = unit_size.checked_mul(h).ok_or(Error::OutOfMemory)?;
+    let total_len = out_len
+        .checked_mul(2)
+        .and_then(|n| edge_len.checked_add(n))
+        .ok_or(Error::OutOfMemory)?;
     if scratch.len() < total_len {
-        scratch.resize(total_len, T::default());
+        scratch.try_resize(total_len, T::default())?;
     }
     let (edge_scratch, out_both) = scratch[..total_len].split_at_mut(edge_len);
     let (mut out_prev, mut out_cur) = out_both.split_at_mut(out_len);
@@ -507,6 +519,7 @@ pub fn lr_stripe_in_place<T: Pixel>(
     if let Some((px0, pw_u)) = prev_unit {
         flush_prev(win, out_prev, y_first, h, px0, pw_u);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -538,7 +551,7 @@ mod tests {
                     unit_cols,
                     units: vec![unit; unit_cols],
                 };
-                let mut win = PlaneWin::<u8>::new(stride, plane_h);
+                let mut win = PlaneWin::<u8>::new(stride, plane_h).unwrap();
                 for (i, v) in win.data_mut().iter_mut().enumerate() {
                     *v = ((i * 37 + (i / stride) * 11) % 251) as u8;
                 }
@@ -563,8 +576,10 @@ mod tests {
                     8,
                     (0, usize::MAX),
                     &dsp,
-                );
-                lr_stripe_in_place(&lr, &g, &mut win, None, None, &mut scratch, 0, 8, &dsp);
+                )
+                .unwrap();
+                lr_stripe_in_place(&lr, &g, &mut win, None, None, &mut scratch, 0, 8, &dsp)
+                    .unwrap();
                 for y in 0..plane_h {
                     assert_eq!(
                         &win.row(y)[..pw],

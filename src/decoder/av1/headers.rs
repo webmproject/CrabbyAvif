@@ -19,6 +19,8 @@ use crate::decoder::av1::bitreader::BitReader;
 use crate::decoder::av1::dsp::film_grain::FilmGrainParams;
 use crate::decoder::av1::error::{Error, Result};
 use crate::decoder::av1::types::*;
+use crate::internal_utils::{TryClone, VecExtension};
+use crate::AvifResult;
 
 pub const SELECT_SCREEN_CONTENT_TOOLS: u32 = 2;
 pub const SELECT_INTEGER_MV: u32 = 2;
@@ -60,7 +62,8 @@ impl ColorConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct SequenceHeader {
     pub seq_profile: u32,
     pub still_picture: bool,
@@ -112,7 +115,7 @@ impl SequenceHeader {
         }
         if s.reduced_still_picture_header {
             let _seq_level_idx = r.f(5)?;
-            s.operating_points.push((0, false));
+            s.operating_points.try_push((0, false))?;
         } else {
             let timing_info_present = r.flag()?;
             if timing_info_present {
@@ -155,7 +158,7 @@ impl SequenceHeader {
                 if initial_display_delay_present && r.flag()? {
                     let _initial_display_delay_minus_1 = r.f(4)?;
                 }
-                s.operating_points.push((idc, dm_present));
+                s.operating_points.try_push((idc, dm_present))?;
             }
         }
         // choose_operating_point(): always 0.
@@ -277,7 +280,43 @@ impl SequenceHeader {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+impl TryClone for SequenceHeader {
+    fn try_clone(&self) -> AvifResult<Self> {
+        Ok(Self {
+            seq_profile: self.seq_profile,
+            still_picture: self.still_picture,
+            reduced_still_picture_header: self.reduced_still_picture_header,
+            operating_point_idc: self.operating_point_idc,
+            decoder_model_info_present: self.decoder_model_info_present,
+            equal_picture_interval: self.equal_picture_interval,
+            buffer_removal_time_length_minus_1: self.buffer_removal_time_length_minus_1,
+            frame_presentation_time_length_minus_1: self.frame_presentation_time_length_minus_1,
+            operating_points: self.operating_points.try_clone()?,
+            frame_width_bits: self.frame_width_bits,
+            frame_height_bits: self.frame_height_bits,
+            max_frame_width: self.max_frame_width,
+            max_frame_height: self.max_frame_height,
+            frame_id_numbers_present: self.frame_id_numbers_present,
+            delta_frame_id_length_minus_2: self.delta_frame_id_length_minus_2,
+            additional_frame_id_length_minus_1: self.additional_frame_id_length_minus_1,
+            use_128x128_superblock: self.use_128x128_superblock,
+            enable_filter_intra: self.enable_filter_intra,
+            enable_intra_edge_filter: self.enable_intra_edge_filter,
+            enable_order_hint: self.enable_order_hint,
+            order_hint_bits: self.order_hint_bits,
+            seq_force_screen_content_tools: self.seq_force_screen_content_tools,
+            seq_force_integer_mv: self.seq_force_integer_mv,
+            enable_superres: self.enable_superres,
+            enable_cdef: self.enable_cdef,
+            enable_restoration: self.enable_restoration,
+            color: self.color,
+            film_grain_params_present: self.film_grain_params_present,
+        })
+    }
+}
+
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug, Default)]
 pub struct TileInfo {
     pub cols: usize,
     pub rows: usize,
@@ -361,7 +400,23 @@ pub enum TxMode {
     Select,
 }
 
-#[derive(Clone, Debug)]
+impl TryClone for TileInfo {
+    fn try_clone(&self) -> AvifResult<Self> {
+        Ok(Self {
+            cols: self.cols,
+            rows: self.rows,
+            cols_log2: self.cols_log2,
+            rows_log2: self.rows_log2,
+            mi_col_starts: self.mi_col_starts.try_clone()?,
+            mi_row_starts: self.mi_row_starts.try_clone()?,
+            context_update_tile_id: self.context_update_tile_id,
+            tile_size_bytes: self.tile_size_bytes,
+        })
+    }
+}
+
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug)]
 pub struct FrameHeader {
     pub frame_type: FrameType,
     pub show_frame: bool,
@@ -399,6 +454,49 @@ pub struct FrameHeader {
     pub tx_mode: TxMode,
     pub reduced_tx_set: bool,
     pub film_grain: FilmGrainParams,
+}
+
+impl TryClone for FrameHeader {
+    fn try_clone(&self) -> AvifResult<Self> {
+        Ok(Self {
+            frame_type: self.frame_type,
+            show_frame: self.show_frame,
+            showable_frame: self.showable_frame,
+            error_resilient_mode: self.error_resilient_mode,
+            disable_cdf_update: self.disable_cdf_update,
+            allow_screen_content_tools: self.allow_screen_content_tools,
+            force_integer_mv: self.force_integer_mv,
+            frame_width: self.frame_width,
+            frame_height: self.frame_height,
+            upscaled_width: self.upscaled_width,
+            render_width: self.render_width,
+            render_height: self.render_height,
+            use_superres: self.use_superres,
+            superres_denom: self.superres_denom,
+            mi_cols: self.mi_cols,
+            mi_rows: self.mi_rows,
+            allow_intrabc: self.allow_intrabc,
+            tile_info: self.tile_info.try_clone()?,
+            quant: self.quant,
+            seg: self.seg,
+            delta_q_present: self.delta_q_present,
+            delta_q_res: self.delta_q_res,
+            delta_lf_present: self.delta_lf_present,
+            delta_lf_res: self.delta_lf_res,
+            delta_lf_multi: self.delta_lf_multi,
+            coded_lossless: self.coded_lossless,
+            all_lossless: self.all_lossless,
+            lossless_array: self.lossless_array,
+            seg_qindex_nz: self.seg_qindex_nz,
+            seg_qm_level: self.seg_qm_level,
+            lf: self.lf,
+            cdef: self.cdef,
+            lr: self.lr,
+            tx_mode: self.tx_mode,
+            reduced_tx_set: self.reduced_tx_set,
+            film_grain: self.film_grain,
+        })
+    }
 }
 
 const SEGMENTATION_FEATURE_BITS: [u32; SEG_LVL_MAX] = [8, 6, 6, 6, 6, 3, 0, 0];
@@ -679,10 +777,10 @@ impl FrameHeader {
             let tile_width_sb = (sb_cols + (1 << ti.cols_log2) - 1) >> ti.cols_log2;
             let mut start = 0;
             while start < sb_cols {
-                ti.mi_col_starts.push((start << sb_shift) as usize);
+                ti.mi_col_starts.try_push((start << sb_shift) as usize)?;
                 start += tile_width_sb;
             }
-            ti.mi_col_starts.push(mi_cols as usize);
+            ti.mi_col_starts.try_push(mi_cols as usize)?;
             ti.cols = ti.mi_col_starts.len() - 1;
             let min_log2_tile_rows = min_log2_tiles.saturating_sub(ti.cols_log2);
             ti.rows_log2 = min_log2_tile_rows;
@@ -696,16 +794,16 @@ impl FrameHeader {
             let tile_height_sb = (sb_rows + (1 << ti.rows_log2) - 1) >> ti.rows_log2;
             let mut start = 0;
             while start < sb_rows {
-                ti.mi_row_starts.push((start << sb_shift) as usize);
+                ti.mi_row_starts.try_push((start << sb_shift) as usize)?;
                 start += tile_height_sb;
             }
-            ti.mi_row_starts.push(mi_rows as usize);
+            ti.mi_row_starts.try_push(mi_rows as usize)?;
             ti.rows = ti.mi_row_starts.len() - 1;
         } else {
             let mut widest_tile_sb = 0;
             let mut start = 0;
             while start < sb_cols && ti.mi_col_starts.len() < MAX_TILE_COLS {
-                ti.mi_col_starts.push((start << sb_shift) as usize);
+                ti.mi_col_starts.try_push((start << sb_shift) as usize)?;
                 let max_width = (sb_cols - start).min(max_tile_width_sb);
                 let size_sb = r.ns(max_width)? + 1;
                 widest_tile_sb = widest_tile_sb.max(size_sb);
@@ -716,7 +814,7 @@ impl FrameHeader {
                     "non-uniform tile columns exceed MAX_TILE_COLS without covering frame",
                 ));
             }
-            ti.mi_col_starts.push(mi_cols as usize);
+            ti.mi_col_starts.try_push(mi_cols as usize)?;
             ti.cols = ti.mi_col_starts.len() - 1;
             ti.cols_log2 = tile_log2(1, ti.cols as u32);
             if min_log2_tiles > 0 {
@@ -727,7 +825,7 @@ impl FrameHeader {
             let max_tile_height_sb = (max_tile_area_sb / widest_tile_sb).max(1);
             let mut start = 0;
             while start < sb_rows && ti.mi_row_starts.len() < MAX_TILE_ROWS {
-                ti.mi_row_starts.push((start << sb_shift) as usize);
+                ti.mi_row_starts.try_push((start << sb_shift) as usize)?;
                 let max_height = (sb_rows - start).min(max_tile_height_sb);
                 let size_sb = r.ns(max_height)? + 1;
                 start += size_sb;
@@ -737,7 +835,7 @@ impl FrameHeader {
                     "non-uniform tile rows exceed MAX_TILE_ROWS without covering frame",
                 ));
             }
-            ti.mi_row_starts.push(mi_rows as usize);
+            ti.mi_row_starts.try_push(mi_rows as usize)?;
             ti.rows = ti.mi_row_starts.len() - 1;
             ti.rows_log2 = tile_log2(1, ti.rows as u32);
         }

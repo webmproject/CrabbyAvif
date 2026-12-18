@@ -37,6 +37,7 @@ use crate::decoder::av1::obu::FrameData;
 use crate::decoder::av1::pixel::Pixel;
 use crate::decoder::av1::tables::cdf::CdfContext;
 use crate::decoder::av1::types::MI_SIZE;
+use crate::internal_utils::{create_vec_exact, TryClone, VecDequeExtension, VecExtension};
 
 use block::{SbDecoder, Scratch};
 use buffers::{MiWin, PlaneWin};
@@ -172,16 +173,24 @@ pub(super) fn recycle_raw_planes<T: Pixel>(bufs: [Vec<T>; 3]) {
         return;
     }
     if let Ok(mut guard) = PLANE_POOL.lock() {
-        let pos = guard
-            .iter()
-            .position(|b| b.is::<TypedPlanePool<T>>())
-            .unwrap_or_else(|| {
-                guard.push(Box::new(TypedPlanePool::<T> {
-                    luma: Vec::with_capacity(16),
-                    chroma: Vec::with_capacity(32),
-                }));
+        let pos = match guard.iter().position(|b| b.is::<TypedPlanePool<T>>()) {
+            Some(pos) => pos,
+            None => {
+                let Ok(luma) = create_vec_exact(16) else {
+                    return;
+                };
+                let Ok(chroma) = create_vec_exact(32) else {
+                    return;
+                };
+                if guard
+                    .try_push(Box::new(TypedPlanePool::<T> { luma, chroma }))
+                    .is_err()
+                {
+                    return;
+                }
                 guard.len() - 1
-            });
+            }
+        };
         let Some(pool) = guard[pos].downcast_mut::<TypedPlanePool<T>>() else {
             return;
         };
@@ -190,12 +199,11 @@ pub(super) fn recycle_raw_planes<T: Pixel>(bufs: [Vec<T>; 3]) {
                 continue;
             }
             if i == 0 {
-                if pool.luma.len() < 16 {
-                    pool.luma.push(data);
+                if pool.luma.len() < 16 && pool.luma.try_push(data).is_ok() {
                     PLANE_POOL_LEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             } else if pool.chroma.len() < 32 {
-                pool.chroma.push(data);
+                let _ = pool.chroma.try_push(data);
             }
         }
     }
@@ -215,7 +223,7 @@ fn pop_pooled_state<T: Pixel>() -> Box<PooledState<T>> {
 fn push_pooled_state<T: Pixel>(state: Box<PooledState<T>>) {
     if let Ok(mut pool) = DECODER_POOL.lock() {
         if pool.len() < 16 {
-            pool.push(state);
+            let _ = pool.try_push(state);
         }
     }
 }
@@ -450,14 +458,14 @@ pub fn decode_frame<T: Pixel>(
         if direct && !lr_p {
             if !direct_pipe_split {
                 let buf = std::mem::take(&mut direct_bufs[p]);
-                pooled.s.planes[p] = PlaneWin::from_vec(buf, stride, win_rows_luma >> sy);
+                pooled.s.planes[p] = PlaneWin::from_vec(buf, stride, win_rows_luma >> sy)?;
             }
         } else if tiles_bands {
             // Only the stride is used (by `band_setup`); the tile columns
             // decode into their own windows. Keep the window consistent
             // (no rows) while the pooled allocation is kept.
             std::mem::swap(&mut pooled.s.planes[p], &mut pooled.non_direct_planes[p]);
-            pooled.s.planes[p].reset(stride, 0, 0, 0);
+            pooled.s.planes[p].reset(stride, 0, 0, 0)?;
         } else {
             std::mem::swap(&mut pooled.s.planes[p], &mut pooled.non_direct_planes[p]);
             let rows = if intrabc {
@@ -467,15 +475,16 @@ pub fn decode_frame<T: Pixel>(
             } else {
                 (4 * sb_px + 16) >> sy
             };
-            pooled.s.planes[p].reset(stride, rows, 0, 0);
+            pooled.s.planes[p].reset(stride, rows, 0, 0)?;
             if direct && lr_p {
                 let buf = std::mem::take(&mut direct_bufs[p]);
-                lr_out_planes[p] = PlaneWin::from_vec(buf, stride, (mi_rows_al * 4) >> sy);
+                lr_out_planes[p] = PlaneWin::from_vec(buf, stride, (mi_rows_al * 4) >> sy)?;
             }
         }
         if !tiles_mt {
             if need_above_line {
-                pooled.s.above_line[p].resize(stride + 64, T::default());
+                let line_len = stride.checked_add(64).ok_or(Error::OutOfMemory)?;
+                pooled.s.above_line[p].try_resize(line_len, T::default())?;
             } else {
                 pooled.s.above_line[p].clear();
             }
@@ -495,19 +504,21 @@ pub fn decode_frame<T: Pixel>(
             deblock_uv,
             deblock && fh.delta_lf_present,
             intrabc,
-        );
+        )?;
         pooled
             .s
             .above
-            .reset(0, above_w, np, fh.allow_screen_content_tools);
+            .reset(0, above_w, np, fh.allow_screen_content_tools)?;
     }
     if need_cdef_idx {
-        let cdef_len = (mi_rows_al / 16 + 2) * (mi_cols_al / 16 + 2);
+        let cdef_len = (mi_rows_al / 16 + 2)
+            .checked_mul(mi_cols_al / 16 + 2)
+            .ok_or(Error::OutOfMemory)?;
         if params.region.is_some() {
             let pl = pooled.s.cdef_idx.len().min(cdef_len);
             pooled.s.cdef_idx[..pl].fill(-1);
         }
-        pooled.s.cdef_idx.resize(cdef_len, -1);
+        pooled.s.cdef_idx.try_resize(cdef_len, -1)?;
     } else {
         pooled.s.cdef_idx.clear();
     }
@@ -517,7 +528,7 @@ pub fn decode_frame<T: Pixel>(
     if fh.lr.uses_lr {
         for (p, lp) in pooled.s.lr.iter_mut().enumerate() {
             if p < np {
-                lp.reset(fh, p, f.ss_x, f.ss_y);
+                lp.reset(fh, p, f.ss_x, f.ss_y)?;
             } else {
                 lp.units.clear();
             }
@@ -530,15 +541,18 @@ pub fn decode_frame<T: Pixel>(
     if cdef && !bands {
         for bufs in &mut pooled.cdef_line {
             for (pl, pair) in bufs[..np].iter_mut().enumerate() {
-                pair[0].resize(mi_w[pl], T::default());
-                pair[1].resize(mi_w[pl], T::default());
+                pair[0].try_resize(mi_w[pl], T::default())?;
+                pair[1].try_resize(mi_w[pl], T::default())?;
             }
         }
     }
     if lr && !direct && !bands {
         for (p, out) in pooled.lr_out[..np].iter_mut().enumerate() {
             if fh.lr.frame_restoration_type[p] != RestorationType::None {
-                out.resize(out_w[p] * (64 >> f.sub(p).1), T::default());
+                let len = out_w[p]
+                    .checked_mul(64 >> f.sub(p).1)
+                    .ok_or(Error::OutOfMemory)?;
+                out.try_resize(len, T::default())?;
             } else {
                 out.clear();
             }
@@ -614,13 +628,13 @@ pub fn decode_frame<T: Pixel>(
         if superres {
             for pl in 0..np {
                 let (sx, sy) = p.f.sub(pl);
-                p.upscalers.push(Upscaler::new(
+                p.upscalers.try_push(Upscaler::new(
                     fh.frame_width,
                     fh.upscaled_width,
                     p.f.mi_cols,
                     sx,
-                ));
-                p.up.push(PlaneWin::new(p.out_w[pl] + 16, win_rows_luma >> sy));
+                ))?;
+                p.up.try_push(PlaneWin::new(p.out_w[pl] + 16, win_rows_luma >> sy)?)?;
             }
         }
         p.run(fd, params, sink)
@@ -632,8 +646,8 @@ pub fn decode_frame<T: Pixel>(
                 std::mem::swap(&mut pooled.s.planes[p], &mut pooled.non_direct_planes[p]);
             }
         }
-        if !pooled.lr_bounds.is_empty() {
-            pooled.lr_free.extend(pooled.lr_bounds.drain(..));
+        for bnd in pooled.lr_bounds.drain(..) {
+            let _ = pooled.lr_free.try_push(bnd);
         }
         push_pooled_state(pooled);
     }
@@ -674,7 +688,7 @@ fn pop_persistent_worker() -> PersistentWorker {
 fn push_persistent_worker(w: PersistentWorker) {
     if let Ok(mut pool) = WORKER_POOL.lock() {
         if pool.len() < 16 {
-            pool.push(w);
+            let _ = pool.try_push(w);
         }
     }
 }
@@ -789,12 +803,12 @@ fn step_bands_recon_msg<T: Pixel>(
                         (sb_px + BAND_TOP) >> sy,
                         0,
                         ((r + 1) * sb_px - BAND_TOP) >> sy,
-                    );
+                    )?;
                 }
                 std::mem::swap(&mut r_state.planes[p], &mut bb.planes[p]);
             }
             let job = RowJob { r, last, bufs: bb };
-            if pipe.push_row(job) > backlog_limit && !last {
+            if pipe.push_row(job)? > backlog_limit && !last {
                 pipe.work(r_w, bp, true, None);
             }
         }
@@ -886,7 +900,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                     let (sx, sy) = f.sub(p);
                     let stride = ((mi_cols_al * 4) >> sx).next_multiple_of(64);
                     let buf = std::mem::take(&mut self.direct_bufs[p]);
-                    self.s.planes[p] = PlaneWin::from_vec(buf, stride, win_rows_luma >> sy);
+                    self.s.planes[p] = PlaneWin::from_vec(buf, stride, win_rows_luma >> sy)?;
                 }
             }
             self.post_start = 0;
@@ -940,7 +954,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 self.after_decode_row(r)?;
                 self.post_row(r, r + 1 == sb_rows, sink)?;
             }
-            self.cdfs.push(ts.cdf);
+            let _ = self.cdfs.try_push(ts.cdf);
             if self.direct {
                 self.finish_direct(sink)?;
             }
@@ -958,38 +972,40 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
         // Tiles are independent: only tile rows / columns that intersect the
         // region are decoded at all.
         let tile_sb = |mi: usize| mi / sb4;
-        let tile_rows_needed: Vec<bool> = (0..ti.rows)
-            .map(|t| {
+        let mut tile_rows_needed = create_vec_exact(ti.rows)?;
+        for t in 0..ti.rows {
+            tile_rows_needed.try_push(
                 tile_sb(ti.mi_row_starts[t]) < row_end
-                    && tile_sb(ti.mi_row_starts[t + 1] + sb4 - 1) > reg.row_start
-            })
-            .collect();
-        let tile_cols_needed: Vec<bool> = (0..ti.cols)
-            .map(|t| {
+                    && tile_sb(ti.mi_row_starts[t + 1] + sb4 - 1) > reg.row_start,
+            )?;
+        }
+        let mut tile_cols_needed = create_vec_exact(ti.cols)?;
+        for t in 0..ti.cols {
+            tile_cols_needed.try_push(
                 tile_sb(ti.mi_col_starts[t]) < col_end
-                    && tile_sb(ti.mi_col_starts[t + 1] + sb4 - 1) > reg.col_start
-            })
-            .collect();
-        // needed[tr][tc]: tile has to be parsed. recon_tile[tr][tc]: tile
-        // intersects the region and is reconstructed.
-        let mut needed = vec![vec![false; ti.cols]; ti.rows];
+                    && tile_sb(ti.mi_col_starts[t + 1] + sb4 - 1) > reg.col_start,
+            )?;
+        }
+        // needed[tr * ti.cols + tc]: tile has to be parsed. recon_tile[tr * ti.cols + tc]:
+        // tile intersects the region and is reconstructed.
+        let tile_grid_len = ti.rows.checked_mul(ti.cols).ok_or(Error::OutOfMemory)?;
+        let mut needed = try_vec_exact!(false; tile_grid_len)?;
         for tr in 0..ti.rows {
             for tc in 0..ti.cols {
-                needed[tr][tc] = tile_rows_needed[tr] && tile_cols_needed[tc];
+                needed[tr * ti.cols + tc] = tile_rows_needed[tr] && tile_cols_needed[tc];
             }
         }
-        let recon_tile = needed.clone();
+        let recon_tile = needed.try_clone()?;
         if params.region.is_some() && fh.lr.uses_lr && !self.intrabc {
             // Loop restoration coefficients of a unit are coded in the
             // superblock containing the unit's top-left corner, which may lie
             // in a tile outside the region: those tiles are parsed too.
-            for (tr, tc) in self.lr_coding_tiles(&reg, row_end, col_end) {
-                needed[tr][tc] = true;
+            for (tr, tc) in self.lr_coding_tiles(&reg, row_end, col_end)? {
+                needed[tr * ti.cols + tc] = true;
             }
         }
-        let first_tile_row = needed
-            .iter()
-            .position(|r| r.iter().any(|&n| n))
+        let first_tile_row = (0..ti.rows)
+            .find(|&tr| needed[tr * ti.cols..(tr + 1) * ti.cols].iter().any(|&n| n))
             .unwrap_or(0);
         let first_row = tile_sb(ti.mi_row_starts[first_tile_row]);
         // Rows above the region are reconstructed (intra prediction depends
@@ -1006,8 +1022,8 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
         let mut tile_jobs = Vec::new();
         for tr in 0..ti.rows {
             for tc in 0..ti.cols {
-                if needed[tr][tc] {
-                    tile_jobs.push((tr, tc));
+                if needed[tr * ti.cols + tc] {
+                    tile_jobs.try_push((tr, tc))?;
                 }
             }
         }
@@ -1037,7 +1053,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 col_end,
             );
         }
-        let mut tiles: Vec<Option<TileState>> = Vec::new();
+        let mut tiles: Vec<Option<TileState>> = create_vec_exact(ti.cols)?;
         let mut cur_tile_row = usize::MAX;
         for r in first_row..row_end {
             let mi_row = r * sb4;
@@ -1049,11 +1065,11 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 let first_tr = cur_tile_row == usize::MAX;
                 cur_tile_row = tr;
                 for ts in tiles.drain(..).flatten() {
-                    self.cdfs.push(ts.cdf);
+                    let _ = self.cdfs.try_push(ts.cdf);
                 }
                 for tc in 0..ti.cols {
-                    if !needed[tr][tc] {
-                        tiles.push(None);
+                    if !needed[tr * ti.cols + tc] {
+                        tiles.try_push(None)?;
                         continue;
                     }
                     let data = fd.tiles()[tr * ti.cols + tc];
@@ -1065,7 +1081,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                         (ti.mi_col_starts[tc], ti.mi_col_starts[tc + 1]),
                         self.cdfs.pop(),
                     );
-                    tiles.push(Some(ts));
+                    tiles.try_push(Some(ts))?;
                 }
                 if !first_tr {
                     // clear_above_context()
@@ -1080,7 +1096,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
             self.s.set_sb_y(&self.f, sb_y);
             for (tc, ts) in tiles.iter_mut().enumerate() {
                 let Some(ts) = ts else { continue };
-                let recon_this_tile = recon_tile[tr][tc];
+                let recon_this_tile = recon_tile[tr * ti.cols + tc];
                 self.s.left.clear();
                 let c0 = ts.mi_col_start;
                 let c1 = ts.mi_col_end;
@@ -1125,7 +1141,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
             }
         }
         for ts in tiles.drain(..).flatten() {
-            self.cdfs.push(ts.cdf);
+            let _ = self.cdfs.try_push(ts.cdf);
         }
         if self.direct {
             // Hand the planes over as the output frame.
@@ -1159,7 +1175,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
         reg: &SbRegion,
         row_end: usize,
         col_end: usize,
-    ) -> Vec<(usize, usize)> {
+    ) -> Result<Vec<(usize, usize)>> {
         let f = &self.f;
         let fh = f.fh;
         let ti = &fh.tile_info;
@@ -1199,14 +1215,14 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 let mi_row = (((ur * us) << sy) / MI_SIZE).min(f.mi_rows - 1);
                 for uc in unit_col(x0)..=unit_col(x1 - 1) {
                     let mi_col = ((uc * den / num) / f.sb4 * f.sb4).min(f.mi_cols - 1);
-                    out.push((
+                    out.try_push((
                         tile_of(&ti.mi_row_starts, mi_row),
                         tile_of(&ti.mi_col_starts, mi_col),
-                    ));
+                    ))?;
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     fn slide_windows(&mut self, r: usize) {
@@ -1286,28 +1302,29 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 std::mem::take(self.lf_grid),
                 std::mem::take(self.lr_free),
                 workers,
-            );
+            )?;
             pipe.set_parallel_bands(bp.cdef || bp.lr);
-            let mut worker_scratches: Vec<BandWorkerScratch<T>> = (0..workers)
-                .map(|_| self.band_scratches.pop().unwrap_or_default())
-                .collect();
+            let mut worker_scratches: Vec<BandWorkerScratch<T>> = create_vec_exact(workers)?;
+            for _ in 0..workers {
+                worker_scratches.try_push(self.band_scratches.pop().unwrap_or_default())?;
+            }
             let main_sc = self.band_scratches.pop().unwrap_or_default();
             let res = std::thread::scope(|scope| -> Result<()> {
                 // If this thread panics (e.g. while decoding), the workers
                 // must not keep waiting for rows that never come: the scope
                 // joins them before the panic propagates.
                 let _abort = AbortOnPanic(&pipe);
-                let mut handles = Vec::with_capacity(workers);
+                let mut handles = create_vec_exact(workers)?;
                 for sc in worker_scratches.drain(..) {
                     let (pipe, bp) = (&pipe, &bp);
-                    handles.push(scope.spawn(move || {
+                    handles.try_push(scope.spawn(move || {
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                             let _abort = AbortOnPanic(pipe);
                             let mut w = BandWorker::<T>::with_scratch(&fd.seq, &fd.frame, sc);
                             pipe.work(&mut w, bp, false, None);
                             pipe.return_scratch(w.into_scratch());
                         }));
-                    }));
+                    }))?;
                 }
                 let mut w = BandWorker::<T>::with_scratch(&fd.seq, &fd.frame, main_sc);
                 let (c0, c1) = (ti.mi_col_starts[0], ti.mi_col_starts[1]);
@@ -1353,15 +1370,23 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                         }
                         b = dec.b;
                         self.save_above_line(r);
-                        let job = self.capture_row(r, r + 1 == sb_rows, &bp, pipe.take_bufs());
-                        if pipe.push_row(job) > workers {
-                            // Too much queued: help instead of decoding ahead.
-                            pipe.work(&mut w, &bp, true, None);
+                        let job = match self.capture_row(r, r + 1 == sb_rows, &bp, pipe.take_bufs())
+                        {
+                            Ok(job) => job,
+                            Err(e) => break 'dec Err(e),
+                        };
+                        match pipe.push_row(job) {
+                            Ok(queued) if queued > workers => {
+                                // Too much queued: help instead of decoding ahead.
+                                pipe.work(&mut w, &bp, true, None);
+                            }
+                            Ok(_) => {}
+                            Err(e) => break 'dec Err(e),
                         }
                     }
                     Ok(())
                 };
-                self.cdfs.push(ts.cdf);
+                let _ = self.cdfs.try_push(ts.cdf);
                 pipe.close();
                 if res.is_err() {
                     pipe.abort();
@@ -1380,6 +1405,9 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 pipe.return_scratch(w.into_scratch());
                 drop(handles);
                 res?;
+                if let Some(e) = pipe.take_error() {
+                    return Err(e);
+                }
                 if pipe.is_aborted() {
                     return Err(Error::Invalid("decoding thread panicked"));
                 }
@@ -1413,6 +1441,19 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
         let max_bands = if !bp.cdef && sb_px > 64 { sb_rows * 2 } else { sb_rows };
         let workers = (threads.saturating_sub(2)).min(max_bands.saturating_sub(1));
 
+        // Fallible allocations before taking state from `self` or dispatching workers.
+        let pipe = std::sync::Arc::new(BandPipeline::with_pooled(
+            out_planes,
+            std::mem::take(self.band_free),
+            std::mem::take(self.band_carry),
+            std::mem::take(self.lf_grid),
+            std::mem::take(self.lr_free),
+            workers,
+        )?);
+        pipe.set_parallel_bands(bp.cdef || bp.lr);
+        let shared = std::sync::Arc::new((self.f.seq.try_clone()?, self.f.fh.try_clone()?, bp));
+        let mut pws = create_vec_exact(workers + 1)?;
+
         // Unbounded channel so Stage P on the main thread never sleeps on
         // backpressure (sleeping decays PELT utilization on heterogeneous
         // ARM big.LITTLE cores and causes wakeup migration off the Prime
@@ -1425,16 +1466,6 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
         let mut r_sc = std::mem::take(self.recon_sc);
         let (c0, c1) = (ti.mi_col_starts[0], ti.mi_col_starts[1]);
 
-        let pipe = std::sync::Arc::new(BandPipeline::with_pooled(
-            out_planes,
-            std::mem::take(self.band_free),
-            std::mem::take(self.band_carry),
-            std::mem::take(self.lf_grid),
-            std::mem::take(self.lr_free),
-            workers,
-        ));
-        pipe.set_parallel_bands(bp.cdef || bp.lr);
-        let shared = std::sync::Arc::new((self.f.seq.clone(), self.f.fh.clone(), bp));
         type ReconOut<T> = Result<([PlaneWin<T>; 3], [Vec<T>; 3], Scratch, Box<CdfContext>)>;
         let r_slot: std::sync::Arc<Mutex<Option<ReconOut<T>>>> =
             std::sync::Arc::new(Mutex::new(None));
@@ -1443,12 +1474,17 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
             std::sync::Arc::new(Mutex::new(None));
         let active_workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(workers + 1));
 
-        let mut pws = Vec::with_capacity(workers + 1);
         for _ in 0..workers {
             let pw = pop_persistent_worker();
+            #[allow(clippy::disallowed_methods)]
+            // Reference-counted handle clone for worker thread.
             let pipe_w = pipe.clone();
+            #[allow(clippy::disallowed_methods)]
+            // Reference-counted handle clone for worker thread.
             let shared_w = shared.clone();
             let sc_w = self.band_scratches.pop().unwrap_or_default();
+            #[allow(clippy::disallowed_methods)]
+            // Reference-counted handle clone for worker thread.
             let active_guard = ActiveWorkerGuard(active_workers.clone());
             let _ = pw.tx.send(Box::new(move || {
                 let _active = active_guard;
@@ -1459,21 +1495,29 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                     pipe_w.return_scratch(w.into_scratch());
                 }));
             }));
-            pws.push(pw);
+            pws.try_push(pw)?;
         }
 
         let r_pw = pop_persistent_worker();
+        #[allow(clippy::disallowed_methods)] // Reference-counted handle clone for worker thread.
         let pipe_r = pipe.clone();
+        #[allow(clippy::disallowed_methods)] // Reference-counted handle clone for worker thread.
         let shared_r = shared.clone();
         let r_sc_worker = self.band_scratches.pop().unwrap_or_default();
         let stub_cdf = self.stub_cdf.take();
+        #[allow(clippy::disallowed_methods)] // Reference-counted handle clone for worker thread.
         let r_slot_w = r_slot.clone();
+        #[allow(clippy::disallowed_methods)] // Reference-counted handle clone for worker thread.
         let handoff_state_w = handoff_state.clone();
+        #[allow(clippy::disallowed_methods)] // Reference-counted handle clone for worker thread.
         let handoff_slot_w = handoff_slot.clone();
+        #[allow(clippy::disallowed_methods)] // Channel producer handle clone for worker thread.
         let recycle_tx_w = recycle_tx.clone();
+        #[allow(clippy::disallowed_methods)] // Reference-counted handle clone for worker thread.
         let active_guard_r = ActiveWorkerGuard(active_workers.clone());
         let _ = r_pw.tx.send(Box::new(move || {
             let _active = active_guard_r;
+            #[allow(clippy::disallowed_methods)] // Reference-counted handle clone.
             let handoff_guard = HandoffGuard(handoff_state_w.clone());
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 let _abort = AbortOnPanic(&pipe_r);
@@ -1585,7 +1629,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 pipe_r.return_scratch(r_w.into_scratch());
             }));
         }));
-        pws.push(r_pw);
+        pws.try_push(r_pw)?;
 
         let main_sc = self.band_scratches.pop().unwrap_or_default();
         let res = (|| -> Result<()> {
@@ -1662,7 +1706,10 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                     let mut bb = pipe.take_bufs();
                     if bp.deblock || bp.cdef {
                         let (m0, m1) = band_mi_rows(&self.f, r);
-                        reset_band_mi(&mut bb.mi, &self.s.mi, &self.f, r);
+                        if let Err(e) = reset_band_mi(&mut bb.mi, &self.s.mi, &self.f, r) {
+                            pipe.recycle_band_bufs(bb);
+                            break 'dec Err(e);
+                        }
                         copy_mi_rows(
                             &mut bb.mi,
                             &self.s.mi,
@@ -1674,7 +1721,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                             self.f.ss_y,
                         );
                     }
-                    fill_band_meta(
+                    if let Err(e) = fill_band_meta(
                         &self.f,
                         &bp,
                         &mut bb,
@@ -1682,7 +1729,10 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                         r + 1 == sb_rows,
                         &self.s.cdef_idx,
                         &self.s.lr,
-                    );
+                    ) {
+                        pipe.recycle_band_bufs(bb);
+                        break 'dec Err(e);
+                    }
                     if tx
                         .send(stage::PipeMsg::RowEnd {
                             r,
@@ -1697,13 +1747,13 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 }
                 Ok(())
             };
-            self.cdfs.push(ts.cdf);
+            let _ = self.cdfs.try_push(ts.cdf);
             drop(tx);
             if !current_chunk.is_empty() {
                 current_chunk.clear();
             }
             if self.pipe_chunks_free.len() < 16 && current_chunk.sbs.capacity() > 0 {
-                self.pipe_chunks_free.push(current_chunk);
+                let _ = self.pipe_chunks_free.try_push(current_chunk);
             }
 
             let mut p_w = BandWorker::<T>::with_scratch(&fd.seq, &fd.frame, main_sc);
@@ -1817,6 +1867,10 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
             for pw in pws {
                 push_persistent_worker(pw);
             }
+            pipe.close();
+            if let Some(e) = pipe.take_error() {
+                return Err(e);
+            }
             let r_res = match took_over {
                 Some(r) => r,
                 None => r_slot
@@ -1825,7 +1879,6 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                     .take()
                     .ok_or(Error::Invalid("pipeline worker panicked"))?,
             };
-            pipe.close();
             if p_res.is_err() {
                 if let Err(r_err) = r_res {
                     return Err(r_err);
@@ -1853,7 +1906,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
         drop(recycle_tx);
         while let Ok(chunk) = recycle_rx.try_recv() {
             if self.pipe_chunks_free.len() < 16 {
-                self.pipe_chunks_free.push(chunk);
+                let _ = self.pipe_chunks_free.try_push(chunk);
             }
         }
 
@@ -1879,6 +1932,9 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
         let c0 = ti.mi_col_starts[0];
         let c1 = ti.mi_col_starts[1];
 
+        let seq_owned = f.seq.try_clone()?;
+        let fh_owned = f.fh.try_clone()?;
+
         // Unbounded channel so Stage P on the main thread never sleeps on
         // backpressure (sleeping decays PELT utilization on heterogeneous
         // ARM big.LITTLE cores and causes wakeup migration off the Prime
@@ -1902,16 +1958,20 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
         let handoff_slot: std::sync::Arc<Mutex<Option<ReconHandoff<T>>>> =
             std::sync::Arc::new(Mutex::new(None));
         let done_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[allow(clippy::disallowed_methods)] // Reference-counted handle clone for worker thread.
         let out_slot_w = out_slot.clone();
+        #[allow(clippy::disallowed_methods)] // Reference-counted handle clone for worker thread.
         let handoff_state_w = handoff_state.clone();
+        #[allow(clippy::disallowed_methods)] // Reference-counted handle clone for worker thread.
         let handoff_slot_w = handoff_slot.clone();
+        #[allow(clippy::disallowed_methods)] // Reference-counted handle clone for worker thread.
         let done_guard = WorkerDoneGuard(done_flag.clone());
-        let seq_owned = f.seq.clone();
-        let fh_owned = f.fh.clone();
+        #[allow(clippy::disallowed_methods)] // Channel producer handle clone for worker thread.
         let recycle_tx_w = recycle_tx.clone();
         let worker = pop_persistent_worker();
         let _ = worker.tx.send(Box::new(move || {
             let _done = done_guard;
+            #[allow(clippy::disallowed_methods)] // Reference-counted handle clone.
             let _handoff = HandoffGuard(handoff_state_w.clone());
             if let Ok(r) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || -> DirectOut<T> {
@@ -1925,7 +1985,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                         let sy = f_w.sub(p).1;
                         let stride = ((mi_cols_al * 4) >> f_w.sub(p).0).next_multiple_of(64);
                         let buf = std::mem::take(&mut direct_bufs[p]);
-                        r_planes[p] = PlaneWin::from_vec(buf, stride, win_rows_luma >> sy);
+                        r_planes[p] = PlaneWin::from_vec(buf, stride, win_rows_luma >> sy)?;
                     }
                     let mut r_state = FrameState::<T> {
                         planes: r_planes,
@@ -2050,11 +2110,11 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                     break 'dec Err(Error::Invalid("pipeline receiver closed"));
                 }
             } else if self.pipe_chunks_free.len() < 16 && current_chunk.sbs.capacity() > 0 {
-                self.pipe_chunks_free.push(current_chunk);
+                let _ = self.pipe_chunks_free.try_push(current_chunk);
             }
             Ok(())
         };
-        self.cdfs.push(ts.cdf);
+        let _ = self.cdfs.try_push(ts.cdf);
         drop(tx);
 
         let mut took_over: Option<Result<DirectDone<T>>> = None;
@@ -2089,7 +2149,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                                 )?;
                                 chunk.clear();
                                 if self.pipe_chunks_free.len() < 16 {
-                                    self.pipe_chunks_free.push(chunk);
+                                    let _ = self.pipe_chunks_free.try_push(chunk);
                                 }
                             }
                             Ok(())
@@ -2113,7 +2173,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
         drop(recycle_tx);
         while let Ok(chunk) = recycle_rx.try_recv() {
             if self.pipe_chunks_free.len() < 16 {
-                self.pipe_chunks_free.push(chunk);
+                let _ = self.pipe_chunks_free.try_push(chunk);
             }
         }
         let r_opt = out_slot
@@ -2165,38 +2225,45 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
         let (bp, out_planes) = self.band_setup();
         let f = &self.f;
         let ti = &f.fh.tile_info;
-        let tile_row = (0..f.sb_rows)
-            .map(|r| {
+        let mut tile_row = create_vec_exact(f.sb_rows)?;
+        for r in 0..f.sb_rows {
+            tile_row.try_push(
                 (0..ti.rows)
                     .find(|&t| r * f.sb4 < ti.mi_row_starts[t + 1])
-                    .unwrap_or(ti.rows - 1)
-            })
-            .collect();
-        let ctxs = (0..ti.rows * ti.cols)
-            .map(|_| {
-                Mutex::new(TileCtx::from_worker(
-                    self.tile_workers.pop().unwrap_or_else(TileWorker::new),
-                ))
-            })
-            .collect();
+                    .unwrap_or(ti.rows - 1),
+            )?;
+        }
+        let tile_count = ti.rows.checked_mul(ti.cols).ok_or(Error::OutOfMemory)?;
+        let mut ctxs = create_vec_exact(tile_count)?;
+        for _ in 0..tile_count {
+            ctxs.try_push(Mutex::new(TileCtx::from_worker(
+                self.tile_workers.pop().unwrap_or_else(TileWorker::new),
+            )))?;
+        }
+        let mut slots = create_vec_exact(f.sb_rows)?;
+        let mut ready = create_vec_exact(f.sb_rows)?;
+        let mut above_ready = create_vec_exact(f.sb_rows)?;
+        let mut carries = create_vec_exact(f.sb_rows)?;
+        for r in 0..f.sb_rows {
+            slots.try_push(Mutex::new(RowSlot {
+                bufs: None,
+                remaining: ti.cols,
+            }))?;
+            ready.try_push(None)?;
+            above_ready.try_push(r == 0)?;
+            carries.try_push(None)?;
+        }
         let jobs = TileJobs {
             fd,
             ctxs,
-            slots: (0..f.sb_rows)
-                .map(|_| {
-                    Mutex::new(RowSlot {
-                        bufs: None,
-                        remaining: ti.cols,
-                    })
-                })
-                .collect(),
+            slots,
             order: Mutex::new(RowOrder {
                 next: 0,
-                ready: (0..f.sb_rows).map(|_| None).collect(),
+                ready,
                 carry: std::mem::take(self.order_carry),
-                above_ready: (0..f.sb_rows).map(|r| r == 0).collect(),
-                carries: (0..f.sb_rows).map(|_| None).collect(),
-                free_carries: Vec::with_capacity(4),
+                above_ready,
+                carries,
+                free_carries: create_vec_exact(4)?,
             }),
             meta: Mutex::new(TileMeta {
                 cdef_idx: std::mem::take(&mut self.s.cdef_idx),
@@ -2206,7 +2273,23 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
             tile_row,
             mi_arrays: self.mi_arrays,
         };
-        let (aborted, out_planes) = {
+        let mut lanes = create_vec_exact(tile_count)?;
+        for tr in 0..ti.rows {
+            let (r0, r1) = (
+                ti.mi_row_starts[tr] / f.sb4,
+                ti.mi_row_starts[tr + 1].div_ceil(f.sb4),
+            );
+            for tc in 0..ti.cols {
+                lanes.try_push((r0 * ti.cols + tc, r1 * ti.cols + tc))?;
+            }
+        }
+        let num_worker_threads = threads.saturating_sub(1);
+        let mut worker_scratches: Vec<BandWorkerScratch<T>> = create_vec_exact(num_worker_threads)?;
+        for _ in 0..num_worker_threads {
+            worker_scratches.try_push(self.band_scratches.pop().unwrap_or_default())?;
+        }
+        let main_sc = self.band_scratches.pop().unwrap_or_default();
+        let (pipe_err, aborted, out_planes) = {
             let pipe = BandPipeline::with_pooled(
                 out_planes,
                 std::mem::take(self.band_free),
@@ -2214,36 +2297,23 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 std::mem::take(self.lf_grid),
                 std::mem::take(self.lr_free),
                 threads,
-            );
+            )?;
             pipe.set_parallel_bands(bp.deblock || bp.cdef || bp.lr);
             // A tile's rows are decoded in order; tiles (also of different
             // tile rows) are independent.
-            let lanes = (0..ti.rows)
-                .flat_map(|tr| {
-                    let (r0, r1) = (
-                        ti.mi_row_starts[tr] / f.sb4,
-                        ti.mi_row_starts[tr + 1].div_ceil(f.sb4),
-                    );
-                    (0..ti.cols).map(move |tc| (r0 * ti.cols + tc, r1 * ti.cols + tc))
-                })
-                .collect();
-            pipe.set_units(lanes, ti.cols, threads);
-            let mut worker_scratches: Vec<BandWorkerScratch<T>> = (1..threads)
-                .map(|_| self.band_scratches.pop().unwrap_or_default())
-                .collect();
-            let main_sc = self.band_scratches.pop().unwrap_or_default();
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(threads.saturating_sub(1));
+            pipe.set_units(&lanes, ti.cols, threads)?;
+            std::thread::scope(|scope| -> Result<()> {
+                let mut handles = create_vec_exact(num_worker_threads)?;
                 for sc in worker_scratches.drain(..) {
                     let (pipe, bp, jobs) = (&pipe, &bp, &jobs);
-                    handles.push(scope.spawn(move || {
+                    handles.try_push(scope.spawn(move || {
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                             let _abort = AbortOnPanic(pipe);
                             let mut w = BandWorker::<T>::with_scratch(&fd.seq, &fd.frame, sc);
                             pipe.work(&mut w, bp, false, Some(jobs));
                             pipe.return_scratch(w.into_scratch());
                         }));
-                    }));
+                    }))?;
                 }
                 let mut main_w = BandWorker::<T>::with_scratch(&fd.seq, &fd.frame, main_sc);
                 pipe.work_spin(&mut main_w, &bp, Some(&jobs), || {
@@ -2251,7 +2321,9 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 });
                 pipe.return_scratch(main_w.into_scratch());
                 drop(handles);
-            });
+                Ok(())
+            })?;
+            let pipe_err = pipe.take_error();
             let aborted = pipe.is_aborted();
             let out_planes = pipe.reclaim_into(
                 self.band_free,
@@ -2260,7 +2332,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 self.lr_free,
                 self.band_scratches,
             );
-            (aborted, out_planes)
+            (pipe_err, aborted, out_planes)
         };
         let TileJobs {
             ctxs,
@@ -2271,7 +2343,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
             ..
         } = jobs;
         for ctx in ctxs {
-            self.tile_workers.push(
+            let _ = self.tile_workers.try_push(
                 ctx.into_inner()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .into_worker(),
@@ -2283,14 +2355,14 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .bufs
             {
-                self.band_free.push(bb);
+                let _ = self.band_free.try_push(bb);
             }
         }
         let order = order
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for bb in order.ready.into_iter().flatten() {
-            self.band_free.push(bb);
+            let _ = self.band_free.try_push(bb);
         }
         for c in order
             .free_carries
@@ -2315,6 +2387,9 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
+            return Err(e);
+        }
+        if let Some(e) = pipe_err {
             return Err(e);
         }
         if aborted {
@@ -2366,24 +2441,25 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
         mut out_planes: [PlaneWin<T>; 3],
         sink: &mut dyn RowSink<T>,
     ) -> Result<()> {
-        let planes = (0..self.f.num_planes)
-            .map(|p| {
-                let w = std::mem::take(&mut out_planes[p]);
-                let stride = w.stride;
-                let (mut data, offset) = w.into_raw();
-                let need = stride * self.out_h[p];
-                if data.len() < need {
-                    data.resize(need, T::default());
-                }
-                crate::decoder::av1::sink::Plane {
-                    width: self.out_w[p],
-                    height: self.out_h[p],
-                    stride,
-                    offset,
-                    data,
-                }
-            })
-            .collect();
+        let mut planes = create_vec_exact(self.f.num_planes)?;
+        for p in 0..self.f.num_planes {
+            let w = std::mem::take(&mut out_planes[p]);
+            let stride = w.stride;
+            let (mut data, offset) = w.into_raw();
+            let need = stride
+                .checked_mul(self.out_h[p])
+                .ok_or(Error::OutOfMemory)?;
+            if data.len() < need {
+                data.try_resize(need, T::default())?;
+            }
+            planes.try_push(crate::decoder::av1::sink::Plane {
+                width: self.out_w[p],
+                height: self.out_h[p],
+                stride,
+                offset,
+                data,
+            })?;
+        }
         sink.finish(planes)
     }
 
@@ -2399,7 +2475,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
         last: bool,
         bp: &BandParams,
         mut bb: Box<BandBufs<T>>,
-    ) -> RowJob<T> {
+    ) -> Result<RowJob<T>> {
         let f = &self.f;
         let sb_px = f.sb_px;
         for p in 0..f.num_planes {
@@ -2411,48 +2487,49 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                     (sb_px + BAND_TOP) >> sy,
                     0,
                     ((r + 1) * sb_px - BAND_TOP) >> sy,
-                );
+                )?;
             }
             std::mem::swap(&mut self.s.planes[p], &mut bb.planes[p]);
         }
         if bp.deblock || bp.cdef {
             let (m0, m1) = band_mi_rows(f, r);
-            reset_band_mi(&mut bb.mi, &self.s.mi, f, r);
+            reset_band_mi(&mut bb.mi, &self.s.mi, f, r)?;
             copy_mi_rows(&mut bb.mi, &self.s.mi, m0, m1, 0, f.mi_cols, f.ss_x, f.ss_y);
         }
-        fill_band_meta(f, bp, &mut bb, r, last, &self.s.cdef_idx, &self.s.lr);
-        RowJob { r, last, bufs: bb }
+        fill_band_meta(f, bp, &mut bb, r, last, &self.s.cdef_idx, &self.s.lr)?;
+        Ok(RowJob { r, last, bufs: bb })
     }
 
     /// Hands the frame planes over to the sink (direct mode).
     fn finish_direct(&mut self, sink: &mut dyn RowSink<T>) -> Result<()> {
         let f = &self.f;
-        let planes = (0..f.num_planes)
-            .map(|p| {
-                let lr_p = self.lr
-                    && !self.intrabc
-                    && f.fh.lr.frame_restoration_type[p] != RestorationType::None;
-                let w = if lr_p {
-                    std::mem::take(&mut self.lr_out_planes[p])
-                } else {
-                    std::mem::take(&mut self.s.planes[p])
-                };
-                debug_assert!(w.y0 == 0 && w.rows >= self.out_h[p] && w.stride >= self.out_w[p]);
-                let stride = w.stride;
-                let (mut data, offset) = w.into_raw();
-                let need = stride * self.out_h[p];
-                if data.len() < need {
-                    data.resize(need, T::default());
-                }
-                crate::decoder::av1::sink::Plane {
-                    width: self.out_w[p],
-                    height: self.out_h[p],
-                    stride,
-                    offset,
-                    data,
-                }
-            })
-            .collect();
+        let mut planes = create_vec_exact(f.num_planes)?;
+        for p in 0..f.num_planes {
+            let lr_p = self.lr
+                && !self.intrabc
+                && f.fh.lr.frame_restoration_type[p] != RestorationType::None;
+            let w = if lr_p {
+                std::mem::take(&mut self.lr_out_planes[p])
+            } else {
+                std::mem::take(&mut self.s.planes[p])
+            };
+            debug_assert!(w.y0 == 0 && w.rows >= self.out_h[p] && w.stride >= self.out_w[p]);
+            let stride = w.stride;
+            let (mut data, offset) = w.into_raw();
+            let need = stride
+                .checked_mul(self.out_h[p])
+                .ok_or(Error::OutOfMemory)?;
+            if data.len() < need {
+                data.try_resize(need, T::default())?;
+            }
+            planes.try_push(crate::decoder::av1::sink::Plane {
+                width: self.out_w[p],
+                height: self.out_h[p],
+                stride,
+                offset,
+                data,
+            })?;
+        }
         sink.finish(planes)
     }
 
@@ -2482,32 +2559,33 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
         let mut c2 = p2
             .data_mut()
             .chunks_mut(((sb_px >> f.sub(2).1) * strides[2]).max(1));
-        let chunks: Vec<Mutex<[&mut [T]; 3]>> = (0..f.sb_rows)
-            .map(|_| {
-                Mutex::new([
-                    c0.next().unwrap_or(&mut []),
-                    c1.next().unwrap_or(&mut []),
-                    c2.next().unwrap_or(&mut []),
-                ])
-            })
-            .collect();
+        let mut chunks: Vec<Mutex<[&mut [T]; 3]>> = create_vec_exact(f.sb_rows)?;
+        for _ in 0..f.sb_rows {
+            chunks.try_push(Mutex::new([
+                c0.next().unwrap_or(&mut []),
+                c1.next().unwrap_or(&mut []),
+                c2.next().unwrap_or(&mut []),
+            ]))?;
+        }
         let dsp = &self.dsp;
         let mi_h = &self.mi_h;
         // Largest tiles (by coded size, a proxy for decoding time) first so a
         // heavy tile is not started near the end while the other threads idle.
-        let mut order: Vec<usize> = (0..num_jobs).collect();
+        let mut order: Vec<usize> = create_vec_exact(num_jobs)?;
+        for i in 0..num_jobs {
+            order.try_push(i)?;
+        }
         order.sort_by_key(|&i| std::cmp::Reverse(fd.tiles()[i].len()));
         let next = AtomicUsize::new(0);
         let min_failed_key = AtomicUsize::new(usize::MAX);
-        let mut workers: Vec<TileWorker<T>> = (0..num_workers)
-            .map(|_| {
-                let mut w = self.tile_workers.pop().unwrap_or_else(TileWorker::new);
-                if w.cdf.is_none() {
-                    w.cdf = self.cdfs.pop();
-                }
-                w
-            })
-            .collect();
+        let mut workers: Vec<TileWorker<T>> = create_vec_exact(num_workers)?;
+        for _ in 0..num_workers {
+            let mut w = self.tile_workers.pop().unwrap_or_else(TileWorker::new);
+            if w.cdf.is_none() {
+                w.cdf = self.cdfs.pop();
+            }
+            workers.try_push(w)?;
+        }
         let work = |w: &mut TileWorker<T>| -> Option<(usize, Error)> {
             let mut err: Option<(usize, Error)> = None;
             loop {
@@ -2536,27 +2614,27 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
             }
             err
         };
-        let mut slots: Vec<Option<Option<(usize, Error)>>> =
-            (0..workers.len().saturating_sub(1)).map(|_| None).collect();
+        let slot_count = workers.len().saturating_sub(1);
+        let mut slots: Vec<Option<Option<(usize, Error)>>> = create_vec_exact(slot_count)?;
+        for _ in 0..slot_count {
+            slots.try_push(None)?;
+        }
         let mut main_err: Option<(usize, Error)> = None;
-        std::thread::scope(|s| {
+        std::thread::scope(|s| -> Result<()> {
+            let mut handles = create_vec_exact(slot_count)?;
             let Some((first, rest)) = workers.split_first_mut() else {
                 main_err = Some((0, Error::Invalid("no tile workers")));
-                return;
+                return Ok(());
             };
-            let handles: Vec<_> = rest
-                .iter_mut()
-                .zip(slots.iter_mut())
-                .map(|(w, slot)| {
-                    s.spawn(|| {
-                        if let Ok(r) =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(w)))
-                        {
-                            *slot = Some(r);
-                        }
-                    })
-                })
-                .collect();
+            for (w, slot) in rest.iter_mut().zip(slots.iter_mut()) {
+                handles.try_push(s.spawn(|| {
+                    if let Ok(r) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(w)))
+                    {
+                        *slot = Some(r);
+                    }
+                }))?;
+            }
             main_err = work(first);
             while handles.iter().any(|h| !h.is_finished()) {
                 for _ in 0..64 {
@@ -2565,14 +2643,22 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
             drop(handles);
-        });
-        let mut errs = Vec::with_capacity(workers.len().max(1));
-        errs.push(main_err);
-        errs.extend(slots.into_iter().map(|slot| {
-            slot.unwrap_or_else(|| Some((0, Error::Invalid("decoding thread panicked"))))
-        }));
-        self.tile_workers.extend(workers);
-        if let Some((_, e)) = errs.into_iter().flatten().min_by_key(|(k, _)| *k) {
+            Ok(())
+        })?;
+        for w in workers {
+            let _ = self.tile_workers.try_push(w);
+        }
+        let mut first_err = main_err;
+        for slot in slots {
+            let candidate =
+                slot.unwrap_or_else(|| Some((0, Error::Invalid("decoding thread panicked"))));
+            if let Some((k, e)) = candidate {
+                if first_err.as_ref().is_none_or(|(fk, _)| k < *fk) {
+                    first_err = Some((k, e));
+                }
+            }
+        }
+        if let Some((_, e)) = first_err {
             return Err(e);
         }
         self.finish_direct(sink)
@@ -2610,10 +2696,10 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                     false,
                     false,
                     fh.allow_intrabc,
-                );
+                )?;
                 self.s
                     .above
-                    .reset(mi_c0, tile_mi_al + 32, np, fh.allow_screen_content_tools);
+                    .reset(mi_c0, tile_mi_al + 32, np, fh.allow_screen_content_tools)?;
                 let data = fd.tiles()[tr * ti.cols + tc];
                 let mut ts = TileState::with_cdf(
                     data,
@@ -2670,7 +2756,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
             }
         }
         if let Some(c) = cdf {
-            self.cdfs.push(c);
+            let _ = self.cdfs.try_push(c);
         }
         if let Some((_, e)) = first_err {
             return Err(e);
@@ -2685,7 +2771,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
         params: &DecodeParams,
         sink: &mut dyn RowSink<T>,
         tile_jobs: &[(usize, usize)],
-        recon_tile: &[Vec<bool>],
+        recon_tile: &[bool],
         first_row: usize,
         row_end: usize,
         col_end: usize,
@@ -2709,52 +2795,25 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
         let min_failed_key = AtomicUsize::new(usize::MAX);
 
         let mut panicked = false;
-        type MtBatch<T> = Vec<(
-            usize,
-            usize,
-            std::result::Result<FrameState<T>, (usize, Error)>,
-        )>;
-        let mut slots: Vec<Option<MtBatch<T>>> = (1..num_workers).map(|_| None).collect();
-        let main_out: MtBatch<T> = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(num_workers.saturating_sub(1));
-            for slot in slots.iter_mut() {
-                handles.push(s.spawn(|| {
-                    if let Ok(out) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let mut out = Vec::new();
-                        loop {
-                            let idx = next_job.fetch_add(1, Ordering::Relaxed);
-                            if idx >= num_jobs {
-                                break;
-                            }
-                            let (tr, tc) = tile_jobs[idx];
-                            let data = fd.tiles()[tr * ti.cols + tc];
-                            let res = Self::decode_tile_unit(
-                                f,
-                                dsp,
-                                data,
-                                tr,
-                                tc,
-                                recon_tile[tr][tc],
-                                deblock,
-                                deblock_uv,
-                                row_end,
-                                col_end,
-                                post_start,
-                                has_region,
-                                &min_failed_key,
-                            );
-                            if let Err((key, _)) = &res {
-                                min_failed_key.fetch_min(*key, Ordering::Relaxed);
-                            }
-                            out.push((tr, tc, res));
-                        }
-                        out
-                    })) {
-                        *slot = Some(out);
-                    }
-                }));
-            }
-            let mut main_out = Vec::new();
+        type MtBatch<T> = Result<
+            Vec<(
+                usize,
+                usize,
+                std::result::Result<FrameState<T>, (usize, Error)>,
+            )>,
+        >;
+        let worker_slots = num_workers.saturating_sub(1);
+        let mut slots: Vec<Option<MtBatch<T>>> = create_vec_exact(worker_slots)?;
+        for _ in 0..worker_slots {
+            slots.try_push(None)?;
+        }
+        let tile_grid_len = ti.rows.checked_mul(ti.cols).ok_or(Error::OutOfMemory)?;
+        let mut tile_grid: Vec<Option<FrameState<T>>> = create_vec_exact(tile_grid_len)?;
+        for _ in 0..tile_grid_len {
+            tile_grid.try_push(None)?;
+        }
+        let run_batch = || -> MtBatch<T> {
+            let mut out = Vec::new();
             loop {
                 let idx = next_job.fetch_add(1, Ordering::Relaxed);
                 if idx >= num_jobs {
@@ -2768,7 +2827,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                     data,
                     tr,
                     tc,
-                    recon_tile[tr][tc],
+                    recon_tile[tr * ti.cols + tc],
                     deblock,
                     deblock_uv,
                     row_end,
@@ -2780,8 +2839,22 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 if let Err((key, _)) = &res {
                     min_failed_key.fetch_min(*key, Ordering::Relaxed);
                 }
-                main_out.push((tr, tc, res));
+                out.try_push((tr, tc, res))?;
             }
+            Ok(out)
+        };
+        let main_out: MtBatch<T> = std::thread::scope(|s| -> Result<MtBatch<T>> {
+            let mut handles = create_vec_exact(worker_slots)?;
+            for slot in slots.iter_mut() {
+                handles.try_push(s.spawn(|| {
+                    if let Ok(out) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(&run_batch))
+                    {
+                        *slot = Some(out);
+                    }
+                }))?;
+            }
+            let main_out = run_batch();
             while handles.iter().any(|h| !h.is_finished()) {
                 for _ in 0..64 {
                     std::hint::spin_loop();
@@ -2789,28 +2862,19 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
             drop(handles);
-            main_out
-        });
-        let mut worker_results = Vec::with_capacity(num_workers);
-        worker_results.push(main_out);
-        for slot in slots {
-            match slot {
-                Some(out) => worker_results.push(out),
-                None => panicked = true,
-            }
-        }
-        if panicked {
-            return Err(Error::Invalid("decoding thread panicked"));
-        }
-
-        let mut tile_grid: Vec<Vec<Option<FrameState<T>>>> = (0..ti.rows)
-            .map(|_| (0..ti.cols).map(|_| None).collect())
-            .collect();
+            Ok(main_out)
+        })?;
         let mut first_err: Option<(usize, Error)> = None;
-        for batch in worker_results {
-            for (tr, tc, res) in batch {
-                match res {
-                    Ok(tile_s) => tile_grid[tr][tc] = Some(tile_s),
+        for res in std::iter::once(main_out).chain(slots.into_iter().filter_map(|slot| {
+            if slot.is_none() {
+                panicked = true;
+            }
+            slot
+        })) {
+            let batch = res?;
+            for (tr, tc, r) in batch {
+                match r {
+                    Ok(tile_s) => tile_grid[tr * ti.cols + tc] = Some(tile_s),
                     Err((key, e)) => {
                         if first_err.as_ref().is_none_or(|(k, _)| key < *k) {
                             first_err = Some((key, e));
@@ -2818,6 +2882,9 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                     }
                 }
             }
+        }
+        if panicked {
+            return Err(Error::Invalid("decoding thread panicked"));
         }
         if let Some((_, e)) = first_err {
             return Err(e);
@@ -2830,7 +2897,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
             let sb_r0 = mi_r0 / sb4;
             let sb_r1 = mi_r1.div_ceil(sb4).min(row_end);
             for tc in 0..ti.cols {
-                let Some(ts) = &tile_grid[tr][tc] else {
+                let Some(ts) = &tile_grid[tr * ti.cols + tc] else {
                     continue;
                 };
                 let mi_c0 = ti.mi_col_starts[tc];
@@ -2872,7 +2939,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                         }
                     }
                 }
-                if recon_tile[tr][tc] && self.cdef {
+                if recon_tile[tr * ti.cols + tc] && self.cdef {
                     let cdef_r0 = sb_r0 * sb4 / 16;
                     let cdef_r1 = (sb_r1 * sb4).div_ceil(16);
                     let cdef_c0 = mi_c0 / 16;
@@ -2909,10 +2976,10 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
             let ti = &f.fh.tile_info;
             let sb_y = r * sb_px;
             for tc in 0..ti.cols {
-                if !recon_tile[tr][tc] {
+                if !recon_tile[tr * ti.cols + tc] {
                     continue;
                 }
-                let Some(ts) = &tile_grid[tr][tc] else {
+                let Some(ts) = &tile_grid[tr * ti.cols + tc] else {
                     continue;
                 };
                 let mi_c0 = ti.mi_col_starts[tc];
@@ -2989,7 +3056,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                     self.col_range,
                     &self.dsp,
                     &mut self.lf_grid,
-                );
+                )?;
             }
             if r >= self.post_start {
                 self.post_row(r, r + 1 == row_end, sink)?;
@@ -3051,7 +3118,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
             let y0 = (sb_r0 * sb_px) >> sy;
             let stride = if recon { ((mi_cols_tile_al * 4) >> sx).next_multiple_of(64) } else { 0 };
             let rows = if recon { (win_rows_luma >> sy) + 16 } else { 0 };
-            planes[p] = PlaneWin::new_tile(stride, rows, x0, y0);
+            planes[p] = PlaneWin::new_tile(stride, rows, x0, y0).map_err(|e| (start_key, e))?;
         }
 
         let above_w = mi_cols_tile_al + 32;
@@ -3060,9 +3127,14 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
         let cdef_col0 = mi_c0 / 16;
         let cdef_rows = (sb_r1.saturating_sub(sb_r0) * sb4) / 16 + 2;
         let cdef_stride = mi_cols_tile_al / 16 + 2;
+        let cdef_idx_len = cdef_rows
+            .checked_mul(cdef_stride)
+            .ok_or((start_key, Error::OutOfMemory))?;
 
         let mut above = AboveCtx::default();
-        above.reset(mi_c0, above_w, np, fh.allow_screen_content_tools);
+        above
+            .reset(mi_c0, above_w, np, fh.allow_screen_content_tools)
+            .map_err(|e| (start_key, e))?;
         let mut tile_s = FrameState {
             planes,
             // No deblocking runs while decoding the tile, so `planes[p]` holds
@@ -3079,17 +3151,18 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 deblock_uv && recon,
                 deblock && fh.delta_lf_present && recon,
                 intrabc,
-            ),
+            )
+            .map_err(|e| (start_key, e))?,
             above,
             left: LeftCtx::new(),
-            cdef_idx: vec![-1; cdef_rows * cdef_stride],
+            cdef_idx: try_vec_exact!(-1; cdef_idx_len).map_err(|e| (start_key, Error::from(e)))?,
             cdef_stride,
             cdef_row0,
             cdef_col0,
             lr: [
-                LrPlane::new(fh, 0, f.ss_x, f.ss_y),
-                LrPlane::new(fh, 1, f.ss_x, f.ss_y),
-                LrPlane::new(fh, 2, f.ss_x, f.ss_y),
+                LrPlane::new(fh, 0, f.ss_x, f.ss_y).map_err(|e| (start_key, e))?,
+                LrPlane::new(fh, 1, f.ss_x, f.ss_y).map_err(|e| (start_key, e))?,
+                LrPlane::new(fh, 2, f.ss_x, f.ss_y).map_err(|e| (start_key, e))?,
             ],
             cfl_ac: [0; crate::decoder::av1::dsp::ipred::MAX_CFL_AC],
             edges: crate::decoder::av1::dsp::ipred::IntraEdges::default(),
@@ -3172,7 +3245,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 self.col_range,
                 &self.dsp,
                 self.lf_grid,
-            );
+            )?;
         }
         Ok(())
     }
@@ -3242,15 +3315,15 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                         let y = (b + i - 2).min(self.mi_h[p] - 1);
                         let src = self.s.planes[p].row(y);
                         if self.superres {
-                            dst.resize(self.up[p].stride, T::default());
+                            dst.try_resize(self.up[p].stride, T::default())?;
                             self.upscalers[p].upscale_row(dst, src, f.bd);
                         } else {
-                            dst.resize(w, T::default());
+                            dst.try_resize(w, T::default())?;
                             dst.copy_from_slice(&src[..w]);
                         }
                     }
                 }
-                self.lr_bounds.push_back(bnd);
+                self.lr_bounds.try_push_back(bnd)?;
                 self.next_bound += 1;
             }
         }
@@ -3300,7 +3373,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 lum1 / 4,
                 self.col_range,
                 &self.dsp,
-            );
+            )?;
             self.cdef_cur ^= 1;
         }
         if self.superres {
@@ -3336,7 +3409,9 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                 self.next_stripe += 1;
                 while let Some(b) = self.lr_bounds.front() {
                     if b.k < self.next_stripe {
-                        self.lr_free.push(self.lr_bounds.pop_front().unwrap());
+                        if let Some(bnd) = self.lr_bounds.pop_front() {
+                            let _ = self.lr_free.try_push(bnd);
+                        }
                     } else {
                         break;
                     }
@@ -3389,7 +3464,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                         f.sub(p).1,
                         f.bd,
                         &self.dsp,
-                    );
+                    )?;
                 } else {
                     let y_first = g.start_y.max(0) as usize;
                     let stride = self.lr_out_planes[p].stride;
@@ -3407,7 +3482,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                         f.bd,
                         (0, usize::MAX),
                         &self.dsp,
-                    );
+                    )?;
                 }
             }
             // Intra block copy reads unfiltered samples of the whole frame.
@@ -3461,7 +3536,7 @@ impl<'a, T: Pixel> Pipeline<'a, T> {
                         / self.mi_w[p].max(1),
                 ),
                 &self.dsp,
-            );
+            )?;
         }
         let mut bands = [
             PlaneRows {
@@ -3564,7 +3639,7 @@ fn band_mi_rows(f: &FrameCtx, r: usize) -> (usize, usize) {
 /// Sets up `dst` for the mode info rows of superblock row `r`
 /// ([`band_mi_rows`], whole frame width) with the same per-block arrays
 /// as `like`.
-fn reset_band_mi(dst: &mut MiWin, like: &MiWin, f: &FrameCtx, r: usize) {
+fn reset_band_mi(dst: &mut MiWin, like: &MiWin, f: &FrameCtx, r: usize) -> Result<()> {
     let (m0, m1) = band_mi_rows(f, r);
     dst.reset(
         f.sb_cols * f.sb4 + 32,
@@ -3577,7 +3652,7 @@ fn reset_band_mi(dst: &mut MiWin, like: &MiWin, f: &FrameCtx, r: usize) {
         !like.lf_tx[1].is_empty(),
         !like.delta_lf.is_empty(),
         false,
-    );
+    )
 }
 
 /// Copies mode info rows `m0..m1`, columns `c0..c1` (luma 4x4 units, even)
@@ -3626,7 +3701,7 @@ fn fill_band_meta<T: Pixel>(
     last: bool,
     cdef_idx: &[i8],
     lr: &[LrPlane; 3],
-) {
+) -> Result<()> {
     let (lum0, lum1) = band_rows(r, last, f.sb_px);
     let (k0, k1) = band_stripes(lum0, lum1, bp.frame_h);
     for p in (0..f.num_planes).filter(|&p| bp.lr_on[p]) {
@@ -3634,7 +3709,7 @@ fn fill_band_meta<T: Pixel>(
         let lp = &lr[p];
         let dl = &mut bb.lr[p];
         (dl.unit_size, dl.unit_rows, dl.unit_cols) = (lp.unit_size, lp.unit_rows, lp.unit_cols);
-        dl.units.resize(lp.units.len(), Default::default());
+        dl.units.try_resize(lp.units.len(), Default::default())?;
         let mut prev_ur = usize::MAX;
         for k in k0..=k1 {
             // The unit row `lr_stripe` uses for stripe k.
@@ -3642,7 +3717,7 @@ fn fill_band_meta<T: Pixel>(
             if ur != prev_ur {
                 prev_ur = ur;
                 let row = ur * lp.unit_cols..(ur + 1) * lp.unit_cols;
-                dl.units[row.clone()].copy_from_slice(&lp.units[row]);
+                dl.units[row.start..row.end].copy_from_slice(&lp.units[row]);
             }
         }
     }
@@ -3652,9 +3727,11 @@ fn fill_band_meta<T: Pixel>(
         let (cr0, cr1) = (mi_row0 >> 4, ((mi_row1 - 1) >> 4) + 1);
         let cs = bp.cdef_stride;
         bb.cdef_idx.clear();
-        bb.cdef_idx.extend_from_slice(&cdef_idx[cr0 * cs..cr1 * cs]);
+        bb.cdef_idx
+            .try_extend_from_slice(&cdef_idx[cr0 * cs..cr1 * cs])?;
         bb.cdef_r0 = cr0;
     }
+    Ok(())
 }
 
 /// A decoded superblock row of [`Pipeline::run_bands`] waiting for the
@@ -3746,7 +3823,9 @@ struct BandQueue<T: Pixel> {
     /// Whether bands have filter work (`cdef` or `lr`) that can run in
     /// parallel across workers before acquiring `out_planes`.
     parallel_bands: bool,
-    /// A task panicked: the workers stop (see [`AbortOnPanic`]).
+    /// First worker/allocation error that aborted the pipeline.
+    err: Option<Error>,
+    /// A task panicked or failed: the workers stop (see [`AbortOnPanic`]).
     aborted: bool,
 }
 
@@ -3795,8 +3874,8 @@ impl<T: Pixel> BandPipeline<T> {
         lf_grid: Vec<u8>,
         free_bounds: Vec<LrBoundary<T>>,
         band_backlog: usize,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
             q: Mutex::new(BandQueue {
                 rows: VecDeque::new(),
                 finishing: false,
@@ -3810,6 +3889,7 @@ impl<T: Pixel> BandPipeline<T> {
                 stop_at: usize::MAX,
                 band_backlog,
                 parallel_bands: true,
+                err: None,
                 aborted: false,
             }),
             cv: std::sync::Condvar::new(),
@@ -3826,8 +3906,8 @@ impl<T: Pixel> BandPipeline<T> {
                 writing: false,
                 pending: Vec::new(),
             }),
-            returned_scratches: Mutex::new(Vec::with_capacity(8)),
-        }
+            returned_scratches: Mutex::new(create_vec_exact(8)?),
+        })
     }
 
     fn set_parallel_bands(&self, parallel_bands: bool) {
@@ -3843,8 +3923,24 @@ impl<T: Pixel> BandPipeline<T> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.len() < 16 {
-            guard.push(sc);
+            let _ = guard.try_push(sc);
         }
+    }
+
+    fn recycle_band_bufs(&self, bufs: Box<BandBufs<T>>) {
+        let mut q = self
+            .q
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = q.free.try_push(bufs);
+    }
+
+    fn take_error(&self) -> Option<Error> {
+        self.q
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .err
+            .take()
     }
 
     fn reclaim_into(
@@ -3859,29 +3955,33 @@ impl<T: Pixel> BandPipeline<T> {
             .q
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let drained_rows: Vec<_> = q.rows.drain(..).collect();
-        for r in drained_rows {
-            q.free.push(r.bufs);
+        let mut drained_rows = std::mem::take(&mut q.rows);
+        for r in drained_rows.drain(..) {
+            let _ = q.free.try_push(r.bufs);
         }
-        let drained_bands: Vec<_> = q.bands.drain(..).collect();
-        let drained_out: Vec<_> = self
-            .out_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending
-            .drain(..)
-            .collect();
-        for b in drained_bands.into_iter().chain(drained_out) {
+        let mut drained_bands = std::mem::take(&mut q.bands);
+        let mut drained_out = {
+            std::mem::take(
+                &mut self
+                    .out_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pending,
+            )
+        };
+        for b in drained_bands.drain(..).chain(drained_out.drain(..)) {
             for arc in b.bounds {
                 if let Ok(bnd) = std::sync::Arc::try_unwrap(arc) {
-                    q.free_bounds.push(bnd);
+                    let _ = q.free_bounds.try_push(bnd);
                 }
             }
             match b.bufs {
-                BandBuf::Owned(bufs) => q.free.push(bufs),
+                BandBuf::Owned(bufs) => {
+                    let _ = q.free.try_push(bufs);
+                }
                 BandBuf::Shared(arc) => {
                     if let Ok(bufs) = std::sync::Arc::try_unwrap(arc) {
-                        q.free.push(bufs);
+                        let _ = q.free.try_push(bufs);
                     }
                 }
             }
@@ -3891,13 +3991,15 @@ impl<T: Pixel> BandPipeline<T> {
             .fin
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let drained_bounds: Vec<_> = fin.bounds.drain(..).collect();
-        for arc in drained_bounds {
+        let mut drained_bounds = std::mem::take(&mut fin.bounds);
+        for arc in drained_bounds.drain(..) {
             if let Ok(bnd) = std::sync::Arc::try_unwrap(arc) {
-                fin.free_bounds.push(bnd);
+                let _ = fin.free_bounds.try_push(bnd);
             }
         }
-        fin.free_bounds.append(&mut q.free_bounds);
+        for bnd in q.free_bounds.drain(..) {
+            let _ = fin.free_bounds.try_push(bnd);
+        }
         *lr_free_out = std::mem::take(&mut fin.free_bounds);
         *carry_out = std::mem::take(&mut fin.carry);
         *lf_grid_out = std::mem::take(&mut fin.lf_grid);
@@ -3910,7 +4012,7 @@ impl<T: Pixel> BandPipeline<T> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for sc in scs.drain(..) {
                 if scratches_out.len() < 16 {
-                    scratches_out.push(sc);
+                    let _ = scratches_out.try_push(sc);
                 }
             }
         }
@@ -3926,23 +4028,27 @@ impl<T: Pixel> BandPipeline<T> {
     /// start + step, ..` below `end` one at a time in this order, lanes run
     /// in parallel (earliest unit first); the pipeline closes once all of
     /// them ran. Bands queued beyond `band_backlog` go first.
-    fn set_units(&self, lanes: Vec<(usize, usize)>, step: usize, band_backlog: usize) {
+    fn set_units(&self, lanes: &[(usize, usize)], step: usize, band_backlog: usize) -> Result<()> {
+        let count = lanes.iter().filter(|&&(start, end)| start < end).count();
+        let mut unit_lanes = create_vec_exact(count)?;
+        for &(next, end) in lanes {
+            if next < end {
+                unit_lanes.try_push(UnitLane {
+                    next,
+                    end,
+                    step,
+                    busy: false,
+                })?;
+            }
+        }
         let mut q = self
             .q
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        q.lanes = lanes
-            .into_iter()
-            .filter(|&(start, end)| start < end)
-            .map(|(next, end)| UnitLane {
-                next,
-                end,
-                step,
-                busy: false,
-            })
-            .collect();
+        q.lanes = unit_lanes;
         q.band_backlog = band_backlog;
         q.closed = q.lanes.is_empty();
+        Ok(())
     }
 
     /// Buffers for the next row (recycled if possible), without blocking on
@@ -3981,20 +4087,28 @@ impl<T: Pixel> BandPipeline<T> {
     }
 
     /// Queues a decoded row; returns the number of queued/running rows and bands.
-    fn push_row(&self, job: RowJob<T>) -> usize {
+    fn push_row(&self, job: RowJob<T>) -> Result<usize> {
         let mut q = self
             .q
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        q.rows.push_back(job);
+        if q.rows.try_push_back(job).is_err() {
+            if q.err.is_none() {
+                q.err = Some(Error::OutOfMemory);
+            }
+            q.aborted = true;
+            drop(q);
+            self.cv.notify_all();
+            return Err(Error::OutOfMemory);
+        }
         let n = q.rows.len() + q.bands.len() + q.bands_running;
         drop(q);
         self.cv.notify_one();
-        n
+        Ok(n)
     }
 
     /// Queues a band directly for CDEF / output processing.
-    fn push_band(&self, job: BandJob<T>) {
+    fn push_band(&self, job: BandJob<T>) -> Result<()> {
         let mut q = self
             .q
             .lock()
@@ -4004,9 +4118,18 @@ impl<T: Pixel> BandPipeline<T> {
             .iter()
             .position(|b| b.lum0 > job.lum0)
             .unwrap_or(q.bands.len());
-        q.bands.insert(pos, job);
+        if q.bands.try_insert(pos, job).is_err() {
+            if q.err.is_none() {
+                q.err = Some(Error::OutOfMemory);
+            }
+            q.aborted = true;
+            drop(q);
+            self.cv.notify_all();
+            return Err(Error::OutOfMemory);
+        }
         drop(q);
         self.cv.notify_one();
+        Ok(())
     }
 
     fn recycle_band(&self, job: BandJob<T>) {
@@ -4017,20 +4140,22 @@ impl<T: Pixel> BandPipeline<T> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for arc in bounds {
             if let Ok(bnd) = std::sync::Arc::try_unwrap(arc) {
-                q.free_bounds.push(bnd);
+                let _ = q.free_bounds.try_push(bnd);
             }
         }
         match bufs {
-            BandBuf::Owned(bufs) => q.free.push(bufs),
+            BandBuf::Owned(bufs) => {
+                let _ = q.free.try_push(bufs);
+            }
             BandBuf::Shared(arc) => {
                 if let Ok(bufs) = std::sync::Arc::try_unwrap(arc) {
-                    q.free.push(bufs);
+                    let _ = q.free.try_push(bufs);
                 }
             }
         }
     }
 
-    fn append_band_planes(&self, f: &FrameCtx, bp: &BandParams, job: &BandJob<T>) {
+    fn append_band_planes(&self, f: &FrameCtx, bp: &BandParams, job: &BandJob<T>) -> Result<()> {
         let np = f.num_planes;
         let (lum0, lum1) = (job.lum0, job.lum1);
         let b: &BandBufs<T> = match &job.bufs {
@@ -4047,49 +4172,41 @@ impl<T: Pixel> BandPipeline<T> {
             let w = bp.out_w[p];
             let oy0 = lum0 >> sy;
             let y1 = (lum1 >> sy).min(bp.mi_h[p]).min(bp.out_h[p]);
-            let out_buf = out_guard[p].buf_mut();
-            let total = bp.out_h[p] * stride;
-            if out_buf.capacity() < total {
-                out_buf.reserve_exact(total - out_buf.len());
-            }
-            if y1 > oy0 {
-                let start = oy0 * stride;
-                if stride == w && out_buf.len() == start {
-                    for y in oy0..y1 {
-                        out_buf.extend_from_slice(&b.planes[p].row(y)[..w]);
-                    }
-                } else {
-                    let end = (y1 - 1) * stride + w;
-                    if out_buf.len() < end {
-                        out_buf.resize(end, T::default());
-                    }
-                    for y in oy0..y1 {
-                        let d = y * stride;
-                        out_buf[d..d + w].copy_from_slice(&b.planes[p].row(y)[..w]);
-                    }
-                }
-            }
+            let total = bp.out_h[p].checked_mul(stride).ok_or(Error::OutOfMemory)?;
+            let n_rows = y1.saturating_sub(oy0);
+            copy_rows_to_out(out_guard[p].buf_mut(), oy0, n_rows, stride, w, total, |i| {
+                b.planes[p].row(oy0 + i)
+            })?;
         }
+        Ok(())
     }
 
     /// Writes a non-LR band into `out_planes` strictly in `lum0` order so
-    /// `out_buf.extend_from_slice` never triggers an out-of-order `resize`
+    /// `out_buf.try_extend_from_slice` never triggers an out-of-order `resize`
     /// zero-fill under the lock.
-    fn write_band(&self, f: &FrameCtx, bp: &BandParams, job: BandJob<T>) {
+    fn write_band(&self, f: &FrameCtx, bp: &BandParams, job: BandJob<T>) -> Result<()> {
         let mut st = self
             .out_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if job.lum0 != st.next_lum0 || st.writing {
-            st.pending.push(job);
-            return;
+            st.pending.try_push(job)?;
+            return Ok(());
         }
         st.writing = true;
         drop(st);
         let mut cur = job;
         loop {
             let next_lum = cur.lum1;
-            self.append_band_planes(f, bp, &cur);
+            if let Err(e) = self.append_band_planes(f, bp, &cur) {
+                self.recycle_band(cur);
+                let mut st = self
+                    .out_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.writing = false;
+                return Err(e);
+            }
             self.recycle_band(cur);
             let mut st = self
                 .out_state
@@ -4104,6 +4221,7 @@ impl<T: Pixel> BandPipeline<T> {
                 break;
             }
         }
+        Ok(())
     }
 
     fn queued_tasks(&self) -> usize {
@@ -4295,41 +4413,83 @@ impl<T: Pixel> BandPipeline<T> {
                     .fin
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut new_bands = Vec::with_capacity(3);
-                w.finish_row(bp, &mut fin, row, &mut new_bands);
+                let mut finish_err: Option<Error> = None;
+                let mut new_bands = match create_vec_exact(3) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        finish_err = Some(Error::from(e));
+                        Vec::new()
+                    }
+                };
+                if finish_err.is_none() {
+                    if let Err(e) = w.finish_row(bp, &mut fin, row, &mut new_bands) {
+                        finish_err = Some(e);
+                    }
+                }
                 let mut q = self
                     .q
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if !q.free_bounds.is_empty() {
-                    fin.free_bounds.append(&mut q.free_bounds);
+                    for bnd in q.free_bounds.drain(..) {
+                        let _ = fin.free_bounds.try_push(bnd);
+                    }
                 }
                 drop(fin);
-                q.bands.extend(new_bands);
+                if let Some(e) = finish_err {
+                    if q.err.is_none() {
+                        q.err = Some(e);
+                    }
+                    q.aborted = true;
+                } else {
+                    for b in new_bands {
+                        if q.bands.try_push_back(b).is_err() {
+                            if q.err.is_none() {
+                                q.err = Some(Error::OutOfMemory);
+                            }
+                            q.aborted = true;
+                            break;
+                        }
+                    }
+                }
                 q.finishing = false;
                 drop(q);
                 self.cv.notify_all();
             }
             BandTask::Band(b) => {
-                let recycled = w.process(bp, b, self);
+                let res = w.process(bp, b, self);
                 let mut q = self
                     .q
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 q.bands_running -= 1;
-                if let Some(BandJob { bufs, bounds, .. }) = recycled {
-                    for arc in bounds {
-                        if let Ok(bnd) = std::sync::Arc::try_unwrap(arc) {
-                            q.free_bounds.push(bnd);
-                        }
-                    }
-                    match bufs {
-                        BandBuf::Owned(bufs) => q.free.push(bufs),
-                        BandBuf::Shared(arc) => {
-                            if let Ok(bufs) = std::sync::Arc::try_unwrap(arc) {
-                                q.free.push(bufs);
+                match res {
+                    Ok(Some(BandJob { bufs, bounds, .. })) => {
+                        for arc in bounds {
+                            if let Ok(bnd) = std::sync::Arc::try_unwrap(arc) {
+                                let _ = q.free_bounds.try_push(bnd);
                             }
                         }
+                        match bufs {
+                            BandBuf::Owned(bufs) => {
+                                let _ = q.free.try_push(bufs);
+                            }
+                            BandBuf::Shared(arc) => {
+                                if let Ok(bufs) = std::sync::Arc::try_unwrap(arc) {
+                                    let _ = q.free.try_push(bufs);
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        if q.err.is_none() {
+                            q.err = Some(e);
+                        }
+                        q.aborted = true;
+                        drop(q);
+                        self.cv.notify_all();
+                        return;
                     }
                 }
                 let notify = !q.parallel_bands && q.bands_running == 0 && !q.bands.is_empty();
@@ -4391,6 +4551,54 @@ impl<T: Pixel> BandPipeline<T> {
             self.run(w, bp, t, units);
         }
     }
+}
+
+fn collect_bounds<T: Pixel>(
+    bounds: &VecDeque<std::sync::Arc<LrBoundary<T>>>,
+    k0: usize,
+    k1: usize,
+) -> Result<Vec<std::sync::Arc<LrBoundary<T>>>> {
+    let mut out = Vec::new();
+    for b in bounds {
+        if b.k >= k0 && b.k <= k1 {
+            #[allow(clippy::disallowed_methods)] // Reference-counted boundary handle clone.
+            out.try_push(std::sync::Arc::clone(b))?;
+        }
+    }
+    Ok(out)
+}
+
+fn copy_rows_to_out<'s, T: Pixel>(
+    out_buf: &mut Vec<T>,
+    oy0: usize,
+    n_rows: usize,
+    stride: usize,
+    w: usize,
+    total: usize,
+    mut src_row: impl FnMut(usize) -> &'s [T],
+) -> Result<()> {
+    if out_buf.capacity() < total {
+        out_buf.try_reserve_vec_exact(total - out_buf.len())?;
+    }
+    if n_rows == 0 {
+        return Ok(());
+    }
+    let start = oy0 * stride;
+    if stride == w && out_buf.len() == start {
+        for i in 0..n_rows {
+            out_buf.try_extend_from_slice(&src_row(i)[..w])?;
+        }
+    } else {
+        let end = (oy0 + n_rows - 1) * stride + w;
+        if out_buf.len() < end {
+            out_buf.try_resize(end, T::default())?;
+        }
+        for i in 0..n_rows {
+            let d = (oy0 + i) * stride;
+            out_buf[d..d + w].copy_from_slice(&src_row(i)[..w]);
+        }
+    }
+    Ok(())
 }
 
 /// Owned buffers of one post-filter band (see [`Pipeline::run_bands`]),
@@ -4490,7 +4698,7 @@ impl<'a, T: Pixel> BandWorker<'a, T> {
         fs: &mut FinishState<T>,
         job: RowJob<T>,
         out_bands: &mut Vec<BandJob<T>>,
-    ) {
+    ) -> Result<()> {
         let f = &self.f;
         let np = f.num_planes;
         let (sb_px, sb4) = (f.sb_px, f.sb4);
@@ -4523,7 +4731,7 @@ impl<'a, T: Pixel> BandWorker<'a, T> {
                 &self.dsp,
                 &mut fs.lf_grid,
                 passes,
-            );
+            )?;
         }
         for p in 0..np {
             let sy = f.sub(p).1;
@@ -4532,7 +4740,7 @@ impl<'a, T: Pixel> BandWorker<'a, T> {
             if !last {
                 let y0 = ((r + 1) * sb_px - BAND_TOP) >> sy;
                 let n = BAND_TOP >> sy;
-                fs.carry[p].reset(pl.stride, n, 0, y0);
+                fs.carry[p].reset(pl.stride, n, 0, y0)?;
                 for y in y0..y0 + n {
                     fs.carry[p].row_mut(y)[..w].copy_from_slice(&pl.row(y)[..w]);
                 }
@@ -4541,7 +4749,7 @@ impl<'a, T: Pixel> BandWorker<'a, T> {
             if bp.cdef && y0 >= 2 {
                 for (i, a) in b.above[p].iter_mut().enumerate() {
                     a.clear();
-                    a.extend_from_slice(&pl.row(y0 - 2 + i)[..w]);
+                    a.try_extend_from_slice(&pl.row(y0 - 2 + i)[..w])?;
                 }
             }
         }
@@ -4564,10 +4772,10 @@ impl<'a, T: Pixel> BandWorker<'a, T> {
                     for (i, dst) in bnd.rows[p].iter_mut().enumerate() {
                         let y = (y + i - 2).min(bp.mi_h[p] - 1);
                         dst.clear();
-                        dst.extend_from_slice(&b.planes[p].row(y)[..w]);
+                        dst.try_extend_from_slice(&b.planes[p].row(y)[..w])?;
                     }
                 }
-                fs.bounds.push_back(std::sync::Arc::new(bnd));
+                fs.bounds.try_push_back(std::sync::Arc::new(bnd))?;
                 fs.next_bound += 1;
             }
         }
@@ -4576,40 +4784,33 @@ impl<'a, T: Pixel> BandWorker<'a, T> {
             for k in k0..=k1 {
                 let sub_lum0 = if k == k0 { lum0 } else { 64 * k - 8 };
                 let sub_lum1 = if k == k1 { lum1 } else { 64 * (k + 1) - 8 };
-                let bounds = fs
-                    .bounds
-                    .iter()
-                    .filter(|b| b.k >= k && b.k <= k + 1)
-                    .cloned()
-                    .collect();
-                out_bands.push(BandJob {
+                let bounds = collect_bounds(&fs.bounds, k, k + 1)?;
+                out_bands.try_push(BandJob {
                     lum0: sub_lum0,
                     lum1: sub_lum1,
+                    // Reference-counted band buffer handle clone.
+                    #[allow(clippy::disallowed_methods)]
                     bufs: BandBuf::Shared(shared.clone()),
                     bounds,
-                });
+                })?;
             }
         } else {
-            let bounds = fs
-                .bounds
-                .iter()
-                .filter(|b| b.k >= k0 && b.k <= k1 + 1)
-                .cloned()
-                .collect();
-            out_bands.push(BandJob {
+            let bounds = collect_bounds(&fs.bounds, k0, k1 + 1)?;
+            out_bands.try_push(BandJob {
                 lum0,
                 lum1,
                 bufs: BandBuf::Owned(bufs),
                 bounds,
-            });
+            })?;
         }
         while fs.bounds.front().is_some_and(|b| b.k <= k1) {
             if let Some(arc) = fs.bounds.pop_front() {
                 if let Ok(bnd) = std::sync::Arc::try_unwrap(arc) {
-                    fs.free_bounds.push(bnd);
+                    let _ = fs.free_bounds.try_push(bnd);
                 }
             }
         }
+        Ok(())
     }
 
     fn process(
@@ -4617,7 +4818,7 @@ impl<'a, T: Pixel> BandWorker<'a, T> {
         bp: &BandParams,
         mut job: BandJob<T>,
         pipe: &BandPipeline<T>,
-    ) -> Option<BandJob<T>> {
+    ) -> Result<Option<BandJob<T>>> {
         let f = &self.f;
         let np = f.num_planes;
         let (lum0, lum1) = (job.lum0, job.lum1);
@@ -4644,7 +4845,7 @@ impl<'a, T: Pixel> BandWorker<'a, T> {
                         &self.dsp,
                         &mut self.sc.lf_grid,
                         deblock::PASS_H_TOP,
-                    );
+                    )?;
                 }
                 if bp.cdef {
                     for p in 0..np {
@@ -4654,7 +4855,7 @@ impl<'a, T: Pixel> BandWorker<'a, T> {
                         if y0 >= 2 {
                             for (i, a) in b.above[p].iter_mut().enumerate() {
                                 a.clear();
-                                a.extend_from_slice(&b.planes[p].row(y0 - 2 + i)[..w]);
+                                a.try_extend_from_slice(&b.planes[p].row(y0 - 2 + i)[..w])?;
                             }
                         }
                     }
@@ -4681,11 +4882,11 @@ impl<'a, T: Pixel> BandWorker<'a, T> {
                 lum1 / 4,
                 (0, f.sb_cols * f.sb4),
                 &self.dsp,
-            );
+            )?;
         }
         if !bp.lr {
-            pipe.write_band(&self.f, bp, job);
-            return None;
+            pipe.write_band(&self.f, bp, job)?;
+            return Ok(None);
         }
         let b: &BandBufs<T> = match &job.bufs {
             BandBuf::Owned(b) => b,
@@ -4711,9 +4912,9 @@ impl<'a, T: Pixel> BandWorker<'a, T> {
             if cap_rows == 0 {
                 continue;
             }
-            let need = cap_rows * w;
+            let need = cap_rows.checked_mul(w).ok_or(Error::OutOfMemory)?;
             if self.sc.lr_band_out[p].len() < need {
-                self.sc.lr_band_out[p].resize(need, T::default());
+                self.sc.lr_band_out[p].try_resize(need, T::default())?;
             }
             let mut max_y = oy0;
             while 64 * k < lim {
@@ -4744,7 +4945,7 @@ impl<'a, T: Pixel> BandWorker<'a, T> {
                         f.bd,
                         (0, usize::MAX),
                         &self.dsp,
-                    );
+                    )?;
                 }
                 k += 1;
             }
@@ -4759,52 +4960,23 @@ impl<'a, T: Pixel> BandWorker<'a, T> {
             let stride = out_guard[p].stride;
             let w = bp.out_w[p];
             let oy0 = lum0 >> sy;
+            let total = bp.out_h[p].checked_mul(stride).ok_or(Error::OutOfMemory)?;
             let out_buf = out_guard[p].buf_mut();
-            let total = bp.out_h[p] * stride;
-            if out_buf.capacity() < total {
-                out_buf.reserve_exact(total - out_buf.len());
-            }
             if !bp.lr_on[p] {
                 let y1 = ranges[p].1.min(bp.out_h[p]);
-                if y1 > oy0 {
-                    let start = oy0 * stride;
-                    if stride == w && out_buf.len() == start {
-                        for y in oy0..y1 {
-                            out_buf.extend_from_slice(&b.planes[p].row(y)[..w]);
-                        }
-                    } else {
-                        let end = (y1 - 1) * stride + w;
-                        if out_buf.len() < end {
-                            out_buf.resize(end, T::default());
-                        }
-                        for y in oy0..y1 {
-                            let d = y * stride;
-                            out_buf[d..d + w].copy_from_slice(&b.planes[p].row(y)[..w]);
-                        }
-                    }
-                }
+                let n_rows = y1.saturating_sub(oy0);
+                copy_rows_to_out(out_buf, oy0, n_rows, stride, w, total, |i| {
+                    b.planes[p].row(oy0 + i)
+                })?;
             } else {
                 let n_rows = lr_rows[p];
-                if n_rows > 0 {
-                    let src = &self.sc.lr_band_out[p];
-                    let start = oy0 * stride;
-                    if stride == w && out_buf.len() == start {
-                        out_buf.extend_from_slice(&src[..n_rows * w]);
-                    } else {
-                        let end = (oy0 + n_rows - 1) * stride + w;
-                        if out_buf.len() < end {
-                            out_buf.resize(end, T::default());
-                        }
-                        for r in 0..n_rows {
-                            let d = (oy0 + r) * stride;
-                            let s = r * w;
-                            out_buf[d..d + w].copy_from_slice(&src[s..s + w]);
-                        }
-                    }
-                }
+                let src = &self.sc.lr_band_out[p];
+                copy_rows_to_out(out_buf, oy0, n_rows, stride, w, total, |r| {
+                    &src[r * w..(r + 1) * w]
+                })?;
             }
         }
-        Some(job)
+        Ok(Some(job))
     }
 }
 
@@ -4877,8 +5049,9 @@ impl<'d, T: Pixel> TileCtx<'d, T> {
                     sb_px >> sy,
                     (mi_c0 * 4) >> sx,
                     (sb_r0 * sb_px) >> sy,
-                );
-                s.above_line[p].resize(stride + 64, T::default());
+                )?;
+                let line_len = stride.checked_add(64).ok_or(Error::OutOfMemory)?;
+                s.above_line[p].try_resize(line_len, T::default())?;
             }
             let (lf_y, lf_uv, dlf) = mi_arrays;
             s.mi.reset(
@@ -4892,20 +5065,22 @@ impl<'d, T: Pixel> TileCtx<'d, T> {
                 lf_uv,
                 dlf,
                 false,
-            );
+            )?;
             s.above
-                .reset(mi_c0, tile_mi_al + 32, np, fh.allow_screen_content_tools);
+                .reset(mi_c0, tile_mi_al + 32, np, fh.allow_screen_content_tools)?;
             s.cdef_idx.clear();
             (s.cdef_stride, s.cdef_row0, s.cdef_col0) = (0, 0, 0);
             if cdef {
                 (s.cdef_stride, s.cdef_row0, s.cdef_col0) =
                     (tile_mi_al / 16 + 2, sb_r0 * sb4 / 16, mi_c0 / 16);
-                s.cdef_idx
-                    .resize(((sb_r1 - sb_r0) * sb4 / 16 + 2) * s.cdef_stride, -1);
+                let cdef_len = ((sb_r1 - sb_r0) * sb4 / 16 + 2)
+                    .checked_mul(s.cdef_stride)
+                    .ok_or(Error::OutOfMemory)?;
+                s.cdef_idx.try_resize(cdef_len, -1)?;
             }
             for (p, lp) in s.lr.iter_mut().enumerate() {
                 if fh.lr.uses_lr && p < np {
-                    lp.reset(fh, p, f.ss_x, f.ss_y);
+                    lp.reset(fh, p, f.ss_x, f.ss_y)?;
                 } else {
                     lp.units.clear();
                 }
@@ -4989,7 +5164,7 @@ fn save_row_carry<T: Pixel>(
     r: usize,
     bb: &BandBufs<T>,
     c: &mut RowCarry<T>,
-) {
+) -> Result<()> {
     let np = f.num_planes;
     let sb_px = f.sb_px;
     for p in 0..np {
@@ -4998,7 +5173,7 @@ fn save_row_carry<T: Pixel>(
         let pl = &bb.planes[p];
         let y0 = ((r + 1) * sb_px - BAND_TOP) >> sy;
         let n = BAND_TOP >> sy;
-        c.planes[p].reset(w, n, 0, y0);
+        c.planes[p].reset(w, n, 0, y0)?;
         for y in y0..y0 + n {
             c.planes[p].row_mut(y)[..w].copy_from_slice(&pl.row(y)[..w]);
         }
@@ -5017,9 +5192,10 @@ fn save_row_carry<T: Pixel>(
             !mi.lf_tx[1].is_empty(),
             !mi.delta_lf.is_empty(),
             false,
-        );
+        )?;
         copy_mi_rows(&mut c.mi, mi, c0, c0 + 2, 0, f.mi_cols, f.ss_x, f.ss_y);
     }
+    Ok(())
 }
 
 fn apply_row_carry<T: Pixel>(
@@ -5123,6 +5299,16 @@ struct TileJobs<'d, T: Pixel> {
 }
 
 impl<'d, T: Pixel> TileJobs<'d, T> {
+    fn record_err(&self, key: usize, e: Error) {
+        let mut err = self
+            .err
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if err.as_ref().is_none_or(|(k, _)| key < *k) {
+            *err = Some((key, e));
+        }
+    }
+
     fn finish_non_lr_row(
         &self,
         f: &FrameCtx,
@@ -5131,7 +5317,7 @@ impl<'d, T: Pixel> TileJobs<'d, T> {
         rows: usize,
         mut bb: Box<BandBufs<T>>,
         pipe: &BandPipeline<T>,
-    ) {
+    ) -> Result<()> {
         let last = rr + 1 == rows;
         let (lum0, lum1) = band_rows(rr, last, f.sb_px);
         if bp.cdef {
@@ -5139,7 +5325,7 @@ impl<'d, T: Pixel> TileJobs<'d, T> {
                 .meta
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            fill_band_meta(f, bp, &mut bb, rr, last, &m.cdef_idx, &m.lr);
+            fill_band_meta(f, bp, &mut bb, rr, last, &m.cdef_idx, &m.lr)?;
         }
         bb.lf_v_done = true;
         pipe.push_band(BandJob {
@@ -5147,7 +5333,7 @@ impl<'d, T: Pixel> TileJobs<'d, T> {
             lum1,
             bufs: BandBuf::Owned(bb),
             bounds: Vec::new(),
-        });
+        })
     }
 
     /// Row `r` has all its tiles: without LR, immediately hands off its
@@ -5161,7 +5347,7 @@ impl<'d, T: Pixel> TileJobs<'d, T> {
         r: usize,
         mut bufs: Box<BandBufs<T>>,
         pipe: &BandPipeline<T>,
-    ) {
+    ) -> Result<()> {
         if !bp.lr {
             let (rows, ready_self, ready_next) = {
                 let mut o = self
@@ -5173,7 +5359,7 @@ impl<'d, T: Pixel> TileJobs<'d, T> {
                     if r > 0 {
                         if let Some(c) = o.carries[r - 1].take() {
                             apply_row_carry(f, bp, r, &c, &mut bufs);
-                            o.free_carries.push(c);
+                            let _ = o.free_carries.try_push(c);
                         }
                     }
                     true
@@ -5181,8 +5367,8 @@ impl<'d, T: Pixel> TileJobs<'d, T> {
                     false
                 };
                 let ready_next = if r + 1 < rows {
-                    o.above_ready[r + 1] = true;
                     if let Some(mut next_bb) = o.ready[r + 1].take() {
+                        o.above_ready[r + 1] = true;
                         copy_row_carry_direct(f, bp, r + 1, &bufs, &mut next_bb);
                         Some((r + 1, next_bb))
                     } else {
@@ -5190,7 +5376,12 @@ impl<'d, T: Pixel> TileJobs<'d, T> {
                             planes: std::mem::take(&mut bufs.carry_planes),
                             mi: std::mem::take(&mut bufs.carry_mi),
                         });
-                        save_row_carry(f, bp, r, &bufs, &mut c);
+                        if let Err(e) = save_row_carry(f, bp, r, &bufs, &mut c) {
+                            drop(o);
+                            pipe.recycle_band_bufs(bufs);
+                            return Err(e);
+                        }
+                        o.above_ready[r + 1] = true;
                         o.carries[r] = Some(c);
                         None
                     }
@@ -5206,12 +5397,12 @@ impl<'d, T: Pixel> TileJobs<'d, T> {
                 (rows, ready_self, ready_next)
             };
             if let Some((rr, bb)) = ready_self {
-                self.finish_non_lr_row(f, bp, rr, rows, bb, pipe);
+                self.finish_non_lr_row(f, bp, rr, rows, bb, pipe)?;
             }
             if let Some((rr, bb)) = ready_next {
-                self.finish_non_lr_row(f, bp, rr, rows, bb, pipe);
+                self.finish_non_lr_row(f, bp, rr, rows, bb, pipe)?;
             }
-            return;
+            return Ok(());
         }
         let mut o = self
             .order
@@ -5253,7 +5444,7 @@ impl<'d, T: Pixel> TileJobs<'d, T> {
                         !mi.lf_tx[1].is_empty(),
                         !mi.delta_lf.is_empty(),
                         false,
-                    );
+                    )?;
                     copy_mi_rows(&mut o.carry, mi, c0, c0 + 2, 0, f.mi_cols, f.ss_x, f.ss_y);
                 }
             }
@@ -5262,15 +5453,16 @@ impl<'d, T: Pixel> TileJobs<'d, T> {
                     .meta
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                fill_band_meta(f, bp, &mut bb, rr, last, &m.cdef_idx, &m.lr);
+                fill_band_meta(f, bp, &mut bb, rr, last, &m.cdef_idx, &m.lr)?;
             }
             pipe.push_row(RowJob {
                 r: rr,
                 last,
                 bufs: bb,
-            });
+            })?;
             o.next += 1;
         }
+        Ok(())
     }
 }
 
@@ -5289,6 +5481,7 @@ impl<'d, T: Pixel> UnitRunner<T> for TileJobs<'d, T> {
         let (sb4, sb_px) = (f.sb4, f.sb_px);
         let (r, tc) = (u / ti.cols, u % ti.cols);
         let tr = self.tile_row[r];
+        let key = (r << 16) | (tr << 8) | tc;
         let (mi_c0, mi_c1) = (ti.mi_col_starts[tc], ti.mi_col_starts[tc + 1]);
         // The tile's previous row is done (see `BandPipeline::set_units`),
         // so the lock is free.
@@ -5297,14 +5490,7 @@ impl<'d, T: Pixel> UnitRunner<T> for TileJobs<'d, T> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let data = self.fd.tiles()[tr * ti.cols + tc];
         if let Err(e) = ctx.decode_row(f, &w.dsp, data, self.mi_arrays, bp.cdef, tr, tc, r) {
-            let key = (r << 16) | (tr << 8) | tc;
-            let mut err = self
-                .err
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if err.as_ref().is_none_or(|(k, _)| key < *k) {
-                *err = Some((key, e));
-            }
+            self.record_err(key, e);
             return (false, false);
         }
         let s = &ctx.s;
@@ -5350,18 +5536,28 @@ impl<'d, T: Pixel> UnitRunner<T> for TileJobs<'d, T> {
             let mut slot = self.slots[r]
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let bb = slot.bufs.get_or_insert_with(|| {
-                let mut bb = pipe.take_bufs();
-                for p in 0..np {
-                    let sy = f.sub(p).1;
-                    let y0 = if r == 0 { 0 } else { (r * sb_px - BAND_TOP) >> sy };
-                    bb.planes[p].reset(bp.out_stride[p], (sb_px + BAND_TOP) >> sy, 0, y0);
-                }
-                if bp.deblock || bp.cdef {
-                    reset_band_mi(&mut bb.mi, &s.mi, f, r);
-                }
+            let bb = if let Some(bb) = slot.bufs.as_mut() {
                 bb
-            });
+            } else {
+                let mut bb = pipe.take_bufs();
+                let init_res = (|| -> Result<()> {
+                    for p in 0..np {
+                        let sy = f.sub(p).1;
+                        let y0 = if r == 0 { 0 } else { (r * sb_px - BAND_TOP) >> sy };
+                        bb.planes[p].reset(bp.out_stride[p], (sb_px + BAND_TOP) >> sy, 0, y0)?;
+                    }
+                    if bp.deblock || bp.cdef {
+                        reset_band_mi(&mut bb.mi, &s.mi, f, r)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = init_res {
+                    pipe.recycle_band_bufs(bb);
+                    self.record_err(key, e);
+                    return (false, false);
+                }
+                slot.bufs.insert(bb)
+            };
             for p in 0..np {
                 let (sx, sy) = f.sub(p);
                 let (x0, x1) = ((mi_c0 * 4) >> sx, (mi_c1 * 4) >> sx);
@@ -5401,7 +5597,7 @@ impl<'d, T: Pixel> UnitRunner<T> for TileJobs<'d, T> {
                 // `deblock::deblock_rows_passes`): filter them here, in
                 // parallel with the other rows, leaving only the top edges
                 // to the ordered `finish_row` chain.
-                deblock::deblock_rows_passes(
+                if let Err(e) = deblock::deblock_rows_passes(
                     f,
                     &bb.mi,
                     &mut bb.planes[..np],
@@ -5411,10 +5607,17 @@ impl<'d, T: Pixel> UnitRunner<T> for TileJobs<'d, T> {
                     &w.dsp,
                     &mut w.sc.lf_grid,
                     deblock::PASS_V | deblock::PASS_H_BODY,
-                );
+                ) {
+                    pipe.recycle_band_bufs(bb);
+                    self.record_err(key, e);
+                    return (false, true);
+                }
                 bb.lf_v_done = true;
             }
-            self.complete(f, bp, r, bb, pipe);
+            if let Err(e) = self.complete(f, bp, r, bb, pipe) {
+                self.record_err(key, e);
+                return (false, true);
+            }
             return (true, true);
         }
         (true, false)
@@ -5465,6 +5668,7 @@ impl<T: Pixel> TileWorker<T> {
         let (mi_r0, mi_r1) = (ti.mi_row_starts[tr], ti.mi_row_starts[tr + 1]);
         let (mi_c0, mi_c1) = (ti.mi_col_starts[tc], ti.mi_col_starts[tc + 1]);
         let (sb_r0, sb_r1) = (mi_r0 / sb4, mi_r1.div_ceil(sb4));
+        let start_key = (sb_r0 << 16) | (tr << 8) | tc;
         let tile_mi_al = (mi_c1 - mi_c0).div_ceil(sb4) * sb4;
         let s = &mut self.s;
         let mut x_range = [(0usize, 0usize); 3];
@@ -5482,11 +5686,18 @@ impl<T: Pixel> TileWorker<T> {
             } else {
                 sb_px >> sy
             };
-            s.planes[p].reset(stride, rows, x_range[p].0, (sb_r0 * sb_px) >> sy);
+            s.planes[p]
+                .reset(stride, rows, x_range[p].0, (sb_r0 * sb_px) >> sy)
+                .map_err(|e| (start_key, e))?;
             if fh.allow_intrabc {
                 s.above_line[p].clear();
             } else {
-                s.above_line[p].resize(stride + 64, T::default());
+                let line_len = stride
+                    .checked_add(64)
+                    .ok_or((start_key, Error::OutOfMemory))?;
+                s.above_line[p]
+                    .try_resize(line_len, T::default())
+                    .map_err(|e| (start_key, Error::from(e)))?;
             }
         }
         s.mi.reset(
@@ -5500,9 +5711,11 @@ impl<T: Pixel> TileWorker<T> {
             false,
             false,
             fh.allow_intrabc,
-        );
+        )
+        .map_err(|e| (start_key, e))?;
         s.above
-            .reset(mi_c0, tile_mi_al + 32, np, fh.allow_screen_content_tools);
+            .reset(mi_c0, tile_mi_al + 32, np, fh.allow_screen_content_tools)
+            .map_err(|e| (start_key, e))?;
         s.cdef_idx.clear();
         (s.cdef_stride, s.cdef_row0, s.cdef_col0) = (0, 0, 0);
         for lp in s.lr.iter_mut() {
@@ -5676,9 +5889,9 @@ mod tests {
         };
         for _ in 0..64 {
             let out_planes = [
-                PlaneWin::from_vec(vec![0u8; stride * 192], stride, 192),
-                PlaneWin::from_vec(vec![0u8; stride * 96], stride, 96),
-                PlaneWin::from_vec(vec![0u8; stride * 96], stride, 96),
+                PlaneWin::from_vec(vec![0u8; stride * 192], stride, 192).unwrap(),
+                PlaneWin::from_vec(vec![0u8; stride * 96], stride, 96).unwrap(),
+                PlaneWin::from_vec(vec![0u8; stride * 96], stride, 96).unwrap(),
             ];
             let pipe = BandPipeline::<u8>::with_pooled(
                 out_planes,
@@ -5687,7 +5900,8 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 0,
-            );
+            )
+            .unwrap();
             std::thread::scope(|scope| {
                 let pipe_ref = &pipe;
                 let prod = scope.spawn(move || {
@@ -5699,10 +5913,10 @@ mod tests {
                             let sy = usize::from(p > 0);
                             let y0 = if r == 0 { 0 } else { (r * sb_px - BAND_TOP) >> sy };
                             let rows = if r == 0 { sb_px >> sy } else { (sb_px + BAND_TOP) >> sy };
-                            bb.planes[p].reset(stride, rows, 0, y0);
+                            bb.planes[p].reset(stride, rows, 0, y0).unwrap();
                             bb.planes[p].data_mut().fill((r as u8 + 1) * 10 + p as u8);
                         }
-                        pipe_ref.push_row(RowJob { r, last, bufs: bb });
+                        pipe_ref.push_row(RowJob { r, last, bufs: bb }).unwrap();
                     }
                     pipe_ref.close();
                 });
@@ -5748,7 +5962,8 @@ mod tests {
             Vec::new(),
             Vec::new(),
             1,
-        );
+        )
+        .unwrap();
         std::thread::scope(|scope| {
             let pipe_ref = &pipe;
             let h = scope.spawn(move || {
@@ -5762,5 +5977,80 @@ mod tests {
             drop(h);
         });
         assert!(pipe.is_aborted());
+    }
+
+    #[test]
+    fn checked_overflow_allocations_return_oom() {
+        assert_eq!(
+            PlaneWin::<u8>::new(usize::MAX, 2).err(),
+            Some(Error::OutOfMemory)
+        );
+        assert_eq!(
+            crate::decoder::av1::sink::Plane::<u8>::new(usize::MAX, 2).err(),
+            Some(Error::OutOfMemory)
+        );
+        let u8_frame = crate::decoder::av1::Frame {
+            width: usize::MAX,
+            height: 2,
+            bit_depth: 8,
+            layout: crate::decoder::av1::ChromaLayout::Mono,
+            planes: crate::decoder::av1::Planes::U8(vec![crate::decoder::av1::sink::Plane {
+                width: usize::MAX,
+                height: 2,
+                stride: 0,
+                offset: 0,
+                data: Vec::new(),
+            }]),
+        };
+        assert_eq!(u8_frame.to_yuv_bytes(), Err(Error::OutOfMemory));
+
+        let u16_frame = crate::decoder::av1::Frame {
+            width: usize::MAX / 2 + 1,
+            height: 1,
+            bit_depth: 10,
+            layout: crate::decoder::av1::ChromaLayout::Mono,
+            planes: crate::decoder::av1::Planes::U16(vec![crate::decoder::av1::sink::Plane {
+                width: usize::MAX / 2 + 1,
+                height: 1,
+                stride: 0,
+                offset: 0,
+                data: Vec::new(),
+            }]),
+        };
+        assert_eq!(u16_frame.to_yuv_bytes(), Err(Error::OutOfMemory));
+    }
+
+    #[test]
+    fn band_pipeline_take_error_propagates_worker_error() {
+        let pipe = BandPipeline::<u8>::with_pooled(
+            Default::default(),
+            Vec::new(),
+            Default::default(),
+            Vec::new(),
+            Vec::new(),
+            1,
+        )
+        .unwrap();
+        assert_eq!(pipe.take_error(), None);
+        {
+            let mut q = pipe.q.lock().unwrap();
+            q.err = Some(Error::OutOfMemory);
+            q.aborted = true;
+        }
+        assert!(pipe.is_aborted());
+        assert_eq!(pipe.take_error(), Some(Error::OutOfMemory));
+        assert_eq!(pipe.take_error(), None);
+    }
+
+    #[test]
+    fn plane_scaler_rejects_invalid_dimensions() {
+        assert!(matches!(
+            crate::decoder::av1::scale::PlaneScaler::new(4, 4, 0, 4),
+            Err(Error::InvalidOptions(_))
+        ));
+        assert!(matches!(
+            crate::decoder::av1::scale::PlaneScaler::new(4, 4, 8, 4),
+            Err(Error::InvalidOptions(_))
+        ));
     }
 }
