@@ -84,6 +84,31 @@ fn lossless_sample_transform_roundtrip(allow_sample_transform: bool) -> AvifResu
     )?;
     let encoded = encoder.finish()?;
     assert!(!encoded.is_empty());
+    // Verify the 32-bit 'sato' extended 'pixi' signals component_format = 1 (IEEE 754 float per
+    // ISO/IEC 23001-17) for each of the 3 channels.
+    let expected_pixi = [
+        b'p',
+        b'i',
+        b'x',
+        b'i',
+        0,
+        0,
+        0,
+        1, // version=0, px_flags=1
+        3, // num_channels=3
+        32,
+        32,
+        32,                      // bits_per_channel
+        (2 << 5) | (1 << 2) | 2, // channel_idc=2, component_format=1, subsampling_flag=1
+        0,                       // subsampling_type=0, subsampling_location=0
+        (3 << 5) | (1 << 2) | 2, // channel_idc=3, component_format=1, subsampling_flag=1
+        2,                       // subsampling_type=0, subsampling_location=2
+        (4 << 5) | (1 << 2) | 2, // channel_idc=4, component_format=1, subsampling_flag=1
+        2,                       // subsampling_type=0, subsampling_location=2
+    ];
+    assert!(encoded
+        .windows(expected_pixi.len())
+        .any(|w| w == expected_pixi));
 
     let mut decoder = decoder::Decoder::default();
     decoder.set_io_vec(encoded.clone());

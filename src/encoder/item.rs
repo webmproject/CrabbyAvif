@@ -305,7 +305,7 @@ impl Item {
 
                 stream.write_bits(
                     if cfg!(feature = "satofloat") && image_metadata.depth == 32 {
-                        3 // float (only for Recipe::Float32b)
+                        1 // IEEE 754 float (only for Recipe::Float32b)
                     } else {
                         0 // unsigned int
                     },

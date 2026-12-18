@@ -965,9 +965,15 @@ fn parse_pixi(stream: &mut IStream) -> AvifResult<ItemProperty> {
             plane.channel_idc = Some(ChannelIdc::from(channel_idc_raw));
             stream.skip_bits(1)?; // unsigned int(1) reserved = 0;
             let component_format = stream.read_bits(2)?; // unsigned int(2) component_format;
-            if component_format != 0 && (!cfg!(feature = "satofloat") || component_format != 3) {
-                // Only unsigned integer samples are supported (and floating point samples if the
-                // "satofloat" feature is enabled). Signed integer and complex samples are not.
+            let expected_component_format = if cfg!(feature = "satofloat") && plane.depth == 32 {
+                1 // IEEE 754 float (only for 32-bit samples)
+            } else {
+                0 // unsigned int
+            };
+            if component_format != expected_component_format {
+                // Only unsigned integer samples (0) are supported, except 32-bit samples when the
+                // "satofloat" feature is enabled, which only support IEEE 754 floating point (1).
+                // Complex (2) and signed integer (3) samples are not supported.
                 return AvifError::not_implemented();
             }
 
@@ -3149,6 +3155,48 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn parse_pixi_component_format() {
+        for depth in [8u8, 16] {
+            for component_format in 0u8..=3 {
+                let payload = [
+                    0,
+                    0,
+                    0,
+                    1,     // version=0, px_flags=1
+                    1,     // num_channels=1
+                    depth, // bits_per_channel
+                    (2 << 5) | (component_format << 2),
+                ];
+                let res = mp4box::parse_pixi(&mut IStream::create(&payload));
+                if component_format == 0 {
+                    assert!(
+                        res.is_ok(),
+                        "depth={depth}, component_format={component_format}: {res:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(res, Err(AvifError::NotImplemented)),
+                        "depth={depth}, component_format={component_format}: {res:?}"
+                    );
+                }
+            }
+        }
+        #[cfg(feature = "satofloat")]
+        for component_format in 0u8..=3 {
+            let payload = [0, 0, 0, 1, 1, 32, (2 << 5) | (component_format << 2)];
+            let res = mp4box::parse_pixi(&mut IStream::create(&payload));
+            if component_format == 1 {
+                assert!(res.is_ok(), "component_format={component_format}: {res:?}");
+            } else {
+                assert!(
+                    matches!(res, Err(AvifError::NotImplemented)),
+                    "component_format={component_format}: {res:?}"
+                );
+            }
+        }
     }
 
     #[test]
