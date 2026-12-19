@@ -281,6 +281,12 @@ enum avifCodecFlag {
     AVIF_CODEC_FLAG_CAN_ENCODE = (1 << 1),
 };
 
+enum avifHeaderFormat {
+    AVIF_HEADER_DEFAULT = 0,
+    AVIF_HEADER_MINI = 1,
+    AVIF_HEADER_EXTENDED_PIXI = 2,
+};
+
 enum avifPlanesFlag {
     AVIF_PLANES_YUV = (1 << 0),
     AVIF_PLANES_A = (1 << 1),
@@ -605,6 +611,8 @@ struct avifScalingMode {
     IFraction vertical;
 };
 
+using avifHeaderFormatFlags = int;
+
 struct avifEncoder {
     avifCodecChoice codecChoice;
     int32_t maxThreads;
@@ -632,6 +640,7 @@ struct avifEncoder {
     /// Used when encoding an image sequence. Specified in seconds since midnight, Jan. 1, 1970 UTC
     /// (the Unix epoch) If set to 0 (the default), now() is used.
     uint64_t modificationTime;
+    avifHeaderFormatFlags headerFormat;
     Box<Encoder> rust_encoder;
     bool rust_encoder_initialized;
     Box<CodecSpecificOptions> codec_specific_options;
