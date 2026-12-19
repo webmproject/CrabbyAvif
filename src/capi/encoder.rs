@@ -52,6 +52,7 @@ pub struct avifEncoder {
     /// Used when encoding an image sequence. Specified in seconds since midnight, Jan. 1, 1970 UTC
     /// (the Unix epoch) If set to 0 (the default), now() is used.
     pub modificationTime: u64,
+    pub headerFormat: avifHeaderFormatFlags,
     rust_encoder: Box<Encoder>,
     rust_encoder_initialized: bool,
     codec_specific_options: Box<CodecSpecificOptions>,
@@ -84,6 +85,7 @@ impl Default for avifEncoder {
             rust_encoder: Default::default(),
             creationTime: 0,
             modificationTime: 0,
+            headerFormat: avifHeaderFormat::AvifHeaderDefault as avifHeaderFormatFlags,
             rust_encoder_initialized: false,
             codec_specific_options: Default::default(),
         }
@@ -141,13 +143,22 @@ impl TryFrom<&avifEncoder> for Settings {
             } else {
                 None
             },
-            header_format: HeaderFormat::default(),
+            header_format: if (encoder.headerFormat
+                & (avifHeaderFormat::AvifHeaderMini as avifHeaderFormatFlags))
+                != 0
+            {
+                HeaderFormat::Mini
+            } else {
+                HeaderFormat::Default
+            },
             keyframe_interval: encoder.keyframeInterval,
             timescale: if encoder.timescale == 0 { 1 } else { encoder.timescale },
             repetition_count: RepetitionCount::create_from(encoder.repetitionCount),
             extra_layer_count: encoder.extraLayerCount,
             recipe: Recipe::None,
-            force_write_extended_pixi: false,
+            force_write_extended_pixi: (encoder.headerFormat
+                & (avifHeaderFormat::AvifHeaderExtendedPixi as avifHeaderFormatFlags))
+                != 0,
             creation_time: if encoder.creationTime == 0 {
                 None
             } else {
@@ -177,6 +188,8 @@ impl avifEncoder {
             if settings.codec_choice != initial_settings.codec_choice
                 || settings.threads != initial_settings.threads
                 || settings.speed != initial_settings.speed
+                || settings.header_format != initial_settings.header_format
+                || settings.force_write_extended_pixi != initial_settings.force_write_extended_pixi
                 || settings.keyframe_interval != initial_settings.keyframe_interval
                 || settings.timescale != initial_settings.timescale
                 || settings.repetition_count != initial_settings.repetition_count
@@ -594,5 +607,42 @@ mod tests {
             settings.mutable.tiling_mode,
             crate::encoder::TilingMode::Auto
         ));
+    }
+
+    #[test]
+    fn header_format_flags() {
+        use super::avifHeaderFormat;
+        use super::avifHeaderFormatFlags;
+        use crate::HeaderFormat;
+
+        let default_encoder = super::avifEncoder::default();
+        let settings: crate::encoder::Settings = (&default_encoder).try_into().unwrap();
+        assert_eq!(settings.header_format, HeaderFormat::Default);
+        assert!(!settings.force_write_extended_pixi);
+
+        let mini_encoder = super::avifEncoder {
+            headerFormat: avifHeaderFormat::AvifHeaderMini as avifHeaderFormatFlags,
+            ..Default::default()
+        };
+        let settings: crate::encoder::Settings = (&mini_encoder).try_into().unwrap();
+        assert_eq!(settings.header_format, HeaderFormat::Mini);
+        assert!(!settings.force_write_extended_pixi);
+
+        let extended_pixi_encoder = super::avifEncoder {
+            headerFormat: avifHeaderFormat::AvifHeaderExtendedPixi as avifHeaderFormatFlags,
+            ..Default::default()
+        };
+        let settings: crate::encoder::Settings = (&extended_pixi_encoder).try_into().unwrap();
+        assert_eq!(settings.header_format, HeaderFormat::Default);
+        assert!(settings.force_write_extended_pixi);
+
+        let combined_encoder = super::avifEncoder {
+            headerFormat: (avifHeaderFormat::AvifHeaderMini as avifHeaderFormatFlags)
+                | (avifHeaderFormat::AvifHeaderExtendedPixi as avifHeaderFormatFlags),
+            ..Default::default()
+        };
+        let settings: crate::encoder::Settings = (&combined_encoder).try_into().unwrap();
+        assert_eq!(settings.header_format, HeaderFormat::Mini);
+        assert!(settings.force_write_extended_pixi);
     }
 }

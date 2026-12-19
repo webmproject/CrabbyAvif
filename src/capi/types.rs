@@ -687,6 +687,15 @@ pub const AVIF_REPETITION_COUNT_UNKNOWN: i32 = -2;
 
 /// cbindgen:rename-all=ScreamingSnakeCase
 #[repr(C)]
+pub enum avifHeaderFormat {
+    AvifHeaderDefault = 0x0,
+    AvifHeaderMini = 0x1,
+    AvifHeaderExtendedPixi = 0x2,
+}
+pub type avifHeaderFormatFlags = c_int;
+
+/// cbindgen:rename-all=ScreamingSnakeCase
+#[repr(C)]
 pub enum avifPlanesFlag {
     AvifPlanesYuv = 1 << 0,
     AvifPlanesA = 1 << 1,

@@ -185,6 +185,10 @@ TEST(EncoderApiTest, CannotChangeSetting) {
       [](avifEncoder* encoder) { encoder->timescale += 1; },
       [](avifEncoder* encoder) { encoder->repetitionCount = 1; },
       [](avifEncoder* encoder) { encoder->extraLayerCount += 1; },
+      [](avifEncoder* encoder) { encoder->headerFormat = AVIF_HEADER_MINI; },
+      [](avifEncoder* encoder) {
+        encoder->headerFormat = AVIF_HEADER_EXTENDED_PIXI;
+      },
   };
   for (const auto& change_setting : setting_changes) {
     EncoderPtr encoder(avifEncoderCreate());
@@ -1300,6 +1304,69 @@ TEST(VersionTest, Test) { EXPECT_STREQ(avifVersion(), "0.1.0"); }
 
 TEST(ResultToStringTest, Ok) {
   EXPECT_STREQ(avifResultToString(AVIF_RESULT_OK), "OK");
+}
+
+TEST(BasicTest, HeaderFormat) {
+  ImagePtr image = testutil::CreateImage(/*width=*/12, /*height=*/34,
+                                         /*depth=*/8, AVIF_PIXEL_FORMAT_YUV420,
+                                         AVIF_PLANES_ALL, AVIF_RANGE_FULL);
+  ASSERT_NE(image, nullptr);
+  testutil::FillImageGradient(image.get(), /*offset=*/0);
+
+  AvifRwData encoded_default;
+  {
+    EncoderPtr encoder(avifEncoderCreate());
+    ASSERT_NE(encoder, nullptr);
+    encoder->quality = 70;
+    encoder->speed = 10;
+    EXPECT_EQ(encoder->headerFormat, AVIF_HEADER_DEFAULT);
+    ASSERT_EQ(avifEncoderWrite(encoder.get(), image.get(), &encoded_default),
+              AVIF_RESULT_OK);
+  }
+
+  AvifRwData encoded_mini;
+  {
+    EncoderPtr encoder(avifEncoderCreate());
+    ASSERT_NE(encoder, nullptr);
+    encoder->quality = 70;
+    encoder->speed = 10;
+    encoder->headerFormat = AVIF_HEADER_MINI;
+    ASSERT_EQ(avifEncoderWrite(encoder.get(), image.get(), &encoded_mini),
+              AVIF_RESULT_OK);
+  }
+
+  // MinimizedImageBox uses the "mif3" major brand and is smaller than a full
+  // MetaBox container.
+  ASSERT_GE(encoded_mini.size, 12u);
+  EXPECT_EQ(std::memcmp(encoded_mini.data + 8, "mif3", 4), 0);
+  EXPECT_LT(encoded_mini.size, encoded_default.size);
+
+  auto decoder = CreateDecoder(encoded_mini);
+  ASSERT_NE(decoder, nullptr);
+  ASSERT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_OK);
+  ASSERT_EQ(avifDecoderNextImage(decoder.get()), AVIF_RESULT_OK);
+  EXPECT_EQ(decoder->image->width, image->width);
+  EXPECT_EQ(decoder->image->height, image->height);
+  EXPECT_GT(testutil::GetPsnr(*image, *decoder->image, /*ignore_alpha=*/false),
+            40.0);
+
+  AvifRwData encoded_extended_pixi;
+  {
+    EncoderPtr encoder(avifEncoderCreate());
+    ASSERT_NE(encoder, nullptr);
+    encoder->quality = 70;
+    encoder->speed = 10;
+    encoder->headerFormat = AVIF_HEADER_EXTENDED_PIXI;
+    ASSERT_EQ(
+        avifEncoderWrite(encoder.get(), image.get(), &encoded_extended_pixi),
+        AVIF_RESULT_OK);
+  }
+  auto decoder_pixi = CreateDecoder(encoded_extended_pixi);
+  ASSERT_NE(decoder_pixi, nullptr);
+  ASSERT_EQ(avifDecoderParse(decoder_pixi.get()), AVIF_RESULT_OK);
+  ASSERT_EQ(avifDecoderNextImage(decoder_pixi.get()), AVIF_RESULT_OK);
+  EXPECT_EQ(decoder_pixi->image->width, image->width);
+  EXPECT_EQ(decoder_pixi->image->height, image->height);
 }
 
 }  // namespace
