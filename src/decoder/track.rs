@@ -18,6 +18,7 @@ use crate::parser::mp4box::MetaBox;
 use crate::*;
 
 use std::num::NonZero;
+use std::sync::OnceLock;
 
 #[derive(Debug, Default)]
 pub struct Track {
@@ -182,6 +183,87 @@ impl Default for SampleSize {
     }
 }
 
+#[derive(Debug)]
+struct TimingRun {
+    start_sample: u64,
+    start_pts: u64,
+    sample_delta: u32,
+}
+
+#[derive(Debug)]
+pub(crate) struct TimingIndex {
+    runs: Vec<TimingRun>,
+    overflow_at_sample: Option<u64>,
+}
+
+impl TimingIndex {
+    fn build(time_to_sample: &[TimeToSample]) -> AvifResult<Self> {
+        let mut runs = Vec::new();
+        let mut max_index: u32 = 0;
+        let mut pts: u64 = 0;
+        let mut overflow_at_sample = None;
+        let last_idx = time_to_sample.len().saturating_sub(1);
+        for (i, tts) in time_to_sample.iter().enumerate() {
+            if tts.sample_count == 0 && i < last_idx {
+                continue;
+            }
+            let start_sample = u64::from(max_index);
+            let Some(next_max_index) = max_index.checked_add(tts.sample_count) else {
+                overflow_at_sample = Some(start_sample);
+                break;
+            };
+            max_index = next_max_index;
+            runs.try_push(TimingRun {
+                start_sample,
+                start_pts: pts,
+                sample_delta: tts.sample_delta,
+            })?;
+            if i < last_idx {
+                let count = u64::from(tts.sample_count);
+                let delta = u64::from(tts.sample_delta);
+                let Some(next_pts) = count
+                    .checked_mul(delta)
+                    .and_then(|add| pts.checked_add(add))
+                else {
+                    overflow_at_sample = Some(u64::from(max_index));
+                    break;
+                };
+                pts = next_pts;
+            }
+        }
+        Ok(Self {
+            runs,
+            overflow_at_sample,
+        })
+    }
+
+    fn query(&self, image_index: u32) -> AvifResult<(u64, u64)> {
+        let index = u64::from(image_index);
+        if let Some(limit) = self.overflow_at_sample {
+            if index >= limit {
+                return AvifError::bmff_parse_failed("pts or sample count overflow");
+            }
+        }
+        let pos = self.runs.partition_point(|run| run.start_sample <= index);
+        let run = self
+            .runs
+            .get(pos.saturating_sub(1))
+            .ok_or_else(|| AvifError::BmffParseFailed("empty timing index".into()))?;
+        let remaining = index
+            .checked_sub(run.start_sample)
+            .ok_or_else(|| AvifError::BmffParseFailed("invalid timing index".into()))?;
+        let delta = u64::from(run.sample_delta);
+        let add = remaining
+            .checked_mul(delta)
+            .ok_or_else(|| AvifError::BmffParseFailed("pts overflow".into()))?;
+        let pts = run
+            .start_pts
+            .checked_add(add)
+            .ok_or_else(|| AvifError::BmffParseFailed("pts overflow".into()))?;
+        Ok((pts, delta))
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SampleTable {
     pub chunk_offsets: Vec<u64>,
@@ -190,6 +272,7 @@ pub struct SampleTable {
     pub sync_samples: Vec<u32>,
     pub time_to_sample: Vec<TimeToSample>,
     pub sample_descriptions: Vec<SampleDescription>,
+    pub(crate) timing_index: OnceLock<TimingIndex>,
 }
 
 impl SampleTable {
@@ -244,34 +327,17 @@ impl SampleTable {
         })
     }
 
-    // Computes `(pts_in_timescales, duration_in_timescales)` directly from `time_to_sample` runs
-    // in O(time_to_sample.len()) instead of summing per-frame deltas in O(image_index * len).
+    // Computes `(pts_in_timescales, duration_in_timescales)` via binary search over cumulative
+    // non-zero `time_to_sample` prefix runs in O(log M) per query.
     pub(crate) fn image_timing_values(&self, image_index: u32) -> AvifResult<(u64, u64)> {
         if self.time_to_sample.is_empty() {
             return Ok((u64::from(image_index), 1));
         }
-        let mut pts: u64 = 0;
-        let mut remaining = u64::from(image_index);
-        let mut max_index: u32 = 0;
-        let last_idx = self.time_to_sample.len() - 1;
-        for (i, tts) in self.time_to_sample.iter().enumerate() {
-            checked_incr!(max_index, tts.sample_count);
-            let count = u64::from(tts.sample_count);
-            let delta = u64::from(tts.sample_delta);
-            if remaining < count || i == last_idx {
-                let add = remaining
-                    .checked_mul(delta)
-                    .ok_or_else(|| AvifError::BmffParseFailed("pts overflow".into()))?;
-                checked_incr!(pts, add);
-                return Ok((pts, delta));
-            }
-            let add = count
-                .checked_mul(delta)
-                .ok_or_else(|| AvifError::BmffParseFailed("pts overflow".into()))?;
-            checked_incr!(pts, add);
-            remaining -= count;
+        if let Some(index) = self.timing_index.get() {
+            return index.query(image_index);
         }
-        Ok((pts, 1))
+        let built = TimingIndex::build(&self.time_to_sample)?;
+        self.timing_index.get_or_init(|| built).query(image_index)
     }
 }
 
@@ -548,6 +614,41 @@ mod tests {
         track.track_duration = 18_446_744_073_709_547_392;
         track.segment_duration = 8_589_934_464;
         assert_eq!(track.repetition_count()?, RepetitionCount::Infinite);
+        Ok(())
+    }
+
+    #[test]
+    fn image_timing_values_large_alternating_table() -> AvifResult<()> {
+        const FRAMES: u32 = 60_000;
+        let mut time_to_sample = Vec::with_capacity(FRAMES as usize * 2);
+        for i in 0..FRAMES {
+            time_to_sample.push(TimeToSample {
+                sample_count: 0,
+                sample_delta: 999,
+            });
+            time_to_sample.push(TimeToSample {
+                sample_count: 1,
+                sample_delta: if i % 2 == 0 { 10 } else { 20 },
+            });
+        }
+        let table = SampleTable {
+            time_to_sample,
+            ..SampleTable::default()
+        };
+        let start = std::time::Instant::now();
+        for i in 0..FRAMES {
+            let expected_pts = u64::from(i / 2) * 30 + u64::from(i % 2) * 10;
+            let expected_delta = if i % 2 == 0 { 10 } else { 20 };
+            assert_eq!(
+                table.image_timing_values(i)?,
+                (expected_pts, expected_delta)
+            );
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "60000 image_timing_values queries took {elapsed:?}, expected sub-quadratic scaling"
+        );
         Ok(())
     }
 }
