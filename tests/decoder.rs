@@ -1241,6 +1241,64 @@ fn incremental_decode_grid_with_alpha(codec: CodecChoice) -> AvifResult<()> {
     Ok(())
 }
 
+// Overlay ('iovl') images can draw tiles at arbitrary canvas offsets, so decoded_row_count()
+// must remain 0 until all overlay tiles are decoded.
+#[test_matrix([DAV1D, NATIVE], [false, true])]
+fn incremental_decode_overlay(codec: CodecChoice, allow_incremental: bool) -> AvifResult<()> {
+    if !HAS_NON_ANDROID_DECODER || codec_unavailable(codec) {
+        return Ok(());
+    }
+    let filename = "overlay_exact_bounds.avif";
+    let mut reference_decoder = get_decoder_with_codec(filename, codec);
+    reference_decoder.settings.strictness = decoder::Strictness::None;
+    reference_decoder.parse()?;
+    reference_decoder.next_image()?;
+
+    let data = std::fs::read(get_test_file(filename)).expect("Unable to read file");
+    let len = data.len();
+    let available_size_rc = Rc::new(RefCell::new(0usize));
+    let mut decoder = decoder_with_codec(codec);
+    decoder.settings.strictness = decoder::Strictness::None;
+    decoder.settings.allow_incremental = allow_incremental;
+    decoder.set_io(Box::new(CustomIO {
+        available_size_rc: available_size_rc.clone(),
+        data,
+    }));
+    loop {
+        match decoder.parse() {
+            Ok(()) => break,
+            Err(AvifError::WaitingOnIo) => {}
+            Err(err) => return Err(err),
+        }
+        let mut available_size = available_size_rc.borrow_mut();
+        assert!(*available_size < len);
+        *available_size += 1;
+    }
+    let mut partial_tile_decoded = false;
+    loop {
+        match decoder.next_image() {
+            Ok(()) => break,
+            Err(AvifError::WaitingOnIo) => {
+                if decoder.image().unwrap().has_plane(Plane::Y) {
+                    partial_tile_decoded = true;
+                }
+                assert_eq!(decoder.decoded_row_count(), 0);
+            }
+            Err(err) => return Err(err),
+        }
+        let mut available_size = available_size_rc.borrow_mut();
+        assert!(*available_size < len);
+        *available_size += 1;
+    }
+    assert!(partial_tile_decoded);
+    assert_eq!(decoder.decoded_row_count(), 140);
+    assert!(are_images_equal(
+        decoder.image().unwrap(),
+        reference_decoder.image().unwrap()
+    )?);
+    Ok(())
+}
+
 // Same as CustomIO but all the bytes are available except the withheld ones.
 struct WithheldBytesIO {
     data: Vec<u8>,

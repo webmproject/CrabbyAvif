@@ -117,8 +117,11 @@ impl TileInfo {
         if self.decoded_tile_count == 0 {
             return 0;
         }
-        if self.decoded_tile_count == self.tile_count || !self.is_grid() {
+        if self.decoded_tile_count == self.tile_count {
             return image_height;
+        }
+        if !self.is_grid() {
+            return 0;
         }
         std::cmp::min(
             (self.decoded_tile_count / self.grid.columns) * tile_height,
@@ -1675,5 +1678,60 @@ mod tests {
             Err(AvifError::BmffParseFailed(_))
         ));
         Ok(())
+    }
+
+    #[test]
+    fn tile_info_decoded_row_count() {
+        // Single-tile non-grid image.
+        let mut single = TileInfo {
+            tile_count: 1,
+            ..Default::default()
+        };
+        assert_eq!(single.decoded_row_count(100, 100), 0);
+        single.decoded_tile_count = 1;
+        assert_eq!(single.decoded_row_count(100, 100), 100);
+
+        // Multi-tile non-grid image (e.g. an iovl overlay).
+        let mut overlay = TileInfo {
+            tile_count: 3,
+            overlay: Overlay {
+                width: 160,
+                height: 140,
+                horizontal_offsets: vec![0, 40, 80],
+                vertical_offsets: vec![0, 40, 80],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!overlay.is_grid());
+        assert_eq!(overlay.decoded_row_count(140, 60), 0);
+        overlay.decoded_tile_count = 1;
+        assert_eq!(overlay.decoded_row_count(140, 60), 0);
+        overlay.decoded_tile_count = 2;
+        assert_eq!(overlay.decoded_row_count(140, 60), 0);
+        overlay.decoded_tile_count = 3;
+        assert_eq!(overlay.decoded_row_count(140, 60), 140);
+
+        // 2x2 grid image whose total tile height exceeds image_height.
+        let mut grid = TileInfo {
+            tile_count: 4,
+            grid: Grid {
+                rows: 2,
+                columns: 2,
+                width: 120,
+                height: 100,
+            },
+            ..Default::default()
+        };
+        assert!(grid.is_grid());
+        assert_eq!(grid.decoded_row_count(100, 64), 0);
+        grid.decoded_tile_count = 1;
+        assert_eq!(grid.decoded_row_count(100, 64), 0);
+        grid.decoded_tile_count = 2;
+        assert_eq!(grid.decoded_row_count(100, 64), 64);
+        grid.decoded_tile_count = 3;
+        assert_eq!(grid.decoded_row_count(100, 64), 64);
+        grid.decoded_tile_count = 4;
+        assert_eq!(grid.decoded_row_count(100, 64), 100);
     }
 }
