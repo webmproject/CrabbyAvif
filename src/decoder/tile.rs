@@ -124,7 +124,7 @@ impl TileInfo {
             return 0;
         }
         std::cmp::min(
-            (self.decoded_tile_count / self.grid.columns) * tile_height,
+            (self.decoded_tile_count / self.grid.columns).saturating_mul(tile_height),
             image_height,
         )
     }
@@ -1733,5 +1733,19 @@ mod tests {
         assert_eq!(grid.decoded_row_count(100, 64), 64);
         grid.decoded_tile_count = 4;
         assert_eq!(grid.decoded_row_count(100, 64), 100);
+
+        // Large tile_height that would overflow u32 when multiplied by decoded tile rows.
+        let overflow_grid = TileInfo {
+            tile_count: 3,
+            decoded_tile_count: 2,
+            grid: Grid {
+                rows: 3,
+                columns: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(overflow_grid.decoded_row_count(100, 1 << 31), 100);
+        assert_eq!(overflow_grid.decoded_row_count(u32::MAX, 1 << 31), u32::MAX);
     }
 }
