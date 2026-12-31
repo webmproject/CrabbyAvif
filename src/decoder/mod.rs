@@ -3007,8 +3007,6 @@ impl Decoder {
             }
         }
 
-        checked_incr!(self.tile_info[decoding_item.usize()].decoded_tile_count, 1);
-
         if category == Category::Alpha && tile.image.yuv_range == YuvRange::Limited {
             tile.image.alpha_to_full_range()?;
         }
@@ -3186,6 +3184,7 @@ impl Decoder {
                 }
             }
         }
+        checked_incr!(self.tile_info[decoding_item.usize()].decoded_tile_count, 1);
         Ok(())
     }
 
@@ -3288,7 +3287,6 @@ impl Decoder {
             Err(err) => return Err(err),
         }
         let codec_config = &tile.codec_config;
-        checked_incr!(self.tile_info[decoding_item.usize()].decoded_tile_count, 1);
 
         if category == Category::Alpha && region_image.yuv_range == YuvRange::Limited {
             region_image.alpha_to_full_range()?;
@@ -3329,6 +3327,7 @@ impl Decoder {
                 0
             };
         }
+        checked_incr!(self.tile_info[decoding_item.usize()].decoded_tile_count, 1);
         Ok(true)
     }
 
@@ -5579,5 +5578,281 @@ mod tests {
                 Err(AvifError::InvalidImageGrid(_))
             ));
         }
+    }
+
+    struct MockCodec {
+        outputs: Vec<(u32, u32, u8, PixelFormat)>,
+    }
+
+    impl MockCodec {
+        fn fill_image(
+            &self,
+            payload: &[u8],
+            image: &mut Image,
+            category: Category,
+        ) -> AvifResult<()> {
+            let (width, height, depth, yuv_format) = self.outputs[usize::from(payload[0])];
+            image.width = width;
+            image.height = height;
+            image.depth = depth;
+            image.yuv_format = yuv_format;
+            image.allocate_planes(category)
+        }
+    }
+
+    impl codecs::Decoder for MockCodec {
+        fn codec(&self) -> CodecChoice {
+            CodecChoice::Auto
+        }
+
+        fn initialize(&mut self, _config: &codecs::DecoderConfig) -> AvifResult<()> {
+            Ok(())
+        }
+
+        fn get_next_image(
+            &mut self,
+            av1_payload: &[u8],
+            _spatial_id: u8,
+            image: &mut Image,
+            category: Category,
+            _item: Option<&Item>,
+            _signal_eos: bool,
+        ) -> AvifResult<()> {
+            self.fill_image(av1_payload, image, category)
+        }
+
+        fn get_next_image_region(
+            &mut self,
+            av1_payload: &[u8],
+            _spatial_id: u8,
+            _crop_rect: &CropRect,
+            _full_size: (u32, u32),
+            image: &mut Image,
+            category: Category,
+        ) -> AvifResult<()> {
+            self.fill_image(av1_payload, image, category)
+        }
+
+        fn get_next_image_grid(
+            &mut self,
+            _payloads: &[Vec<u8>],
+            _spatial_id: u8,
+            _grid_image_helper: &mut GridImageHelper,
+        ) -> AvifResult<()> {
+            AvifError::not_implemented()
+        }
+
+        fn get_last_image(
+            &mut self,
+            _payloads: &[Vec<u8>],
+            _spatial_id: u8,
+            _image: &mut Image,
+            _category: Category,
+        ) -> AvifResult<()> {
+            AvifError::not_implemented()
+        }
+    }
+
+    fn mock_tile(width: u32, height: u32, sample_offset: u64, codec_index: usize) -> Tile {
+        Tile {
+            width,
+            height,
+            operating_point: 0,
+            image: Image::default(),
+            input: DecodeInput {
+                samples: vec![DecodeSample {
+                    item_id: 0,
+                    offset: sample_offset,
+                    size: 1,
+                    spatial_id: 0xff,
+                    sync: true,
+                }],
+                ..DecodeInput::default()
+            },
+            codec_index,
+            codec_config: CodecConfiguration::Av1(Av1CodecConfiguration::default()),
+        }
+    }
+
+    #[test]
+    fn decode_tile_error_does_not_increment_decoded_tile_count() -> AvifResult<()> {
+        // Multi-tile overlay where tile 1 fails the mismatched-tile check.
+        let mut decoder = Decoder::default();
+        decoder.set_io_vec(vec![0, 1, 2]);
+        decoder.image.width = 12;
+        decoder.image.height = 4;
+        decoder.image.depth = 8;
+        decoder.image.yuv_format = PixelFormat::Yuv444;
+        decoder.codecs.push(Box::new(MockCodec {
+            outputs: vec![
+                (4, 4, 8, PixelFormat::Yuv444),
+                (4, 4, 10, PixelFormat::Yuv444),
+                (4, 4, 8, PixelFormat::Yuv444),
+            ],
+        }));
+        decoder.tiles[DecodingItem::COLOR.usize()] = vec![
+            mock_tile(4, 4, 0, 0),
+            mock_tile(4, 4, 1, 0),
+            mock_tile(4, 4, 2, 0),
+        ];
+        decoder.tile_info[DecodingItem::COLOR.usize()] = TileInfo {
+            tile_count: 3,
+            overlay: Overlay {
+                width: 12,
+                height: 4,
+                horizontal_offsets: vec![0, 4, 8],
+                vertical_offsets: vec![0, 0, 0],
+                ..Overlay::default()
+            },
+            ..TileInfo::default()
+        };
+        let no_subsets: [Option<Vec<usize>>; DecodingItem::COUNT] = Default::default();
+        assert!(matches!(
+            decoder.decode_tiles(0, None, None, &no_subsets),
+            Err(AvifError::InvalidImageGrid(_))
+        ));
+        assert_eq!(
+            decoder.tile_info[DecodingItem::COLOR.usize()].decoded_tile_count,
+            1
+        );
+        // Retrying must re-attempt tile 1 instead of skipping it and succeeding.
+        assert!(matches!(
+            decoder.decode_tiles(0, None, None, &no_subsets),
+            Err(AvifError::InvalidImageGrid(_))
+        ));
+        assert_eq!(
+            decoder.tile_info[DecodingItem::COLOR.usize()].decoded_tile_count,
+            1
+        );
+
+        // Multi-tile grid where tile 1 fails the mismatched-tile check.
+        let mut grid_decoder = Decoder::default();
+        grid_decoder.set_io_vec(vec![0, 1]);
+        grid_decoder.image.width = 128;
+        grid_decoder.image.height = 64;
+        grid_decoder.image.depth = 8;
+        grid_decoder.image.yuv_format = PixelFormat::Yuv444;
+        grid_decoder.codecs.push(Box::new(MockCodec {
+            outputs: vec![
+                (64, 64, 8, PixelFormat::Yuv444),
+                (64, 64, 10, PixelFormat::Yuv444),
+            ],
+        }));
+        grid_decoder.tiles[DecodingItem::COLOR.usize()] =
+            vec![mock_tile(64, 64, 0, 0), mock_tile(64, 64, 1, 0)];
+        grid_decoder.tile_info[DecodingItem::COLOR.usize()] = TileInfo {
+            tile_count: 2,
+            grid: Grid {
+                rows: 1,
+                columns: 2,
+                width: 128,
+                height: 64,
+            },
+            ..TileInfo::default()
+        };
+        assert!(matches!(
+            grid_decoder.decode_tiles(0, None, None, &no_subsets),
+            Err(AvifError::InvalidImageGrid(_))
+        ));
+        assert_eq!(
+            grid_decoder.tile_info[DecodingItem::COLOR.usize()].decoded_tile_count,
+            1
+        );
+
+        // Single-tile alpha with mismatched dimensions must not increment decoded_tile_count.
+        let mut alpha_decoder = Decoder::default();
+        alpha_decoder.set_io_vec(vec![0, 1]);
+        alpha_decoder.image.width = 4;
+        alpha_decoder.image.height = 4;
+        alpha_decoder.image.depth = 8;
+        alpha_decoder.image.yuv_format = PixelFormat::Yuv444;
+        alpha_decoder.codecs.push(Box::new(MockCodec {
+            outputs: vec![
+                (2, 2, 8, PixelFormat::Yuv400),
+                (4, 4, 8, PixelFormat::Yuv400),
+            ],
+        }));
+        alpha_decoder.tiles[DecodingItem::COLOR.usize()] = vec![mock_tile(4, 4, 0, 0)];
+        alpha_decoder.tile_info[DecodingItem::COLOR.usize()] = TileInfo {
+            tile_count: 1,
+            decoded_tile_count: 1,
+            ..TileInfo::default()
+        };
+        alpha_decoder.tiles[DecodingItem::ALPHA.usize()] = vec![mock_tile(2, 2, 0, 0)];
+        alpha_decoder.tile_info[DecodingItem::ALPHA.usize()] = TileInfo {
+            tile_count: 1,
+            ..TileInfo::default()
+        };
+        assert_eq!(
+            alpha_decoder.decode_tile(0, DecodingItem::ALPHA, 0, 0, true, None, None, None),
+            Err(AvifError::DecodeAlphaFailed)
+        );
+        assert_eq!(
+            alpha_decoder.tile_info[DecodingItem::ALPHA.usize()].decoded_tile_count,
+            0
+        );
+        assert_eq!(alpha_decoder.decoded_row_count(), 0);
+
+        // Matching alpha tile succeeds and increments decoded_tile_count.
+        alpha_decoder.tiles[DecodingItem::ALPHA.usize()] = vec![mock_tile(4, 4, 1, 0)];
+        alpha_decoder.decode_tile(0, DecodingItem::ALPHA, 0, 0, true, None, None, None)?;
+        assert_eq!(
+            alpha_decoder.tile_info[DecodingItem::ALPHA.usize()].decoded_tile_count,
+            1
+        );
+        assert_eq!(alpha_decoder.decoded_row_count(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_tile_region_error_does_not_increment_decoded_tile_count() -> AvifResult<()> {
+        let mut decoder = Decoder::default();
+        decoder.set_io_vec(vec![0, 1]);
+        decoder.image.width = 4;
+        decoder.image.height = 4;
+        decoder.image.depth = 8;
+        decoder.image.yuv_format = PixelFormat::Yuv444;
+        decoder.codecs.push(Box::new(MockCodec {
+            outputs: vec![
+                (2, 2, 8, PixelFormat::Yuv400),
+                (4, 4, 8, PixelFormat::Yuv400),
+            ],
+        }));
+        decoder.tiles[DecodingItem::COLOR.usize()] = vec![mock_tile(4, 4, 0, 0)];
+        decoder.tile_info[DecodingItem::COLOR.usize()] = TileInfo {
+            tile_count: 1,
+            decoded_tile_count: 1,
+            ..TileInfo::default()
+        };
+        decoder.tiles[DecodingItem::ALPHA.usize()] = vec![mock_tile(4, 4, 0, 0)];
+        decoder.tile_info[DecodingItem::ALPHA.usize()] = TileInfo {
+            tile_count: 1,
+            ..TileInfo::default()
+        };
+        let rect = CropRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        assert_eq!(
+            decoder.decode_tile_region(0, DecodingItem::ALPHA, &rect),
+            Err(AvifError::DecodeAlphaFailed)
+        );
+        assert_eq!(
+            decoder.tile_info[DecodingItem::ALPHA.usize()].decoded_tile_count,
+            0
+        );
+        assert_eq!(decoder.decoded_row_count(), 0);
+
+        // Matching alpha region succeeds and increments decoded_tile_count.
+        decoder.tiles[DecodingItem::ALPHA.usize()] = vec![mock_tile(4, 4, 1, 0)];
+        assert!(decoder.decode_tile_region(0, DecodingItem::ALPHA, &rect)?);
+        assert_eq!(
+            decoder.tile_info[DecodingItem::ALPHA.usize()].decoded_tile_count,
+            1
+        );
+        assert_eq!(decoder.decoded_row_count(), 4);
+        Ok(())
     }
 }
