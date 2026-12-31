@@ -1678,6 +1678,7 @@ fn parse_iref(stream: &mut IStream) -> AvifResult<Vec<ItemReference>> {
     if version > 1 {
         return Ok(iref);
     }
+    let mut seen_boxes: HashSet<(FourCC, u32)> = HashSet::with_hasher(NonRandomHasherState);
     while stream.has_bytes_left()? {
         let header = parse_header(stream, /*top_level=*/ false)?;
         let mut sub_stream = stream.sub_stream(&header.size)?;
@@ -1690,6 +1691,14 @@ fn parse_iref(stream: &mut IStream) -> AvifResult<Vec<ItemReference>> {
         };
         if from_item_id == 0 {
             return AvifError::bmff_parse_failed("invalid from_item_id (0) in iref");
+        }
+        // Section 8.11.12.1 of ISO/IEC 14496-12 allows at most one SingleItemTypeReferenceBox
+        // for a given (reference_type, from_item_ID) pair.
+        seen_boxes
+            .try_reserve(1)
+            .map_err(AvifError::map_out_of_memory)?;
+        if !seen_boxes.insert((header.box_type, from_item_id)) {
+            return AvifError::bmff_parse_failed("duplicate iref box for item and type");
         }
         // unsigned int(16) reference_count;
         let reference_count = sub_stream.read_u16()?;
@@ -3369,6 +3378,50 @@ mod tests {
         assert_eq!(refs[1].index, 1);
         assert_eq!(refs[2].reference_type, b"thmb");
         assert_eq!(refs[3].reference_type, b"auxl");
+        Ok(())
+    }
+
+    #[test]
+    fn parse_iref_rejects_duplicate_subbox() -> AvifResult<()> {
+        for version in [0u8, 1u8] {
+            for box_type in [b"dimg", b"thmb", b"auxl", b"cdsc", b"prem"] {
+                let mut iref_payload = vec![version, 0, 0, 0];
+                for to_id in [2u32, 3u32] {
+                    let mut sub = Vec::new();
+                    if version == 0 {
+                        sub.extend_from_slice(&1u16.to_be_bytes());
+                        sub.extend_from_slice(&1u16.to_be_bytes());
+                        sub.extend_from_slice(&(to_id as u16).to_be_bytes());
+                    } else {
+                        sub.extend_from_slice(&1u32.to_be_bytes());
+                        sub.extend_from_slice(&1u16.to_be_bytes());
+                        sub.extend_from_slice(&to_id.to_be_bytes());
+                    }
+                    iref_payload.extend_from_slice(&make_box(box_type, &sub));
+                }
+                assert!(matches!(
+                    mp4box::parse_iref(&mut IStream::create(&iref_payload)),
+                    Err(AvifError::BmffParseFailed(_))
+                ));
+            }
+        }
+
+        // Same from_item_id with different reference_type, or same reference_type with different
+        // from_item_id, are allowed.
+        let mut iref_payload = vec![0u8, 0, 0, 0];
+        for (box_type, from_id, to_id) in [
+            (b"dimg", 1u16, 2u16),
+            (b"cdsc", 1u16, 3u16),
+            (b"dimg", 4u16, 5u16),
+        ] {
+            let mut sub = Vec::new();
+            sub.extend_from_slice(&from_id.to_be_bytes());
+            sub.extend_from_slice(&1u16.to_be_bytes());
+            sub.extend_from_slice(&to_id.to_be_bytes());
+            iref_payload.extend_from_slice(&make_box(box_type, &sub));
+        }
+        let refs = mp4box::parse_iref(&mut IStream::create(&iref_payload))?;
+        assert_eq!(refs.len(), 3);
         Ok(())
     }
 

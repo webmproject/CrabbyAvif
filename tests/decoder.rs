@@ -1957,6 +1957,49 @@ fn dimg_repetition() {
 }
 
 #[test]
+fn overlay_duplicate_dimg_boxes() {
+    let mut file_bytes = std::fs::read(get_test_file("overlay_exact_bounds.avif")).unwrap();
+    let iref_pos = file_bytes.windows(4).position(|w| w == b"iref").unwrap() - 4;
+    let meta_pos = file_bytes.windows(4).position(|w| w == b"meta").unwrap() - 4;
+    let dimg_pos = iref_pos + 12;
+    let old_dimg = [
+        0x00, 0x00, 0x00, 0x12, b'd', b'i', b'm', b'g', 0x00, 0x04, 0x00, 0x03, 0x00, 0x01, 0x00,
+        0x02, 0x00, 0x03,
+    ];
+    assert_eq!(file_bytes[dimg_pos..dimg_pos + old_dimg.len()], old_dimg);
+
+    let split_dimg = [
+        0x00, 0x00, 0x00, 0x10, b'd', b'i', b'm', b'g', 0x00, 0x04, 0x00, 0x02, 0x00, 0x01, 0x00,
+        0x02, //
+        0x00, 0x00, 0x00, 0x0e, b'd', b'i', b'm', b'g', 0x00, 0x04, 0x00, 0x01, 0x00, 0x03,
+    ];
+    let delta = (split_dimg.len() - old_dimg.len()) as u32;
+    for pos in [meta_pos, iref_pos] {
+        let size = u32::from_be_bytes(file_bytes[pos..pos + 4].try_into().unwrap()) + delta;
+        file_bytes[pos..pos + 4].copy_from_slice(&size.to_be_bytes());
+    }
+    file_bytes.splice(dimg_pos..dimg_pos + old_dimg.len(), split_dimg);
+
+    // Shift file offsets in iloc for items 1..=3 (construction_method=0) by delta so the file
+    // remains structurally valid except for the duplicate dimg boxes.
+    let iloc_pos = file_bytes.windows(4).position(|w| w == b"iloc").unwrap() - 4;
+    for item_index in 0..3 {
+        let offset_pos = iloc_pos + 16 + item_index * 16 + 8;
+        let offset =
+            u32::from_be_bytes(file_bytes[offset_pos..offset_pos + 4].try_into().unwrap()) + delta;
+        file_bytes[offset_pos..offset_pos + 4].copy_from_slice(&offset.to_be_bytes());
+    }
+
+    let mut decoder = decoder::Decoder::default();
+    decoder.settings.strictness = decoder::Strictness::None;
+    decoder.set_io_vec(file_bytes);
+    assert!(matches!(
+        decoder.parse(),
+        Err(AvifError::BmffParseFailed(_))
+    ));
+}
+
+#[test]
 fn dimg_shared() {
     // Item 10 is a cell of both the color grid and the alpha grid. Sharing a cell
     // between two derived items is allowed, so this file now reaches the codec
