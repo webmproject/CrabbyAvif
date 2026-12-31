@@ -2028,14 +2028,30 @@ fn parse_stts(stream: &mut IStream, sample_table: &mut SampleTable) -> AvifResul
     if entry_count > stream.bytes_left()? / 8 {
         return AvifError::bmff_parse_failed("invalid stts entry count");
     }
-    sample_table.time_to_sample = create_vec_exact(entry_count)?;
-    for _ in 0..entry_count {
+    let mut running_sample_count: Option<u32> = Some(0);
+    for i in 0..entry_count {
         let stts = TimeToSample {
             // unsigned int(32) sample_count;
             sample_count: stream.read_u32()?,
             // unsigned int(32) sample_delta;
             sample_delta: stream.read_u32()?,
         };
+        if stts.sample_count == 0 && i + 1 < entry_count {
+            continue;
+        }
+        if let Some(prev) = sample_table.time_to_sample.last_mut() {
+            if prev.sample_delta == stts.sample_delta {
+                if let (Some(total), Some(combined_count)) = (
+                    running_sample_count.and_then(|t| t.checked_add(stts.sample_count)),
+                    prev.sample_count.checked_add(stts.sample_count),
+                ) {
+                    prev.sample_count = combined_count;
+                    running_sample_count = Some(total);
+                    continue;
+                }
+            }
+        }
+        running_sample_count = running_sample_count.and_then(|t| t.checked_add(stts.sample_count));
         sample_table.time_to_sample.try_push(stts)?;
     }
     Ok(())
@@ -3704,6 +3720,102 @@ mod tests {
                 )]
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_stts_skips_zero_counts_and_coalesces_deltas() -> AvifResult<()> {
+        use mp4box::SampleTable;
+        let make_stts_payload = |entries: &[(u32, u32)]| {
+            let mut payload = vec![0u8; 4];
+            payload.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            for &(count, delta) in entries {
+                payload.extend_from_slice(&count.to_be_bytes());
+                payload.extend_from_slice(&delta.to_be_bytes());
+            }
+            payload
+        };
+
+        // Many non-trailing zero-count entries followed by one valid run collapse to 1 entry.
+        let mut entries = vec![(0u32, 99u32); 10_000];
+        entries.push((5, 10));
+        let mut table = SampleTable::default();
+        mp4box::parse_stts(
+            &mut IStream::create(&make_stts_payload(&entries)),
+            &mut table,
+        )?;
+        assert_eq!(table.time_to_sample.len(), 1);
+        assert_eq!(table.time_to_sample[0].sample_count, 5);
+        assert_eq!(table.time_to_sample[0].sample_delta, 10);
+
+        // Consecutive equal-delta runs coalesce into a single entry.
+        let equal_runs = vec![(1u32, 42u32); 10_000];
+        let mut table = SampleTable::default();
+        mp4box::parse_stts(
+            &mut IStream::create(&make_stts_payload(&equal_runs)),
+            &mut table,
+        )?;
+        assert_eq!(table.time_to_sample.len(), 1);
+        assert_eq!(table.time_to_sample[0].sample_count, 10_000);
+        assert_eq!(table.time_to_sample[0].sample_delta, 42);
+
+        // Non-trailing zero-count runs are skipped, equal deltas coalesce across them, and a
+        // trailing zero-count run with a distinct delta is preserved for past-end queries.
+        let mixed = [(0, 99), (3, 10), (0, 77), (2, 10), (0, 55), (0, 88)];
+        let mut table = SampleTable::default();
+        mp4box::parse_stts(&mut IStream::create(&make_stts_payload(&mixed)), &mut table)?;
+        assert_eq!(table.time_to_sample.len(), 2);
+        assert_eq!(
+            (
+                table.time_to_sample[0].sample_count,
+                table.time_to_sample[0].sample_delta
+            ),
+            (5, 10)
+        );
+        assert_eq!(
+            (
+                table.time_to_sample[1].sample_count,
+                table.time_to_sample[1].sample_delta
+            ),
+            (0, 88)
+        );
+
+        // Trailing zero-count with the same delta as the preceding run is subsumed cleanly.
+        let trailing_same = [(3, 10), (0, 10)];
+        let mut table = SampleTable::default();
+        mp4box::parse_stts(
+            &mut IStream::create(&make_stts_payload(&trailing_same)),
+            &mut table,
+        )?;
+        assert_eq!(table.time_to_sample.len(), 1);
+        assert_eq!(table.time_to_sample[0].sample_count, 3);
+        assert_eq!(table.time_to_sample[0].sample_delta, 10);
+
+        // All-zero entries keep only the trailing entry.
+        let all_zero = [(0, 10), (0, 20)];
+        let mut table = SampleTable::default();
+        mp4box::parse_stts(
+            &mut IStream::create(&make_stts_payload(&all_zero)),
+            &mut table,
+        )?;
+        assert_eq!(table.time_to_sample.len(), 1);
+        assert_eq!(table.time_to_sample[0].sample_count, 0);
+        assert_eq!(table.time_to_sample[0].sample_delta, 20);
+
+        // Equal-delta runs must not coalesce if total sample count would overflow u32.
+        let overflow_coalesce = [(u32::MAX, 10), (1, 10)];
+        let mut table = SampleTable::default();
+        mp4box::parse_stts(
+            &mut IStream::create(&make_stts_payload(&overflow_coalesce)),
+            &mut table,
+        )?;
+        assert_eq!(table.time_to_sample.len(), 2);
+        assert_eq!(table.image_timing_values(0)?, (0, 10));
+        assert!(matches!(
+            table.image_timing_values(u32::MAX),
+            Err(AvifError::BmffParseFailed(_))
+        ));
+
         Ok(())
     }
 }
